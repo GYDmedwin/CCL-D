@@ -177,11 +177,10 @@ class Communicator:
     def surviving_snapshots(self, loss):
         rank, last_op = loss['rank'], loss['last_op_count']
         samples = {}
-        # The affected rank was last seen in this operation, or its next
-        # entry is missing. A finished rank's older work cannot be the stall.
-        for op in (last_op, last_op + 1):
-            states = self.pending.get(op, {})
-            if states.get(rank, {}).get('event') in ('complete', 'skipped'):
+        # Abrupt termination can discard multiple queued records. The last
+        # received ordinal is a lower bound on the rank's execution.
+        for op, states in self.pending.items():
+            if op < last_op or states.get(rank, {}).get('event') in ('complete', 'skipped'):
                 continue
             samples.update({(op, peer): event['mono_ns'] for peer, event in states.items()
                             if peer not in self.ended and event['event'] == 'snapshot'})

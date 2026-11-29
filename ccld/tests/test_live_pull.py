@@ -60,6 +60,22 @@ class RankStreamLossTests(unittest.IsolatedAsyncioTestCase):
         analysis.evaluate()
         self.assertEqual(len(results), 1)
 
+    async def test_verified_exit_uses_live_peers_beyond_the_last_uploaded_ordinal(self):
+        results = []
+        analysis, decoder = LiveAnalysis(Config(baseline_ms=1.), results.append), WaitDecoder()
+        for rank in range(2):
+            analysis.add(decoder.consume(event(1, rank, 0, 0)))
+        analysis.add(decoder.consume(event(4, 0, 2, 200, 100)))
+        analysis.add(decoder.consume(event(3, 0, 6, 1_000, 500)))
+        analysis.add(decoder.consume(rank_stream_lost_record((42, 1, 2), 2, True)))
+        with patch('ccld.analyzer.live.time.monotonic_ns', return_value=1_000_000_000):
+            analysis.evaluate()
+        self.assertFalse(results)
+        analysis.add(decoder.consume(event(3, 0, 6, 1_100, 600)))
+        with patch('ccld.analyzer.live.time.monotonic_ns', return_value=2_100_000_000):
+            analysis.evaluate()
+        self.assertEqual([(row['kind'], row['roots']) for row in results], [('rank_exit', [1])])
+
     async def test_socket_eof_without_exit_proof_is_a_rank_scoped_gap(self):
         results = []
         analysis, decoder = LiveAnalysis(Config(baseline_ms=1.), results.append), WaitDecoder()
