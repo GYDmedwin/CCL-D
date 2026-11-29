@@ -74,6 +74,11 @@ analyzer's `--poll-s` controls how often it pulls records. Set
 `--baseline-scope signature` to learn separate slow baselines by collective
 and `--slow-warmup-ops` to exclude initial calls from slow analysis.
 
+Reserve one physical CPU core for each node agent on busy training hosts.
+Bind the agent to that core and exclude its logical CPUs from the
+training ranks' affinity masks. Run the analyzer on a separate CPU
+allocation.
+
 ## Diagnose collectives
 
 H1 identifies a rank that has yet to enter a collective. H2 uses mismatched
