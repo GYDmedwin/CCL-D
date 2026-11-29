@@ -68,6 +68,11 @@ Keep the agents running until the analyzer drains their buffers. See the
 [deployment guide](ccld/docs/live.md) for retention, pull tuning, and observed
 waits between communicators.
 
+Reserve one physical CPU core for each node agent on busy training hosts.
+Bind the agent to that core and exclude its logical CPUs from the
+training ranks' affinity masks. Run the analyzer on a separate CPU
+allocation.
+
 ### Slurm FSDP example
 
 Run from a shared checkout with your CUDA PyTorch environment active. The
