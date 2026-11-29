@@ -331,6 +331,19 @@ ncclResult_t ncclStrongStreamWaitStream(
   return ncclSuccess;
 }
 
+ncclResult_t ncclStrongStreamWaitStreamWithEvent(
+    struct ncclStrongStream* a, cudaStream_t b, cudaEvent_t event, bool* recorded
+  ) {
+  if (recorded) *recorded = false;
+  CUDACHECK(cudaEventRecord(event, b));
+  if (recorded) *recorded = true;
+  CUDACHECK(cudaStreamWaitEvent(a->cudaStream, event, 0));
+  #if CUDART_VERSION >= 11030
+    a->serialEventNeedsRecord = true;
+  #endif
+  return ncclSuccess;
+}
+
 ncclResult_t ncclStrongStreamWaitStream(
     struct ncclCudaGraph graph, struct ncclStrongStream* a, cudaStream_t b,
     bool b_subsumes_a
@@ -340,8 +353,7 @@ ncclResult_t ncclStrongStreamWaitStream(
       // It is ok to use a->serialEvent to record b since we'll be setting
       // a->serialEventNeedsRecord so the event won't be considered accurate
       // until re-recorded.
-      CUDACHECK(cudaEventRecord(a->serialEvent, b));
-      CUDACHECK(cudaStreamWaitEvent(a->cudaStream, a->serialEvent, 0));
+      return ncclStrongStreamWaitStreamWithEvent(a, b, a->serialEvent);
     } else {
       cudaStreamCaptureStatus status;
       unsigned long long bGraphId;
@@ -359,8 +371,7 @@ ncclResult_t ncclStrongStreamWaitStream(
     }
     a->serialEventNeedsRecord = true;
   #else
-    CUDACHECK(cudaEventRecord(a->scratchEvent, b));
-    CUDACHECK(cudaStreamWaitEvent(a->cudaStream, a->scratchEvent, 0));
+    return ncclStrongStreamWaitStreamWithEvent(a, b, a->scratchEvent);
   #endif
   return ncclSuccess;
 }

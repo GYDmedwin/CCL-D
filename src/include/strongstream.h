@@ -113,6 +113,12 @@ ncclResult_t ncclStrongStreamWaitStream(
   struct ncclCudaGraph graph, cudaStream_t a, struct ncclStrongStream* b, bool b_subsumes_a=false
 );
 
+// Non-capturing only. Uses event once to bind a to b while retaining a's own
+// serialEvent for future synchronization.
+ncclResult_t ncclStrongStreamWaitStreamWithEvent(
+  struct ncclStrongStream* a, cudaStream_t b, cudaEvent_t event, bool* recorded = nullptr
+);
+
 // Synchrnoization does not need the strong stream to be acquired.
 ncclResult_t ncclStrongStreamSynchronize(struct ncclStrongStream* ss);
 

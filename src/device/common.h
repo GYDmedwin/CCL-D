@@ -54,8 +54,12 @@ struct ncclShmemData {
   int nWorks;
   int workSize;
   uint32_t workConsumed;
+  CcldChannel* ccldOut[CCLD_GROUPS];
+  CcldWaitChannel* ccldWaitOut[CCLD_GROUPS];
+  CcldWaitChannel* ccldTreePeerOut[CCLD_TREE_PEERS];
   CcldChannel ccldCounts[CCLD_GROUPS]; // GPU-local, one writer per subgroup
   CcldWaitChannel ccldWaitCounts[CCLD_GROUPS]; // GPU-local; one role per direction
+  CcldWaitChannel ccldTreeWaitCounts[CCLD_TREE_PEERS]; // GPU-local; one role per (peer, direction)
   struct ncclShmemGroup groups[NCCL_MAX_GROUPS];
   uint64_t redOpArgs[NCCL_MAX_NVLS_ARITY+1];
 
@@ -331,10 +335,17 @@ __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* a
     if (blockIdx.x == n) ncclShmem.channelId = tid;
   }
   if (tid < CCLD_GROUPS) {
+    ncclShmem.ccldOut[tid] = nullptr;
+    ncclShmem.ccldWaitOut[tid] = nullptr;
     ncclShmem.ccldCounts[tid].send = 0;
     ncclShmem.ccldCounts[tid].recv = 0;
     ncclShmem.ccldWaitCounts[tid].data = 0;
     ncclShmem.ccldWaitCounts[tid].credit = 0;
+  }
+  if (tid < CCLD_TREE_PEERS) {
+    ncclShmem.ccldTreePeerOut[tid] = nullptr;
+    ncclShmem.ccldTreeWaitCounts[tid].data = 0;
+    ncclShmem.ccldTreeWaitCounts[tid].credit = 0;
   }
   __syncthreads(); // publish ncclShmem.{args, channelId}
   /* set abort flag to 0 */

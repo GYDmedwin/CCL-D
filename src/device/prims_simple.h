@@ -37,10 +37,10 @@ class Primitives<
                        NvlsMinPolling = 0x1000,
                        NetDeviceUnpack = 0x2000,
                        AnyNetDeviceUnpack = 0x4000,
-                       CcldTreeWaitRole = 0x8000;
-  CcldChannel* ccldChannel;
-  CcldWaitChannel* ccldWaitChannel;
-  uint64_t ccldTreeSpins = 0;
+                       CcldTreeWaitRole = 0x8000,
+                       CcldCountRole = 0x10000,
+                       CcldRingWaitRole = 0x20000,
+                       CcldTreePeerShift = 18;
 #ifdef CCLD_FAULT_INJECTION
   uint64_t ccldFaultCycles;
   uint32_t ccldFaultKind;
@@ -123,11 +123,6 @@ class Primitives<
     return ld_volatile_global(ptr);
   }
 
-  __device__ __forceinline__ void publishTreeWait() {
-    uint64_t* target = (flags & RoleWaitSend) ? &ccldWaitChannel->credit : &ccldWaitChannel->data;
-    st_relaxed_sys_global(target, ccldTreeSpins);
-  }
-
   template <int DirectRecv, int DirectSend, int Recv, int Send, int Src, int Dst>
   __device__ __forceinline__ void waitPeer(intptr_t srcIx, intptr_t dstIx, int offset, int nelts) {
     const bool isSendNotRecv = (Send && Recv) ? (flags & RoleWaitSend) : Send;
@@ -135,20 +130,28 @@ class Primitives<
     // coverity[dead_error_line]
     if ((flags & (Recv * RoleWaitRecv)) || (flags & (Send * RoleWaitSend))) {
       int spins = 0;
-      const bool treeTrack = TreeFan && (flags & CcldTreeWaitRole);
-      const bool track = ccldWaitChannel && index == 0;
-      uint64_t waitSpins = 0;
-      while (connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice) {
-        connStepCache = loadStepValue(connStepPtr);
-        if (treeTrack) {
-          if ((++ccldTreeSpins & 1023) == 0) publishTreeWait();
-        } else if (track && (++waitSpins & 1023) == 0) {
-          ccldWaitAdd(ccldWaitChannel, group, isSendNotRecv, 1024);
+      if (__builtin_expect((flags & (CcldRingWaitRole | CcldTreeWaitRole)) == 0, 1)) {
+        while (connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice) {
+          connStepCache = loadStepValue(connStepPtr);
+          if (checkAbort(spins)) break;
         }
-        if (checkAbort(spins)) break;
-        //if (spins == 0) printf("r=%d b=%d t=%d SPUN OUT got=%d want=%d\n", ncclShmem.comm.rank, blockIdx.x, threadIdx.x, int(connStepCache + (isSendNotRecv ? NCCL_STEPS : 0)), int(step+StepPerSlice));
+      } else {
+        uint64_t waitSpins = 0;
+        const unsigned treePeer = unsigned(flags >> CcldTreePeerShift) & 3u;
+        CcldWaitChannel* ringOut = !TreeFan ? ncclShmem.ccldWaitOut[group == 0 ? 0 : 1] : nullptr;
+        while (connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice) {
+          connStepCache = loadStepValue(connStepPtr);
+          if ((++waitSpins & 1023) == 0) {
+            if (TreeFan) ccldTreeWaitFlush(treePeer, isSendNotRecv, 1024);
+            else if (ringOut) ccldRingWaitFlush(ringOut, group, isSendNotRecv, 1024);
+          }
+          if (checkAbort(spins)) break;
+        }
+        if (waitSpins & 1023) {
+          if (TreeFan) ccldTreeWaitAccum(treePeer, isSendNotRecv, waitSpins & 1023);
+          else ccldRingWaitAccum(group, isSendNotRecv, waitSpins & 1023);
+        }
       }
-      if (track && !treeTrack) ccldWaitAdd(ccldWaitChannel, group, isSendNotRecv, waitSpins & 1023);
     }
 
     if (flags & (Recv*RoleWaitRecv | Send*RoleWaitSend)) {
@@ -217,7 +220,7 @@ class Primitives<
       intptr_t srcIx, intptr_t dstIx, int nelem, bool postOp
     ) {
 #ifdef CCLD_FAULT_INJECTION
-    if (Send) ccldInject(ccldFaultKind, ccldFaultCycles, tid, ccldHangDone);
+    if (Send) ccldInject(ccldFaultKind, ccldFaultCycles, tid, ccldHangDone, group);
 #endif
     constexpr int DirectRecv = 1 && Direct && DirectRecv1;
     constexpr int DirectSend = 1 && Direct && DirectSend1;
@@ -351,7 +354,7 @@ class Primitives<
       offset += sliceSize;
       slice += 1;
     }
-    ccldCount(ccldChannel, tid, group, Send, Recv);
+    if (__builtin_expect((flags & CcldCountRole) != 0, 0)) ccldCountShmem(group, Send, Recv);
   }
 
 public:
@@ -627,8 +630,6 @@ private:
       uint8_t connIndexRecv = 0, uint8_t connIndexSend = 0, struct ncclDevWorkColl* collWork = nullptr,
       struct ncclDevWorkP2p* p2pWork = nullptr, int stepSize_ = 0, int mode = primsModeDefault
     ):
-    ccldChannel(ccldOutput(collWork, tid, group)),
-    ccldWaitChannel(ccldWaitOutput(collWork, group)),
 #ifdef CCLD_FAULT_INJECTION
     ccldFaultCycles(collWork ? collWork->ccldFaultCycles : 0), ccldFaultKind(collWork ? collWork->ccldFaultKind : 0), ccldHangDone(false),
 #endif
@@ -641,6 +642,14 @@ private:
     int peer = -1;
     flags = 0;
     index = -1;
+    if (tid == 0) {
+      if (CcldChannel* out = ccldOutput(collWork, 0, group)) {
+        ncclShmem.ccldOut[group == 0 ? 0 : 1] = out;
+        flags |= CcldCountRole;
+      } else {
+        ncclShmem.ccldOut[group == 0 ? 0 : 1] = nullptr;
+      }
+    }
     if (mode == primsModeDefault) { // Connect to ranks in sendPeers/recvPeers
       int nrecv=0, nsend=0;
       // Yes, for some template arguments this code will be unreachable.  That's fine.
@@ -672,10 +681,15 @@ private:
       if (flags & (RoleWaitRecv|RolePostRecv)) peer = recvPeers[index];
       if (flags & (RoleWaitSend|RolePostSend)) peer = sendPeers[index];
       if (TreeFan && (flags & (RoleWaitRecv | RoleWaitSend))) {
-        const unsigned peerSlot = peer == ncclShmem.channel.tree.up ? 0 : index + 1;
+        const unsigned peerSlot = peer == ncclShmem.channel.tree.up ? 0u : unsigned(index + 1);
         if (auto* treeWait = ccldTreeWaitOutput(collWork, peerSlot)) {
-          ccldWaitChannel = treeWait;
-          flags |= CcldTreeWaitRole;
+          ncclShmem.ccldTreePeerOut[peerSlot] = treeWait;
+          flags |= CcldTreeWaitRole | int(peerSlot << CcldTreePeerShift);
+        }
+      } else if (!TreeFan && index == 0 && (flags & (RoleWaitRecv | RoleWaitSend))) {
+        if (auto* ringWait = ccldWaitOutput(collWork, group)) {
+          ncclShmem.ccldWaitOut[group == 0 ? 0 : 1] = ringWait;
+          flags |= CcldRingWaitRole;
         }
       }
     } else if (mode == primsModePatRs || mode == primsModePatAg) { // Connect to all ranks +/- 2^n
@@ -740,7 +754,11 @@ private:
   }
 
   __device__ ~Primitives() {
-    if (TreeFan && (flags & CcldTreeWaitRole) && ccldTreeSpins) publishTreeWait();
+    if (__builtin_expect((flags & (CcldRingWaitRole | CcldTreeWaitRole)) != 0, 0)) {
+      const bool credit = (flags & RoleWaitSend) != 0;
+      if (TreeFan) ccldTreeWaitFlushRoleExit(unsigned(flags >> CcldTreePeerShift) & 3u, credit);
+      else ccldRingWaitFlushRoleExit(group, credit);
+    }
     // Save steps for the next operation
     if (flags & (RolePostSend|RolePostRecv)) conn->step = step;
     if ((flags & NetRegMode) && (flags & RoleWaitSend)) {

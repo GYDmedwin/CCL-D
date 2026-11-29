@@ -8,16 +8,28 @@
 // second subgroup is retained whenever Tree can be selected.
 #define CCLD_BLOCKS 8
 #define CCLD_MAX_BLOCKS 512
+#ifdef CCLD_NCCL_WIDE_CHANNELS
+#define CCLD_MAX_CHANNELS 64
+#else
 #define CCLD_MAX_CHANNELS 32
+#endif
 #define CCLD_GROUPS 2
 struct CcldChannel {
   uint64_t send, recv;
+#ifdef CCLD_FAULT_INJECTION
+  // Preserve the 16-byte stride alignment of the counter pair.
+  alignas(16) uint64_t executedFault;
+#endif
 };
+static_assert(sizeof(CcldChannel) % 16 == 0, "counter pair must be aligned in every channel");
 // Optional Ring-only wait counter slots, separately allocated when enabled.
 struct CcldWaitChannel {
   uint64_t data, credit;
 };
 constexpr unsigned CCLD_TREE_PEERS = 4;
+constexpr uint32_t CCLD_WAIT_RING_FLAG = 1u << 30;
+constexpr uint32_t CCLD_WAIT_TREE_FLAG = 1u << 31;
+constexpr uint32_t CCLD_WAIT_BYTES_MASK = 0x3fffffffu;
 struct CcldTreeWaitChannel {
   // Parent first, then the three child slots in device Tree order.
   CcldWaitChannel peers[CCLD_TREE_PEERS];
@@ -56,6 +68,10 @@ void ccldDeviceConfig(struct ncclComm* comm, CcldFrame** frame, uint32_t* blockB
                       CcldWaitChannel** waitFrame, uint32_t* waitBlockBytes);
 uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info);
 void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan);
+void ccldDiscardGroupedTask(struct ncclComm* comm, uint64_t seq);
 void ccldCallbackEnqueue(struct ncclComm* comm, struct ncclKernelPlan* plan, cudaStream_t stream);
+// A negative host plan slot denotes completion deferred to ncclLaunchFinish.
+cudaEvent_t ccldDeferredCompletionEvent(struct ncclComm* comm, int slotPlus1);
+void ccldFinishDeferredCompletion(struct ncclComm* comm, int slotPlus1, bool success, bool eventRecorded);
 #endif
 #endif

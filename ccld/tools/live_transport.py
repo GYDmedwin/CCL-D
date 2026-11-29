@@ -44,10 +44,11 @@ def job_token():
 
 class NodeBuffer:
     """Single-writer event loop, with a fixed number of resident records."""
-    def __init__(self, capacity):
+    def __init__(self, capacity, compress=True):
         if capacity < 1:
             raise ValueError('node buffer capacity must be positive')
         self.records = [None] * capacity
+        self.compress = compress
         self.epoch = secrets.token_bytes(16)
         self.hostname = socket.gethostname().encode()[:63]
         self.end = 0
@@ -149,7 +150,7 @@ class NodeBuffer:
 
     def batch(self, cursor, limit=MAX_PULL, *, uncompressed=False):
         header, raw = self.snapshot(cursor, limit)
-        return (header, raw) if uncompressed else encode_snapshot(header, raw)
+        return encode_snapshot(header, raw) if self.compress and not uncompressed else (header, raw)
 
 
 def encode_snapshot(header, raw):
@@ -262,7 +263,8 @@ async def serve_pull(reader, writer, buffer, token):
                 buffer.capture_waits()
                 # Snapshot the single-writer ring before leaving the event loop.
                 header, data = buffer.snapshot(cursor)
-                header, data = await asyncio.to_thread(encode_snapshot, header, data)
+                if buffer.compress and data:
+                    header, data = await asyncio.to_thread(encode_snapshot, header, data)
                 writer.write(header)
                 writer.write(data)
             elif protocol == CLOCK_PROTOCOL and cursor == 0:
@@ -402,14 +404,14 @@ async def sample_clock(host, port, token, timeout, *, connection=None):
     return await request_node(host, port, timeout, exchange, connection)
 
 
-async def serve(path, bind, port, capacity, token):
+async def serve(path, bind, port, capacity, token, compress=True):
     source_directory = path.parent.stat()
     if source_directory.st_uid != os.getuid() or stat.S_IMODE(source_directory.st_mode) & 0o077:
         raise ValueError('the rank socket must be in a private directory owned by the job user')
     control = Path(wait_socket(path))
     if any(p.exists() or p.is_symlink() for p in (path, control)):
         raise ValueError('node socket already exists')
-    node = NodeBuffer(capacity)
+    node = NodeBuffer(capacity, compress)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGINT, signal.SIGTERM):
@@ -442,12 +444,13 @@ def main():
     p.add_argument('--bind', required=True, help='hostname or address on the job network')
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--records', type=int, default=16384, help='maximum number of retained records on this node')
+    p.add_argument('--no-compress', action='store_true', help='send raw telemetry batches')
     args = p.parse_args()
     if not 0 <= args.port < 65536 or args.records < MAX_PULL:
         p.error(f'port out of range or --records below {MAX_PULL}')
     os.umask(0o077)
     try:
-        asyncio.run(serve(args.socket, args.bind, args.port, args.records, job_token()))
+        asyncio.run(serve(args.socket, args.bind, args.port, args.records, job_token(), not args.no_compress))
     except (OSError, ValueError) as exc:
         p.exit(1, f'CCL-D node agent: {exc}\n')
 

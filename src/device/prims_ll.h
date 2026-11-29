@@ -13,8 +13,6 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
   static constexpr int MaxRecv = Fan::MaxRecv > 1 ? Fan::MaxRecv : 1;
   static constexpr int MaxSend = Fan::MaxSend;
   static constexpr int Input=0, Output=1;
-  CcldChannel* ccldChannel;
-  CcldWaitChannel* ccldWaitChannel;
 #ifdef CCLD_FAULT_INJECTION
   uint64_t ccldFaultCycles;
   uint32_t ccldFaultKind;
@@ -72,14 +70,21 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
   inline __device__ void waitSend(int nbytes) {
     if (sendConnHeadPtr) {
       int spins = 0;
-      const bool track = tid == 0 && ccldWaitChannel;
-      uint64_t waitSpins = 0;
-      while (sendConnHeadCache + NCCL_STEPS < sendConnHead + 1) {
-        sendConnHeadCache = *sendConnHeadPtr;
-        if (track && (++waitSpins & 1023) == 0) ccldWaitAdd(ccldWaitChannel, group, true, 1024);
-        if (checkAbort(spins, 1)) break;
+      CcldWaitChannel* waitOut = tid == 0 ? ncclShmem.ccldWaitOut[group == 0 ? 0 : 1] : nullptr;
+      if (__builtin_expect(waitOut == nullptr, 1)) {
+        while (sendConnHeadCache + NCCL_STEPS < sendConnHead + 1) {
+          sendConnHeadCache = *sendConnHeadPtr;
+          if (checkAbort(spins, 1)) break;
+        }
+      } else {
+        uint64_t waitSpins = 0;
+        while (sendConnHeadCache + NCCL_STEPS < sendConnHead + 1) {
+          sendConnHeadCache = *sendConnHeadPtr;
+          if ((++waitSpins & 1023) == 0) ccldRingWaitFlush(waitOut, group, true, 1024);
+          if (checkAbort(spins, 1)) break;
+        }
+        if (waitSpins & 1023) ccldRingWaitAccum(group, true, waitSpins & 1023);
       }
-      if (track) ccldWaitAdd(ccldWaitChannel, group, true, waitSpins & 1023);
       if (sendConnFifo) {
         int size = ((sendConnHead & NCCL_LL_CLEAN_MASK) == NCCL_LL_CLEAN_MASK) ? stepLines*sizeof(union ncclLLFifoLine) : nbytes;
         sendConnFifo[sendConnHead%NCCL_STEPS].size = size;
@@ -111,14 +116,21 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
     uint32_t flag = recvFlag(i);
     uint32_t data1, flag1, data2, flag2;
     int spins = 0;
-    const bool track = tid == 0 && i == 0 && ccldWaitChannel;
-    uint64_t waitSpins = 0;
-    do {
-      asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(data1), "=r"(flag1), "=r"(data2), "=r"(flag2) : "l"(&src->i4) : "memory");
-      if (track && ((flag1 != flag) || (flag2 != flag)) && (++waitSpins & 1023) == 0) ccldWaitAdd(ccldWaitChannel, group, false, 1024);
-      if (checkAbort(spins, 0)) break;
-    } while ((flag1 != flag) || (flag2 != flag));
-    if (track) ccldWaitAdd(ccldWaitChannel, group, false, waitSpins & 1023);
+    CcldWaitChannel* waitOut = (tid == 0 && i == 0) ? ncclShmem.ccldWaitOut[group == 0 ? 0 : 1] : nullptr;
+    if (__builtin_expect(waitOut == nullptr, 1)) {
+      do {
+        asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(data1), "=r"(flag1), "=r"(data2), "=r"(flag2) : "l"(&src->i4) : "memory");
+        if (checkAbort(spins, 0)) break;
+      } while ((flag1 != flag) || (flag2 != flag));
+    } else {
+      uint64_t waitSpins = 0;
+      do {
+        asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(data1), "=r"(flag1), "=r"(data2), "=r"(flag2) : "l"(&src->i4) : "memory");
+        if (((flag1 != flag) || (flag2 != flag)) && (++waitSpins & 1023) == 0) ccldRingWaitFlush(waitOut, group, false, 1024);
+        if (checkAbort(spins, 0)) break;
+      } while ((flag1 != flag) || (flag2 != flag));
+      if (waitSpins & 1023) ccldRingWaitAccum(group, false, waitSpins & 1023);
+    }
     uint64_t val64 = data1 + (((uint64_t)data2) << 32);
     return val64;
   }
@@ -256,9 +268,9 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
     nelem = nelem < 0 ? 0 : nelem;
     if (SEND) waitSend(divUp(nelem, EltPerLine)*sizeof(ncclLLFifoLine));
 #ifdef CCLD_FAULT_INJECTION
-    if (SEND) ccldInject(ccldFaultKind, ccldFaultCycles, tid, ccldHangDone);
+    if (SEND) ccldInject(ccldFaultKind, ccldFaultCycles, tid, ccldHangDone, group);
 #endif
-    if (SEND) ccldCount(ccldChannel, tid, group, true, false);
+    if (SEND && tid == 0) ccldCountShmem(group, true, false);
 
     nelem -= tid*EltPerLine;
     srcElts += tid*EltPerLine;
@@ -323,7 +335,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
         incSend(i, offset);
       incSend(0, offset);
     }
-    if (RECV) ccldCount(ccldChannel, tid, group, false, true);
+    if (RECV && tid == 0) ccldCountShmem(group, false, true);
   }
 
   __device__ __forceinline__ void loadRecvConn(struct ncclConnInfo* conn, int i) {
@@ -359,14 +371,13 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
       uint8_t connIndexRecv=0, uint8_t connIndexSend=0, struct ncclDevWorkColl* e = nullptr,
       bool ipcReg = false, bool netReg = false, int stepSize_ = 0
     ):
-    ccldChannel(ccldOutput(e, tid, group)),
-    ccldWaitChannel(ccldWaitOutput(e, group)),
 #ifdef CCLD_FAULT_INJECTION
     ccldFaultCycles(e ? e->ccldFaultCycles : 0), ccldFaultKind(e ? e->ccldFaultKind : 0), ccldHangDone(false),
 #endif
     redOp(redOpArg),
     tid(tid), nthreads(nthreads), wid(tid%WARP_SIZE), group(group),
     stepLines(ncclShmem.comm.buffSizes[NCCL_PROTO_LL]/NCCL_STEPS/sizeof(ncclLLFifoLine)) {
+    ccldSetupSubgroup(e, tid, group, !(Fan::MaxRecv > 1 || MaxSend > 1));
     auto *channel = &ncclShmem.channel;
     // If we are going to support oneshot collNet + LL, then we would need to add connector index here
     int nrecv=0, nsend=0;
@@ -393,6 +404,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>:
   }
 
   __device__ ~Primitives() {
+    if (tid == 0) ccldRingWaitFlushBothExit(group);
     // Save steps for the next operation
     if (tid >= nthreads-WARP_SIZE && wid < fan.nrecv())
       recvConn->step = recvConnHead;

@@ -1521,7 +1521,9 @@ ncclResult_t ncclLaunchFinish(struct ncclComm* comm) {
   ncclResult_t result = ncclSuccess;
   struct ncclKernelPlanner* planner = &comm->planner;
 
-  if (!ncclIntruQueueEmpty(&planner->planQueue)) {
+  struct ncclKernelPlan* firstPlan = ncclIntruQueueHead(&planner->planQueue);
+  if (firstPlan != nullptr) {
+    const int deferredSlot = firstPlan->ccldSlotPlus1 < 0 ? -firstPlan->ccldSlotPlus1 : 0;
     // Reset queue to empty without destroying plans since those will be sent
     // back to us for reclaiming via callbackQueue.
     ncclIntruQueueConstruct(&planner->planQueue);
@@ -1529,7 +1531,15 @@ ncclResult_t ncclLaunchFinish(struct ncclComm* comm) {
     // Create dependency for deviceStream on launchStream. We know that deviceStream
     // hasn't been modified since launchStream waited on it (in ncclLaunchPrepare),
     // so we can say that launchStream subsumes it.
-    NCCLCHECKGOTO(ncclStrongStreamWaitStream(planner->capturingGraph, &comm->sharedRes->deviceStream, launchStream, /*b_subsumes_a=*/true), result, resume1);
+    if (deferredSlot) {
+      cudaEvent_t event = ccldDeferredCompletionEvent(comm, deferredSlot);
+      bool eventRecorded = false;
+      ncclResult_t waitResult = ncclStrongStreamWaitStreamWithEvent(&comm->sharedRes->deviceStream, launchStream, event, &eventRecorded);
+      ccldFinishDeferredCompletion(comm, deferredSlot, waitResult == ncclSuccess, eventRecorded);
+      NCCLCHECKGOTO(waitResult, result, resume1);
+    } else {
+      NCCLCHECKGOTO(ncclStrongStreamWaitStream(planner->capturingGraph, &comm->sharedRes->deviceStream, launchStream, /*b_subsumes_a=*/true), result, resume1);
+    }
   resume1:
     // Create dependency for other user streams (skip launch stream) on deviceStream.
     // Again, the user streams haven't been touched since deviceStream waited on them

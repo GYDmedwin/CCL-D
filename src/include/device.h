@@ -59,7 +59,11 @@ union ncclLLFifoLine {
 };
 
 #define WARP_SIZE 32
+#ifdef CCLD_NCCL_WIDE_CHANNELS
+#define MAXCHANNELS 64
+#else
 #define MAXCHANNELS 32
+#endif
 #define NCCL_MAX_LOCAL_RANKS 64
 #define NCCL_MAX_NTHREADS 640
 #define NCCL_MIN_NTHREADS (4*WARP_SIZE)
@@ -260,11 +264,17 @@ struct CcldWaitChannel;
 struct alignas(16) ncclDevWorkColl {
   // Running on channels [channelLo..channelHi], hi is inclusive.
   //   nChannels == (channelHi - channelLo) + 1
+#ifdef CCLD_NCCL_WIDE_CHANNELS
+  uint32_t channelLo:6, channelHi:6;
+#else
   uint32_t channelLo:5, channelHi:5;
+#endif
   uint32_t nWarps:5;
   uint32_t redOpArgIsPtr:1, regUsed:1, netRegUsed:1, oneNode:1, direct:2, isOneRPN:1;
+#ifndef CCLD_NCCL_WIDE_CHANNELS
   // The original word has 10 unused bits. 0 disables, 1..512 select a slot.
   uint32_t ccldSlotPlus1:10;
+#endif
   uint32_t root;
   void* recvbuff;
   void* sendbuff;
@@ -287,12 +297,15 @@ struct alignas(16) ncclDevWorkColl {
     } collnet;
   };
   uint64_t redOpArg;
+#ifdef CCLD_NCCL_WIDE_CHANNELS
+  uint16_t ccldSlotPlus1;
+#endif
 #ifdef CCLD_FAULT_INJECTION
   uint64_t ccldFaultCycles;
   uint32_t ccldFaultKind;
 #endif
 };
-static_assert(MAXCHANNELS <= 32, "probe work encoding supports at most 32 channels");
+static_assert(MAXCHANNELS <= 64, "CUDA channel mask supports at most 64 channels");
 static_assert(NCCL_MAX_NTHREADS / WARP_SIZE <= 31, "probe work encoding supports at most 31 warps");
 
 

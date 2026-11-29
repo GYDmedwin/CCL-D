@@ -13,75 +13,141 @@
 #include "common.h"
 #include "ccld.h"
 
-// All controls come from GPU-resident work/communicator state. Only subgroup
-// thread 0 publishes; the mapped host frame is never read by this hot path.
+// All controls come from GPU-resident work/communicator state. Subgroup
+// pointers and accumulators reside in ncclShmem so Primitives carries zero
+// extra per-thread member fields across unrolled reduceCopy loops.
 __device__ __forceinline__ CcldChannel* ccldOutput(ncclDevWorkColl* work, int tid, int group) {
   if (tid != 0 || work == nullptr || work->ccldSlotPlus1 == 0 || ncclShmem.comm.ccldFrame == nullptr) return nullptr;
   unsigned g = group == 0 ? 0 : 1;
   if (g >= ncclShmem.comm.ccldGroups) return nullptr;
   unsigned char* base = reinterpret_cast<unsigned char*>(ncclShmem.comm.ccldFrame) +
-      offsetof(CcldFrame, blocks) + (work->ccldSlotPlus1 - 1) * ncclShmem.comm.ccldBlockBytes +
+      offsetof(CcldFrame, blocks) + size_t(work->ccldSlotPlus1 - 1) * ncclShmem.comm.ccldBlockBytes +
       offsetof(CcldBlock, channel);
   CcldChannel* channels = reinterpret_cast<CcldChannel*>(base);
   return &channels[ncclShmem.channelId * ncclShmem.comm.ccldGroups + g];
 }
-__device__ __forceinline__ void ccldStoreSysPair(CcldChannel* channel, uint64_t send, uint64_t recv) {
-  static_assert(sizeof(CcldChannel) == 16 && offsetof(CcldBlock, channel) % 16 == 0 &&
-                offsetof(CcldFrame, blocks) % 16 == 0, "CCL-D mapped counter alignment");
+
+__device__ __forceinline__ void ccldStoreSys128(CcldChannel* dst, uint64_t s, uint64_t r) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
   asm volatile("st.relaxed.sys.global.v2.u64 [%0], {%1, %2};"
-               :: "l"(cvta_to_global(&channel->send)), "l"(send), "l"(recv) : "memory");
+               :: "l"(cvta_to_global(&dst->send)), "l"(s), "l"(r) : "memory");
 #else
-  st_relaxed_sys_global(&channel->send, send);
-  st_relaxed_sys_global(&channel->recv, recv);
+  st_volatile_global(&dst->send, s);
+  st_volatile_global(&dst->recv, r);
 #endif
 }
 
-__device__ __forceinline__ void ccldCount(CcldChannel* channel, int tid, int group, bool send, bool recv) {
-  if (tid != 0 || channel == nullptr) return;
+__device__ __forceinline__ void ccldCountShmem(int group, bool send, bool recv) {
   int g = group == 0 ? 0 : 1;
+  CcldChannel* out = ncclShmem.ccldOut[g];
+  if (out == nullptr) return;
   CcldChannel& local = ncclShmem.ccldCounts[g];
-  if (send && recv) ccldStoreSysPair(channel, ++local.send, ++local.recv);
-  else if (send) st_relaxed_sys_global(&channel->send, ++local.send);
-  else if (recv) st_relaxed_sys_global(&channel->recv, ++local.recv);
+  if (send && recv) {
+    ccldStoreSys128(out, ++local.send, ++local.recv);
+  } else if (send) {
+    st_relaxed_sys_global(&out->send, ++local.send);
+  } else if (recv) {
+    st_relaxed_sys_global(&out->recv, ++local.recv);
+  }
 }
 
-// Wait roles use a GPU-local cumulative counter and only publish stores to the
-// mapped frame. Each (channel, subgroup, direction) has exactly one role writer.
+// Wait roles accumulate in on-chip shared memory on healthy slices and only
+// publish across PCIe every 1,024 spins (active stall) and once at exit.
 __device__ __forceinline__ CcldWaitChannel* ccldWaitOutput(ncclDevWorkColl* work, int group) {
-  if (!work || !work->ccldSlotPlus1 || !ncclShmem.comm.ccldWaitFrame ||
-      ncclShmem.comm.ccldGroups != 1) return nullptr;
-  unsigned g = group == 0 ? 0 : 1;
-  if (g >= ncclShmem.comm.ccldGroups) return nullptr;
+  const uint32_t rawCfg = ncclShmem.comm.ccldWaitBlockBytes;
+  const uint32_t stride = rawCfg & CCLD_WAIT_BYTES_MASK;
+  if (!work || !work->ccldSlotPlus1 || !ncclShmem.comm.ccldWaitFrame || group != 0) return nullptr;
+  if ((rawCfg & (CCLD_WAIT_RING_FLAG | CCLD_WAIT_TREE_FLAG)) ? !(rawCfg & CCLD_WAIT_RING_FLAG)
+                                                             : (ncclShmem.comm.ccldGroups != 1)) return nullptr;
+  if ((ncclShmem.channelId + 1u) * sizeof(CcldWaitChannel) > stride) return nullptr;
   unsigned char* base = reinterpret_cast<unsigned char*>(ncclShmem.comm.ccldWaitFrame) +
-      (work->ccldSlotPlus1 - 1) * ncclShmem.comm.ccldWaitBlockBytes;
-  return reinterpret_cast<CcldWaitChannel*>(base) + ncclShmem.channelId * ncclShmem.comm.ccldGroups + g;
+      size_t(work->ccldSlotPlus1 - 1) * stride;
+  return reinterpret_cast<CcldWaitChannel*>(base) + ncclShmem.channelId;
 }
+
 __device__ __forceinline__ CcldWaitChannel* ccldTreeWaitOutput(ncclDevWorkColl* work, unsigned peerSlot) {
+  const uint32_t rawCfg = ncclShmem.comm.ccldWaitBlockBytes;
+  const uint32_t stride = rawCfg & CCLD_WAIT_BYTES_MASK;
   if (!work || !work->ccldSlotPlus1 || !ncclShmem.comm.ccldWaitFrame ||
       ncclShmem.comm.ccldGroups != CCLD_GROUPS || peerSlot >= CCLD_TREE_PEERS) return nullptr;
+  if ((rawCfg & (CCLD_WAIT_RING_FLAG | CCLD_WAIT_TREE_FLAG)) && !(rawCfg & CCLD_WAIT_TREE_FLAG)) return nullptr;
+  if ((ncclShmem.channelId + 1u) * sizeof(CcldTreeWaitChannel) > stride) return nullptr;
   auto* base = reinterpret_cast<unsigned char*>(ncclShmem.comm.ccldWaitFrame) +
-      (work->ccldSlotPlus1 - 1) * ncclShmem.comm.ccldWaitBlockBytes;
+      size_t(work->ccldSlotPlus1 - 1) * stride;
   return &reinterpret_cast<CcldTreeWaitChannel*>(base)[ncclShmem.channelId].peers[peerSlot];
 }
-__device__ __forceinline__ void ccldWaitAdd(CcldWaitChannel* output, int group, bool credit, uint64_t delta) {
-  if (!output || !delta) return;
+
+__device__ __forceinline__ void ccldSetupSubgroup(ncclDevWorkColl* work, int tid, int group, bool initRingWait) {
+  if (tid != 0) return;
+  int g = group == 0 ? 0 : 1;
+  ncclShmem.ccldOut[g] = ccldOutput(work, 0, group);
+  ncclShmem.ccldWaitOut[g] = initRingWait ? ccldWaitOutput(work, group) : nullptr;
+}
+
+__device__ __forceinline__ void ccldRingWaitAccum(int group, bool credit, uint64_t delta) {
   CcldWaitChannel& local = ncclShmem.ccldWaitCounts[group == 0 ? 0 : 1];
-  if (credit) st_relaxed_sys_global(&output->credit, local.credit += delta);
-  else st_relaxed_sys_global(&output->data, local.data += delta);
+  if (credit) local.credit += delta;
+  else local.data += delta;
+}
+
+__device__ __forceinline__ void ccldRingWaitFlush(CcldWaitChannel* out, int group, bool credit, uint64_t delta) {
+  CcldWaitChannel& local = ncclShmem.ccldWaitCounts[group == 0 ? 0 : 1];
+  if (credit) st_relaxed_sys_global(&out->credit, local.credit += delta);
+  else st_relaxed_sys_global(&out->data, local.data += delta);
+}
+
+__device__ __forceinline__ void ccldRingWaitFlushRoleExit(int group, bool credit) {
+  int g = group == 0 ? 0 : 1;
+  CcldWaitChannel* out = ncclShmem.ccldWaitOut[g];
+  if (!out) return;
+  const CcldWaitChannel& local = ncclShmem.ccldWaitCounts[g];
+  const uint64_t val = credit ? local.credit : local.data;
+  if (val) st_relaxed_sys_global(credit ? &out->credit : &out->data, val);
+}
+
+__device__ __forceinline__ void ccldRingWaitFlushBothExit(int group) {
+  int g = group == 0 ? 0 : 1;
+  CcldWaitChannel* out = ncclShmem.ccldWaitOut[g];
+  if (!out) return;
+  const CcldWaitChannel& local = ncclShmem.ccldWaitCounts[g];
+  if (local.data) st_relaxed_sys_global(&out->data, local.data);
+  if (local.credit) st_relaxed_sys_global(&out->credit, local.credit);
+}
+
+__device__ __forceinline__ void ccldTreeWaitAccum(unsigned peerSlot, bool credit, uint64_t delta) {
+  CcldWaitChannel& local = ncclShmem.ccldTreeWaitCounts[peerSlot];
+  if (credit) local.credit += delta;
+  else local.data += delta;
+}
+
+__device__ __forceinline__ void ccldTreeWaitFlush(unsigned peerSlot, bool credit, uint64_t delta) {
+  CcldWaitChannel& local = ncclShmem.ccldTreeWaitCounts[peerSlot];
+  CcldWaitChannel* out = ncclShmem.ccldTreePeerOut[peerSlot];
+  if (credit) st_relaxed_sys_global(&out->credit, local.credit += delta);
+  else st_relaxed_sys_global(&out->data, local.data += delta);
+}
+
+__device__ __forceinline__ void ccldTreeWaitFlushRoleExit(unsigned peerSlot, bool credit) {
+  CcldWaitChannel* out = ncclShmem.ccldTreePeerOut[peerSlot];
+  if (!out) return;
+  const CcldWaitChannel& local = ncclShmem.ccldTreeWaitCounts[peerSlot];
+  const uint64_t val = credit ? local.credit : local.data;
+  if (val) st_relaxed_sys_global(credit ? &out->credit : &out->data, val);
 }
 
 // Explicitly opt-in simulation: bounded in GPU clock cycles and abort-aware.
 // H3 spins once per primitive subgroup; S2 delays each send operation.
 #ifdef CCLD_FAULT_INJECTION
-__device__ __forceinline__ void ccldInject(uint32_t kind, uint64_t cycles, int tid, bool& hangDone) {
+__device__ __forceinline__ void ccldInject(uint32_t kind, uint64_t cycles, int tid, bool& hangDone, int group) {
   if (tid != 0 || kind == 0 || cycles == 0) return;
   if (kind == 1 && hangDone) return;
   if (kind == 1) hangDone = true;
   unsigned long long started = clock64();
   while (clock64() - started < cycles) {
-    if (*ncclShmem.comm.abortFlag) break;
+    if (*ncclShmem.comm.abortFlag) return;
   }
+  if (CcldChannel* output = ncclShmem.ccldOut[group == 0 ? 0 : 1])
+    st_volatile_global(&output->executedFault, uint64_t(kind));
 }
 #endif
 
