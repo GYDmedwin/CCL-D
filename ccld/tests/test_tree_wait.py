@@ -22,6 +22,15 @@ def states():
 
 
 class TreeWaitTests(unittest.TestCase):
+    def test_first_slow_window_counts_without_emitting_a_root(self):
+        attribution = TreeWaitAttribution(.2)
+        first = attribution.refine({'kind': 'detected', 'roots': []}, states(), 1, 0)
+        self.assertEqual((first['kind'], first['roots']), ('detected', []))
+        second = attribution.refine({'kind': 'undetermined'}, states(), 2, 1)
+        self.assertEqual((second['kind'], second['roots']), ('detected', []))
+        third = attribution.refine({'kind': 'undetermined'}, states(), 3, 2)
+        self.assertEqual((third['kind'], third['roots']), ('S2', [3]))
+
     def test_confirmed_admission_is_reported_without_communication_evidence(self):
         attribution = TreeWaitAttribution(.2)
         phase = TreePhase(2, None, 5_000_000, 300_000)

@@ -186,8 +186,6 @@ class TreeWaitAttribution:
         self.last_window = None
 
     def refine(self, item, states, operation, window, boundaries=None):
-        if item['kind'] == 'detected':
-            return item
         if (self.last_window is not None and window - self.last_window > 2 or
                 self.rounds and self.rounds[-1][1] >= operation):
             self.rounds.clear()
@@ -203,6 +201,10 @@ class TreeWaitAttribution:
         except ValueError:
             pass
         self.rounds.append((window, operation, (compute, candidate)))
+        # A threshold-positive window already supplies a directional vote.
+        # Keep it while the repetition gate still suppresses a root report.
+        if item['kind'] == 'detected':
+            return item
         item.update(roots=[], compute_roots=[], communication_roots=[], tree_wait_gap=separation)
         cross_host = boundaries is not None and boundaries.uncertainty_ns is not None
         if cross_host:
