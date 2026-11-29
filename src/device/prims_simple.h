@@ -124,8 +124,8 @@ class Primitives<
   }
 
   __device__ __forceinline__ void publishTreeWait() {
-    volatile uint64_t* target = (flags & RoleWaitSend) ? &ccldWaitChannel->credit : &ccldWaitChannel->data;
-    *target = ccldTreeSpins;
+    uint64_t* target = (flags & RoleWaitSend) ? &ccldWaitChannel->credit : &ccldWaitChannel->data;
+    st_relaxed_sys_global(target, ccldTreeSpins);
   }
 
   template <int DirectRecv, int DirectSend, int Recv, int Send, int Src, int Dst>

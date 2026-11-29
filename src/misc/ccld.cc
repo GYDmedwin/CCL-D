@@ -71,7 +71,10 @@ struct CcldState {
   FILE* out = nullptr;
   // Sample and writer flags respectively use the worker's registry mutex.
   bool probeStop = false, probeDone = false, deviceFailed = false;
+  bool probeRuntimeUnloaded = false;
   bool writerStop = false, writerDone = false, ioFailed = false;
+  uint64_t writerGeneration = 0, lostThrough = 0;
+  CcldLogEvent registration{};
   uint64_t nextPollNs = 0, lastHeartbeatNs = 0;
   CcldFrame* frame = nullptr;
   CcldFrame* device = nullptr;
@@ -114,11 +117,14 @@ static CcldLogEvent ccldLogBase(CcldState* s, CcldLogType type, uint64_t seq, ui
   e.hash = s->hash; e.seq = seq; e.nowNs = now; e.rank = s->rank; e.nranks = s->nranks;
   return e;
 }
-static void ccldLog(CcldState* s, const CcldLogEvent& e) {
-  if (!s->logQueue->push(e)) {
-    s->lastDroppedSeq.store(e.seq, std::memory_order_relaxed);
-    s->logDrops.fetch_add(1, std::memory_order_release);
+static void ccldLogBatch(CcldState* s, const CcldLogEvent* events, size_t count) {
+  if (!s->logQueue->pushBatch(events, count)) {
+    s->lastDroppedSeq.store(events[count - 1].seq, std::memory_order_relaxed);
+    s->logDrops.fetch_add(count, std::memory_order_release);
   }
+}
+static void ccldLog(CcldState* s, const CcldLogEvent& e) {
+  ccldLogBatch(s, &e, 1);
 }
 static void ccldStatus(CcldState* s, const char*, uint64_t seq, const char* reason) {
   CcldLogEvent e = ccldLogBase(s, CcldLogDropped, seq, ccldNow());
@@ -134,11 +140,15 @@ static size_t ccldReadBatch(CcldState* s, CcldLogEvent* batch, size_t capacity) 
     ccldCopyString(batch[n].reason, sizeof(batch[n].reason), "binary_queue_overflow");
     ++n;
   }
-  while (n < capacity && s->logQueue->pop(batch[n])) ++n;
+  while (n < capacity) {
+    size_t ready = s->logQueue->popBatch(batch + n, capacity - n);
+    if (!ready) break;
+    n += ready;
+  }
   return n;
 }
 static uint64_t ccldLoad(const uint64_t* p) {
-  return *(const volatile uint64_t*)p;
+  return __atomic_load_n(p, __ATOMIC_RELAXED);
 }
 static void ccldSample(CcldState* s, int idx) {
   CcldSlot& slot = s->slots[idx];
@@ -170,12 +180,14 @@ static void ccldSample(CcldState* s, int idx) {
 static void ccldEmit(CcldState* s, int idx, const char* type, uint64_t now) {
   CcldSlot& slot = s->slots[idx];
   const uint64_t window = now > slot.lastDumpNs ? now - slot.lastDumpNs : 1;
-  CcldLogEvent e = ccldLogBase(s, strcmp(type, "complete") == 0 ? CcldLogComplete : CcldLogSnapshot, slot.seq, now);
+  CcldLogEvent batch[2];
+  CcldLogEvent& e = batch[1];
+  e = ccldLogBase(s, strcmp(type, "complete") == 0 ? CcldLogComplete : CcldLogSnapshot, slot.seq, now);
   e.startNs = slot.startNs; e.windowNs = window; e.count = slot.count; e.bytes = slot.bytes;
   e.nChannels = slot.hi-slot.lo+1;
   ccldCopyString(e.op, sizeof(e.op), slot.op); ccldCopyString(e.algorithm, sizeof(e.algorithm), slot.algo);
   ccldCopyString(e.protocol, sizeof(e.protocol), slot.proto); ccldCopyString(e.datatype, sizeof(e.datatype), slot.dtype);
-  CcldLogEvent w{};
+  CcldLogEvent& w = batch[0];
   const bool ringWait = s->waitFrame && !s->treeTopology;
   const bool treeWait = slot.treeWait != nullptr;
   if (ringWait || treeWait) {
@@ -211,11 +223,12 @@ static void ccldEmit(CcldState* s, int idx, const char* type, uint64_t now) {
     slot.dumpRecv[c] = slot.lastRecv[c];
     slot.changesSend[c] = slot.changesRecv[c] = 0;
   }
-  if (ringWait || treeWait) ccldLog(s, w); // Paired by rank, sequence, timestamp and base type.
-  ccldLog(s, e);
+  if (ringWait || treeWait) ccldLogBatch(s, batch, 2);
+  else ccldLog(s, e);
   slot.lastDumpNs = now;
 }
 static void ccldPoll(CcldState* s, bool deviceReady, uint64_t now, bool draining) {
+  if (s->probeRuntimeUnloaded) return;
   for (unsigned i = 0; i < s->frameBlocks; ++i) {
     CcldSlot& slot = s->slots[i];
     if (slot.phase.load(std::memory_order_acquire) != 2) continue;
@@ -223,6 +236,10 @@ static void ccldPoll(CcldState* s, bool deviceReady, uint64_t now, bool draining
     if (s->useEvent && deviceReady && slot.eventRecorded.load(std::memory_order_acquire) &&
         !slot.done.load(std::memory_order_relaxed) && !slot.eventFailed) {
       cudaError_t query = cudaEventQuery(slot.completionEvent);
+      if (query == cudaErrorCudartUnloading) {
+        s->probeRuntimeUnloaded = true;
+        return;
+      }
       if (query == cudaSuccess) {
         ccldSample(s, i);
         slot.endNs.store(ccldNow(), std::memory_order_relaxed);
@@ -257,12 +274,18 @@ class CcldProcessWorkers {
   std::string socketPath;
   size_t onlineUsers = 0;
   bool connected = false;
+  uint64_t connectionGeneration = 0, reconnectAtNs = 0, reconnectDelayMs = 10;
 
   bool selectDevice(CcldState* s, int& currentDevice) {
     if (!s->useEvent) return true;
     if (s->deviceFailed) return false;
     if (s->cudaDev == currentDevice) return true;
-    if (cudaSetDevice(s->cudaDev) == cudaSuccess) {
+    const auto status = cudaSetDevice(s->cudaDev);
+    if (status == cudaErrorCudartUnloading) {
+      s->probeRuntimeUnloaded = true;
+      return false;
+    }
+    if (status == cudaSuccess) {
       currentDevice = s->cudaDev;
       return true;
     }
@@ -270,6 +293,13 @@ class CcldProcessWorkers {
     currentDevice = -1;
     ccldStatus(s, "dropped", 0, "event_worker_device_setup_failed");
     return false;
+  }
+
+  void retireProbe() {
+    stopProbe = true;
+    for (auto* state : probes) state->probeDone = true;
+    probes.clear();
+    probeRetiredCv.notify_all();
   }
 
   void probeLoop() {
@@ -289,6 +319,10 @@ class CcldProcessWorkers {
           uint64_t now = ccldNow();
           if (s->probeStop) {
             ccldPoll(s, selectDevice(s, currentDevice), now, true);
+            if (s->probeRuntimeUnloaded) {
+              retireProbe();
+              return;
+            }
             it = probes.erase(it);
             s->probeDone = true;
             probeRetiredCv.notify_all();
@@ -296,6 +330,10 @@ class CcldProcessWorkers {
           }
           if (now >= s->nextPollNs && s->activeFrames.load(std::memory_order_acquire) != 0) {
             ccldPoll(s, selectDevice(s, currentDevice), now, false);
+            if (s->probeRuntimeUnloaded) {
+              retireProbe();
+              return;
+            }
             s->nextPollNs = ccldNow() + s->pollUs * 1000;
           }
           if (s->activeFrames.load(std::memory_order_acquire) != 0) {
@@ -323,10 +361,35 @@ class CcldProcessWorkers {
     }
   }
 
+  void deferReconnect() {
+    reconnectAtNs = ccldNow() + reconnectDelayMs * 1000000;
+    reconnectDelayMs = std::min<uint64_t>(reconnectDelayMs * 2, 1000);
+  }
+
+  void connectWriter(std::unique_lock<std::mutex>& lock) {
+    if (!onlineUsers || connected || ccldNow() < reconnectAtNs) return;
+    // The socket path stays pinned by the writer registry until onlineUsers reaches zero.
+    const char* path = socketPath.c_str();
+    constexpr char preface[] = "CCLDMS01";
+    lock.unlock();
+    const bool ready = stream.open(path) && stream.write(preface, sizeof(preface) - 1);
+    if (!ready) stream.close();
+    lock.lock();
+    if (ready) {
+      connected = true;
+      ++connectionGeneration;
+      reconnectAtNs = 0;
+      reconnectDelayMs = 10;
+    } else {
+      deferReconnect();
+    }
+  }
+
   void send(const CcldLogEvent* batch, size_t n) {
     if (n && connected && !stream.write(batch, n * sizeof(CcldLogEvent))) {
       connected = false;
       stream.close();
+      deferReconnect();
       WARN("CCL-D shared writer lost its node agent");
     }
   }
@@ -342,19 +405,55 @@ class CcldProcessWorkers {
         writerCv.wait(lock);
         continue;
       }
+      connectWriter(lock);
+      if (stopWriter) return;
       size_t used = 0;
       bool worked = false;
       for (auto it = writers.begin(); it != writers.end();) {
         CcldState* s = *it;
-        if (!s->out && used + perComm > maxBatch) {
+        if (!s->out && used + perComm + 3 > maxBatch) {
           send(mixed, used);
           used = 0;
+        }
+        if (!s->out && !connected) {
+          // Preserve queued records for a retry. Destruction remains bounded
+          // during an outage and leaves the interrupted coverage explicit.
+          if (!s->writerStop) {
+            ++it;
+            continue;
+          }
+          --onlineUsers;
+          it = writers.erase(it);
+          s->writerDone = true;
+          writerCv.notify_all();
+          continue;
+        }
+        if (!s->out && s->writerGeneration != connectionGeneration) {
+          mixed[used++] = s->registration;
+          if (s->writerGeneration) {
+            // A disconnected stream may have delivered only the start of a batch.
+            // Drop overlap through this operation so it cannot complete an old fragment.
+            s->lostThrough = s->counter.load(std::memory_order_relaxed);
+            auto gap = ccldLogBase(s, CcldLogDropped, s->lostThrough, ccldNow());
+            std::strncpy(gap.reason, "agent_reconnect", sizeof(gap.reason) - 1);
+            mixed[used++] = gap;
+          }
+          s->writerGeneration = connectionGeneration;
+          worked = true;
         }
         size_t n = ccldReadBatch(s, s->out ? file : mixed + used, perComm);
         if (n) {
           worked = true;
           if (!s->out) {
-            used += n;
+            CcldLogEvent* begin = mixed + used;
+            if (s->lostThrough) {
+              CcldLogEvent* end = std::remove_if(begin, begin + n, [s](const CcldLogEvent& event) {
+                return event.seq <= s->lostThrough;
+              });
+              used += end - begin;
+            } else {
+              used += n;
+            }
           } else if (!s->ioFailed &&
                      (fwrite(file, sizeof(CcldLogEvent), n, s->out) != n || fflush(s->out) != 0)) {
             s->ioFailed = true;
@@ -378,6 +477,8 @@ class CcldProcessWorkers {
         stream.close();
         connected = false;
         socketPath.clear();
+        reconnectAtNs = 0;
+        reconnectDelayMs = 10;
       }
       if (!worked && !writers.empty()) writerCv.wait_for(lock, std::chrono::milliseconds(2));
     }
@@ -420,21 +521,12 @@ class CcldProcessWorkers {
     std::unique_lock<std::mutex> plock(probeMu, std::defer_lock);
     std::unique_lock<std::mutex> wlock(writerMu, std::defer_lock);
     std::lock(plock, wlock);
+    if (stopProbe || stopWriter) return false;
     probes.reserve(probes.size() + 1);
     writers.reserve(writers.size() + 1);
     if (path) {
-      if (onlineUsers == 0) {
-        std::string name(path);
-        constexpr char preface[] = "CCLDMS01";
-        if (!stream.open(path) || !stream.write(preface, sizeof(preface) - 1)) {
-          stream.close();
-          return false;
-        }
-        socketPath.swap(name);
-        connected = true;
-      } else if (!connected || socketPath != path) {
-        return false;
-      }
+      if (!onlineUsers) socketPath = path;
+      else if (socketPath != path) return false;
       ++onlineUsers;
     }
     s->lastHeartbeatNs = ccldNow();
@@ -586,7 +678,8 @@ void ccldInit(ncclComm* comm) {
   init.pollUs = s->pollUs; init.mode = s->mode;
   ccldCopyString(init.host, sizeof(init.host), s->host);
   ccldCopyString(init.reason, sizeof(init.reason), s->useEvent ? "event_query" : "hostfunc");
-  ccldLog(s, init);
+  s->registration = init;
+  if (s->out) ccldLog(s, init);
   bool registered = false;
   try {
     registered = ccldProcessWorkers().attach(s, inMemory ? nodeSocket : nullptr);

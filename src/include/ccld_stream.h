@@ -8,12 +8,29 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <thread>
 #include <unistd.h>
 
-// The NCCL writer owns this connection. The training and probe threads use
-// only their bounded queue, even if the node agent stops reading.
+// Only the node writer owns the socket. Producers continue to use a bounded queue.
 class CcldNodeStream {
+  using Clock = std::chrono::steady_clock;
   int fd = -1;
+
+  static int millisecondsLeft(Clock::time_point deadline) {
+    const auto now = Clock::now();
+    if (now >= deadline) return 0;
+    return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()) + 1;
+  }
+
+  bool waitWritable(Clock::time_point deadline) {
+    while (const int left = millisecondsLeft(deadline)) {
+      pollfd wake{fd, POLLOUT, 0};
+      const int result = poll(&wake, 1, left);
+      if (result > 0) return (wake.revents & (POLLOUT | POLLERR | POLLHUP)) != 0;
+      if (result == 0 || errno != EINTR) break;
+    }
+    return false;
+  }
 
  public:
   CcldNodeStream() = default;
@@ -22,10 +39,11 @@ class CcldNodeStream {
   ~CcldNodeStream() { close(); }
 
   bool open(const char* path) {
+    close();
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(address.sun_path)) return false;
-    strcpy(address.sun_path, path);
+    if (!path || std::strlen(path) >= sizeof(address.sun_path)) return false;
+    std::strcpy(address.sun_path, path);
     fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return false;
 #ifndef MSG_NOSIGNAL
@@ -35,39 +53,53 @@ class CcldNodeStream {
       return false;
     }
 #endif
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || fcntl(fd, F_SETFL, O_NONBLOCK) != 0 ||
-        connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+    const int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
       close();
       return false;
     }
-    return true;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(100);
+    while (millisecondsLeft(deadline)) {
+      if (connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0 || errno == EISCONN)
+        return true;
+      if (errno == EINPROGRESS || errno == EALREADY) {
+        int error = 0;
+        socklen_t size = sizeof(error);
+        if (waitWritable(deadline) && getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0)
+          return true;
+        break;
+      }
+      if (errno == EINTR) continue;
+      // On Linux an AF_UNIX listener with a full backlog returns EAGAIN
+      // without initiating a connection. Retry connect on the same socket.
+      if (errno != EAGAIN && errno != EWOULDBLOCK) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    close();
+    return false;
   }
 
   bool write(const void* data, size_t bytes) {
     const char* cursor = static_cast<const char*>(data);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-    while (bytes) {
-      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-          deadline - std::chrono::steady_clock::now()).count();
-      if (left <= 0) return false;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(100);
+    while (bytes && millisecondsLeft(deadline)) {
 #ifdef MSG_NOSIGNAL
-      ssize_t written = send(fd, cursor, bytes, MSG_NOSIGNAL);
+      const ssize_t written = send(fd, cursor, bytes, MSG_NOSIGNAL);
 #else
-      ssize_t written = send(fd, cursor, bytes, 0);
+      const ssize_t written = send(fd, cursor, bytes, 0);
 #endif
       if (written > 0) {
         cursor += written;
-        bytes -= size_t(written);
+        bytes -= static_cast<size_t>(written);
       } else if (written < 0 && errno == EINTR) {
         continue;
       } else if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        pollfd wake{fd, POLLOUT, 0};
-        if (poll(&wake, 1, int(left)) < 0 && errno != EINTR) return false;
+        if (!waitWritable(deadline)) return false;
       } else {
         return false;
       }
     }
-    return true;
+    return bytes == 0;
   }
 
   void close() {
@@ -75,4 +107,5 @@ class CcldNodeStream {
     fd = -1;
   }
 };
+
 #endif

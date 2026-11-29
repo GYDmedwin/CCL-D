@@ -25,12 +25,25 @@ __device__ __forceinline__ CcldChannel* ccldOutput(ncclDevWorkColl* work, int ti
   CcldChannel* channels = reinterpret_cast<CcldChannel*>(base);
   return &channels[ncclShmem.channelId * ncclShmem.comm.ccldGroups + g];
 }
+__device__ __forceinline__ void ccldStoreSysPair(CcldChannel* channel, uint64_t send, uint64_t recv) {
+  static_assert(sizeof(CcldChannel) == 16 && offsetof(CcldBlock, channel) % 16 == 0 &&
+                offsetof(CcldFrame, blocks) % 16 == 0, "CCL-D mapped counter alignment");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.relaxed.sys.global.v2.u64 [%0], {%1, %2};"
+               :: "l"(cvta_to_global(&channel->send)), "l"(send), "l"(recv) : "memory");
+#else
+  st_relaxed_sys_global(&channel->send, send);
+  st_relaxed_sys_global(&channel->recv, recv);
+#endif
+}
+
 __device__ __forceinline__ void ccldCount(CcldChannel* channel, int tid, int group, bool send, bool recv) {
   if (tid != 0 || channel == nullptr) return;
   int g = group == 0 ? 0 : 1;
   CcldChannel& local = ncclShmem.ccldCounts[g];
-  if (send) *(volatile uint64_t*)&channel->send = ++local.send;
-  if (recv) *(volatile uint64_t*)&channel->recv = ++local.recv;
+  if (send && recv) ccldStoreSysPair(channel, ++local.send, ++local.recv);
+  else if (send) st_relaxed_sys_global(&channel->send, ++local.send);
+  else if (recv) st_relaxed_sys_global(&channel->recv, ++local.recv);
 }
 
 // Wait roles use a GPU-local cumulative counter and only publish stores to the
@@ -54,8 +67,8 @@ __device__ __forceinline__ CcldWaitChannel* ccldTreeWaitOutput(ncclDevWorkColl* 
 __device__ __forceinline__ void ccldWaitAdd(CcldWaitChannel* output, int group, bool credit, uint64_t delta) {
   if (!output || !delta) return;
   CcldWaitChannel& local = ncclShmem.ccldWaitCounts[group == 0 ? 0 : 1];
-  if (credit) *(volatile uint64_t*)&output->credit = (local.credit += delta);
-  else *(volatile uint64_t*)&output->data = (local.data += delta);
+  if (credit) st_relaxed_sys_global(&output->credit, local.credit += delta);
+  else st_relaxed_sys_global(&output->data, local.data += delta);
 }
 
 // Explicitly opt-in simulation: bounded in GPU clock cycles and abort-aware.
