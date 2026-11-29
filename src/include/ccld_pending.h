@@ -5,15 +5,26 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <new>
 
 struct CcldStart {
-  uint64_t ns;
-  uint64_t count;
-  uint64_t bytes;
-  const char* op;
-  const char* datatype;
+  uint64_t ns = 0, count = 0, bytes = 0;
+  const char* op = nullptr;
+  const char* datatype = nullptr;
   uint32_t builtinReduction = 0;
+
+  CcldStart() = default;
+  CcldStart(uint64_t started, uint64_t elements, uint64_t size, const char* operation,
+            const char* dtype, uint32_t reduction = 0)
+      : ns(started), count(elements), bytes(size), op(operation), datatype(dtype), builtinReduction(reduction) {}
 };
+
+struct CcldEnteredSlim {
+  uint64_t seq, nowNs, count, bytes;
+  uint32_t op, datatype, reduction;
+};
+static_assert(sizeof(CcldEnteredSlim) == 48, "compact entered event size");
 
 // Rank-local operation sequence used to correlate API entry and kernel plan.
 class CcldSequence {
@@ -34,9 +45,8 @@ class CcldSequence {
   std::atomic<uint64_t> counter;
 };
 
-// Fixed-size pending ring matching NCCL CCL-D. owner=0 is empty and
-// owner=UINT64_MAX marks a slot being published or consumed.
-template <size_t Capacity = 256>
+// The ring capacity remains fixed once the communicator attaches.
+template <size_t Capacity = 1024>
 class CcldPendingTable {
   static_assert(Capacity >= 2, "pending ring needs at least two entries");
   static constexpr uint64_t Busy = std::numeric_limits<uint64_t>::max();
@@ -47,9 +57,14 @@ class CcldPendingTable {
   };
 
  public:
+  explicit CcldPendingTable(size_t requested = Capacity)
+      : capacity(requested >= 2 && requested <= std::numeric_limits<size_t>::max() / sizeof(Entry) ? requested : 0),
+        entries(capacity ? new (std::nothrow) Entry[capacity] : nullptr) {}
+  bool valid() const { return entries != nullptr; }
+
   bool publish(uint64_t seq, const CcldStart& start) {
-    if (seq == 0 || seq == Busy) return false;
-    Entry& entry = entries[seq % Capacity];
+    if (!entries || seq == 0 || seq == Busy) return false;
+    Entry& entry = entries[seq % capacity];
     uint64_t empty = 0;
     if (!entry.owner.compare_exchange_strong(empty, Busy, std::memory_order_acq_rel)) return false;
     entry.start = start;
@@ -58,8 +73,8 @@ class CcldPendingTable {
   }
 
   bool take(uint64_t seq, CcldStart* start) {
-    if (seq == 0 || seq == Busy || start == nullptr) return false;
-    Entry& entry = entries[seq % Capacity];
+    if (!entries || seq == 0 || seq == Busy || start == nullptr) return false;
+    Entry& entry = entries[seq % capacity];
     uint64_t expected = seq;
     if (!entry.owner.compare_exchange_strong(expected, Busy, std::memory_order_acq_rel)) return false;
     *start = entry.start;
@@ -68,14 +83,15 @@ class CcldPendingTable {
   }
 
   bool forget(uint64_t seq) {
-    if (seq == 0 || seq == Busy) return false;
-    Entry& entry = entries[seq % Capacity];
+    if (!entries || seq == 0 || seq == Busy) return false;
+    Entry& entry = entries[seq % capacity];
     uint64_t expected = seq;
     return entry.owner.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
   }
 
  private:
-  Entry entries[Capacity];
+  const size_t capacity;
+  std::unique_ptr<Entry[]> entries;
 };
 
 #endif

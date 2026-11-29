@@ -148,7 +148,11 @@ struct ncclShmemData {
   int workSize;
   uint32_t workConsumed;
   CcldChannel ccldCounts[CCLD_GROUPS];
+  CcldChannel* ccldOut[CCLD_GROUPS];
   CcldWaitChannel ccldWaitCounts[CCLD_GROUPS];
+  CcldWaitChannel* ccldRingOut[CCLD_GROUPS][2];
+  CcldWaitChannel ccldTreeWaitCounts[CCLD_TREE_PEERS];
+  CcldWaitChannel* ccldTreePeerOut[CCLD_TREE_PEERS][2];
   struct ncclShmemGroup groups[NCCL_MAX_GROUPS];
   uint64_t redOpArgs[NCCL_MAX_NVLS_ARITY+1];
 
@@ -492,6 +496,15 @@ __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* a
     ncclShmem.ccldCounts[tid].recv = 0;
     ncclShmem.ccldWaitCounts[tid].data = 0;
     ncclShmem.ccldWaitCounts[tid].credit = 0;
+    ncclShmem.ccldOut[tid] = nullptr;
+    ncclShmem.ccldRingOut[tid][0] = nullptr;
+    ncclShmem.ccldRingOut[tid][1] = nullptr;
+  }
+  if (tid < CCLD_TREE_PEERS) {
+    ncclShmem.ccldTreeWaitCounts[tid].data = 0;
+    ncclShmem.ccldTreeWaitCounts[tid].credit = 0;
+    ncclShmem.ccldTreePeerOut[tid][0] = nullptr;
+    ncclShmem.ccldTreePeerOut[tid][1] = nullptr;
   }
   __syncthreads(); // publish ncclShmem.{args, channelId}
 

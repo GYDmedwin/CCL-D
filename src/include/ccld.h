@@ -19,6 +19,8 @@ struct CcldWaitChannel {
 };
 
 constexpr unsigned CCLD_TREE_PEERS = 4;
+constexpr uint16_t CCLD_RING_WAIT_MODE = 1;
+constexpr uint16_t CCLD_TREE_WAIT_MODE = 2;
 struct CcldTreeWaitChannel {
   // Slot 0 is the parent. Slots 1 through 3 follow ncclTree::down.
   CcldWaitChannel peers[CCLD_TREE_PEERS];
@@ -28,8 +30,8 @@ static inline void ccldWaitTotals(const CcldWaitChannel* waits, unsigned groups,
                                   uint64_t* data, uint64_t* credit) {
   uint64_t dataTotal = 0, creditTotal = 0;
   for (unsigned group = 0; group < groups; ++group) {
-    dataTotal += *reinterpret_cast<const volatile uint64_t*>(&waits[group].data);
-    creditTotal += *reinterpret_cast<const volatile uint64_t*>(&waits[group].credit);
+    dataTotal += __atomic_load_n(&waits[group].data, __ATOMIC_RELAXED);
+    creditTotal += __atomic_load_n(&waits[group].credit, __ATOMIC_RELAXED);
   }
   *data = dataTotal;
   *credit = creditTotal;

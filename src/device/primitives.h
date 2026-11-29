@@ -25,40 +25,48 @@ __device__ __forceinline__ CcldChannel* ccldOutput(ncclDevWorkColl* work, int ti
   return &channels[ncclShmem.channelId * ncclShmem.comm.ccldGroups + g];
 }
 
-__device__ __forceinline__ void ccldCount(CcldChannel* channel, int tid, int group,
-                                          bool send, bool recv) {
-  if (tid != 0 || channel == nullptr) return;
+__device__ __forceinline__ void ccldCountShmem(int group, bool send, bool recv) {
   const unsigned g = group == 0 ? 0 : 1;
+  CcldChannel* out = ncclShmem.ccldOut[g];
+  if (!out) return;
   CcldChannel& local = ncclShmem.ccldCounts[g];
-  if (send) __hip_atomic_store(&channel->send, ++local.send, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-  if (recv) __hip_atomic_store(&channel->recv, ++local.recv, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  if (send) __hip_atomic_store(&out->send, ++local.send, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  if (recv) __hip_atomic_store(&out->recv, ++local.recv, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 __device__ __forceinline__ CcldWaitChannel* ccldWaitOutput(ncclDevWorkColl* work, int group) {
-  if (work == nullptr || work->ccldSlotPlus1 == 0 || ncclShmem.comm.ccldWaitFrame == nullptr ||
-      ncclShmem.comm.ccldGroups != 1) return nullptr;
-  const unsigned g = group == 0 ? 0 : 1;
-  if (g >= ncclShmem.comm.ccldGroups) return nullptr;
-  unsigned char* base = reinterpret_cast<unsigned char*>(ncclShmem.comm.ccldWaitFrame) +
-      (work->ccldSlotPlus1 - 1) * ncclShmem.comm.ccldWaitBlockBytes +
-      (ncclShmem.channelId * ncclShmem.comm.ccldGroups + g) * sizeof(CcldWaitChannel);
-  return reinterpret_cast<CcldWaitChannel*>(base);
+  if (!work || !work->ccldSlotPlus1 || work->ccldWaitMode != CCLD_RING_WAIT_MODE ||
+      !ncclShmem.comm.ccldWaitFrame || group != 0) return nullptr;
+  auto* base = reinterpret_cast<unsigned char*>(ncclShmem.comm.ccldWaitFrame) +
+      size_t(work->ccldSlotPlus1 - 1) * ncclShmem.comm.ccldWaitBlockBytes;
+  return reinterpret_cast<CcldWaitChannel*>(base) + ncclShmem.channelId;
 }
 
 __device__ __forceinline__ CcldWaitChannel* ccldTreeWaitOutput(ncclDevWorkColl* work, unsigned peerSlot) {
-  if (work == nullptr || work->ccldSlotPlus1 == 0 || !work->ccldTreeWait ||
-      ncclShmem.comm.ccldWaitFrame == nullptr) return nullptr;
+  if (!work || !work->ccldSlotPlus1 || work->ccldWaitMode != CCLD_TREE_WAIT_MODE ||
+      !ncclShmem.comm.ccldWaitFrame || peerSlot >= CCLD_TREE_PEERS) return nullptr;
   auto* base = reinterpret_cast<unsigned char*>(ncclShmem.comm.ccldWaitFrame) +
-      (work->ccldSlotPlus1 - 1) * ncclShmem.comm.ccldWaitBlockBytes;
-  auto* channels = reinterpret_cast<CcldTreeWaitChannel*>(base);
-  return &channels[ncclShmem.channelId].peers[peerSlot];
+      size_t(work->ccldSlotPlus1 - 1) * ncclShmem.comm.ccldWaitBlockBytes;
+  return &reinterpret_cast<CcldTreeWaitChannel*>(base)[ncclShmem.channelId].peers[peerSlot];
 }
 
-__device__ __forceinline__ void ccldWaitAdd(CcldWaitChannel* output, int group, bool credit, uint64_t delta) {
-  if (output == nullptr || delta == 0) return;
-  CcldWaitChannel& local = ncclShmem.ccldWaitCounts[group == 0 ? 0 : 1];
-  if (credit) __hip_atomic_store(&output->credit, local.credit += delta, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-  else __hip_atomic_store(&output->data, local.data += delta, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+__device__ __forceinline__ void ccldWaitAdd(CcldWaitChannel* out, CcldWaitChannel& local,
+                                           bool credit, uint64_t delta, bool flush) {
+  uint64_t& count = credit ? local.credit : local.data;
+  count += delta;
+  if (flush && out && count) {
+    __hip_atomic_store(credit ? &out->credit : &out->data, count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+}
+
+__device__ __forceinline__ void ccldRingWaitAdd(int group, bool credit, uint64_t delta, bool flush) {
+  const unsigned g = group == 0 ? 0 : 1;
+  ccldWaitAdd(ncclShmem.ccldRingOut[g][credit], ncclShmem.ccldWaitCounts[g], credit, delta, flush);
+}
+
+__device__ __forceinline__ void ccldTreeWaitAdd(unsigned peerSlot, bool credit, uint64_t delta, bool flush) {
+  ccldWaitAdd(ncclShmem.ccldTreePeerOut[peerSlot][credit], ncclShmem.ccldTreeWaitCounts[peerSlot],
+             credit, delta, flush);
 }
 
 #ifdef CCLD_FAULT_INJECTION

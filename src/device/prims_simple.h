@@ -23,15 +23,14 @@ class Primitives<
   static constexpr int Input=0, Output=1;
   static constexpr bool TreeFan = (MaxRecv == NCCL_MAX_DEV_ARITY && MaxSend == 1) ||
                                   (MaxSend == NCCL_MAX_DEV_ARITY && MaxRecv == 1);
-  CcldChannel* ccldChannel;
-  CcldWaitChannel* ccldWaitChannel;
-  uint64_t ccldTreeSpins = 0;
 #ifdef CCLD_FAULT_INJECTION
   uint64_t ccldFaultCycles;
   uint32_t ccldFaultKind;
   bool ccldHangDone;
 #endif
-  static constexpr int RoleWaitRecv = 0x04, // 0x1 0x2 are free to use
+  static constexpr int CcldCountRole = 0x01,
+                       CcldRingWaitRole = 0x02,
+                       RoleWaitRecv = 0x04,
                        RoleWaitSend = 0x08,
                        RolePostSend = 0x10,
                        RolePostRecv = 0x20,
@@ -45,7 +44,8 @@ class Primitives<
                        NetDeviceUnpack = 0x2000,
                        AnyNetDeviceUnpack = 0x4000,
                        NvlsDirectRead = 0x8000,
-                       NvlsDirectWrite = 0x10000;
+                       NvlsDirectWrite = 0x10000,
+                       CcldTreePeerShift = 17;
   const int tid, tidInBlock;
   const int nthreads;
   int nworkers;
@@ -116,11 +116,6 @@ private:
 #endif
   }
 
-  __device__ __forceinline__ void publishTreeWait() {
-    uint64_t* output = flags & RoleWaitSend ? &ccldWaitChannel->credit : &ccldWaitChannel->data;
-    __hip_atomic_store(output, uint64_t{ccldTreeSpins}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-  }
-
   template <int DirectRecv, int DirectSend, int Recv, int Send, int Src, int Dst>
   __device__ __forceinline__ void waitPeer(intptr_t srcIx, intptr_t dstIx, int offset, int nelts) {
     const bool isSendNotRecv = (Send && Recv) ? (flags & RoleWaitSend) : Send;
@@ -129,17 +124,17 @@ private:
     if (((flags & (Recv*RoleWaitRecv)) && !noRecvWait) ||
         ((flags & (Send*RoleWaitSend)) && !noSendWait)) {
       int spins = 0;
-      const bool track = ccldWaitChannel != nullptr && index == 0;
+      const bool track = __builtin_expect(flags & (CcldRingWaitRole | CcldTreeWaitRole), 0);
       const bool treeTrack = TreeFan && (flags & CcldTreeWaitRole);
+      const unsigned peerSlot = unsigned(flags >> CcldTreePeerShift) & 3u;
       uint64_t waitSpins = 0;
       repeat = 50;
       while (connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice) {
         __builtin_amdgcn_s_sleep(1);
         connStepCache = loadStepValue(connStepPtr);
-        if (treeTrack) {
-          if ((++ccldTreeSpins & 1023) == 0) publishTreeWait();
-        } else if (track && (++waitSpins & 1023) == 0) {
-          ccldWaitAdd(ccldWaitChannel, group, isSendNotRecv, 1024);
+        if (track && (++waitSpins & 1023) == 0) {
+          if (treeTrack) ccldTreeWaitAdd(peerSlot, isSendNotRecv, 1024, true);
+          else ccldRingWaitAdd(group, isSendNotRecv, 1024, true);
         }
         if (checkAbort(spins)) break;
         //if (spins == 0) printf("r=%d b=%d t=%d SPUN OUT got=%d want=%d\n", ncclShmem.comm.rank, blockIdx.x, threadIdx.x, int(connStepCache + (isSendNotRecv ? NCCL_STEPS : 0)), int(step+StepPerSlice));
@@ -148,7 +143,10 @@ private:
           traceData(__LINE__, threadIdx.x, int(connStepCache + (isSendNotRecv ? NCCL_STEPS : 0)), int(step+StepPerSlice));
         }
       }
-      if (track && !treeTrack) ccldWaitAdd(ccldWaitChannel, group, isSendNotRecv, waitSpins & 1023);
+      if (track && (waitSpins & 1023)) {
+        if (treeTrack) ccldTreeWaitAdd(peerSlot, isSendNotRecv, waitSpins & 1023, false);
+        else ccldRingWaitAdd(group, isSendNotRecv, waitSpins & 1023, false);
+      }
       __asm__ __volatile__("s_wakeup");
     }
 
@@ -407,7 +405,7 @@ private:
       offset += sliceSize;
       slice += 1;
     }
-    ccldCount(ccldChannel, tid, group, Send != 0, Recv != 0);
+    if (__builtin_expect(flags & CcldCountRole, 0)) ccldCountShmem(group, Send != 0, Recv != 0);
   }
 
   template <int REDUCE, int COPY, int MULTISRCS, int MULTIDSTS>
@@ -694,8 +692,6 @@ private:
       void const *inputBuf, void *outputBuf, uint64_t redOpArg, uint8_t group=0,
       uint8_t connIndexRecv = 0, uint8_t connIndexSend = 0, struct ncclDevWorkColl* e = nullptr,bool userBufReg=false, int stepSize_=0
     ):
-    ccldChannel(ccldOutput(e, tid, group)),
-    ccldWaitChannel(ccldWaitOutput(e, group)),
 #ifdef CCLD_FAULT_INJECTION
     ccldFaultCycles(e ? e->ccldFaultCycles : 0),
     ccldFaultKind(e ? e->ccldFaultKind : 0), ccldHangDone(false),
@@ -729,11 +725,26 @@ private:
     int peer = 0;
     if (flags & (RoleWaitRecv|RolePostRecv)) peer = recvPeers[index];
     if (flags & (RoleWaitSend|RolePostSend)) peer = sendPeers[index];
-    if (TreeFan && (flags & (RoleWaitRecv | RoleWaitSend))) {
-      const unsigned peerSlot = peer == ncclShmem.channel.tree.up ? 0 : index + 1;
-      if (auto* treeWait = ccldTreeWaitOutput(e, peerSlot)) {
-        ccldWaitChannel = treeWait;
-        flags |= CcldTreeWaitRole;
+    const unsigned subgroup = group == 0 ? 0 : 1;
+    if (tid == 0) {
+      CcldChannel* out = ccldOutput(e, tid, group);
+      ncclShmem.ccldOut[subgroup] = out;
+      if (out) flags |= CcldCountRole;
+    }
+    if (flags & (RoleWaitRecv | RoleWaitSend)) {
+      const bool credit = flags & RoleWaitSend;
+      if (TreeFan) {
+        const unsigned peerSlot = peer == ncclShmem.channel.tree.up ? 0 : index + 1;
+        if (auto* treeWait = ccldTreeWaitOutput(e, peerSlot)) {
+          ncclShmem.ccldTreePeerOut[peerSlot][credit] = treeWait;
+          flags |= CcldTreeWaitRole | (peerSlot << CcldTreePeerShift);
+        }
+      }
+      if (index == 0) {
+        if (auto* ringWait = ccldWaitOutput(e, group)) {
+          ncclShmem.ccldRingOut[subgroup][credit] = ringWait;
+          flags |= CcldRingWaitRole;
+        }
       }
     }
 
@@ -756,7 +767,9 @@ private:
   }
 
   __forceinline__ __device__ ~Primitives() {
-    if (TreeFan && (flags & CcldTreeWaitRole) && ccldTreeSpins) publishTreeWait();
+    if (__builtin_expect(flags & CcldRingWaitRole, 0)) ccldRingWaitAdd(group, flags & RoleWaitSend, 0, true);
+    if (TreeFan && __builtin_expect(flags & CcldTreeWaitRole, 0))
+      ccldTreeWaitAdd(unsigned(flags >> CcldTreePeerShift) & 3u, flags & RoleWaitSend, 0, true);
     // Ensure ncclShmem.groups[].send/recvConns are available
     barrier();
     // Save steps for the next operation
