@@ -30,8 +30,8 @@ __device__ __forceinline__ void ccldCount(CcldChannel* channel, int tid, int gro
   if (tid != 0 || channel == nullptr) return;
   const unsigned g = group == 0 ? 0 : 1;
   CcldChannel& local = ncclShmem.ccldCounts[g];
-  if (send) *(volatile uint64_t*)&channel->send = ++local.send;
-  if (recv) *(volatile uint64_t*)&channel->recv = ++local.recv;
+  if (send) __hip_atomic_store(&channel->send, ++local.send, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  if (recv) __hip_atomic_store(&channel->recv, ++local.recv, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 __device__ __forceinline__ CcldWaitChannel* ccldWaitOutput(ncclDevWorkColl* work, int group) {
@@ -57,8 +57,8 @@ __device__ __forceinline__ CcldWaitChannel* ccldTreeWaitOutput(ncclDevWorkColl* 
 __device__ __forceinline__ void ccldWaitAdd(CcldWaitChannel* output, int group, bool credit, uint64_t delta) {
   if (output == nullptr || delta == 0) return;
   CcldWaitChannel& local = ncclShmem.ccldWaitCounts[group == 0 ? 0 : 1];
-  if (credit) *(volatile uint64_t*)&output->credit = (local.credit += delta);
-  else *(volatile uint64_t*)&output->data = (local.data += delta);
+  if (credit) __hip_atomic_store(&output->credit, local.credit += delta, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  else __hip_atomic_store(&output->data, local.data += delta, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 #ifdef CCLD_FAULT_INJECTION

@@ -17,7 +17,7 @@ from .clock_bounds import ClockBounds
 from .cross_domain import CrossDomainWaits
 from .tree_s1_vote import CLASSIFIED, vote
 from ..tools.decode_async_wait import RECORD_BYTES, WaitDecoder
-from ..tools.live_transport import job_token, pull, sample_clock
+from ..tools.live_transport import connections, job_token, pull, sample_clock
 
 
 class SlowWindow(SlowWindows):
@@ -348,6 +348,11 @@ class Endpoint:
 
 
 async def monitor(endpoints, token, analysis, poll_s, timeout, stop):
+    async with connections(endpoints) as streams:
+        await monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, streams)
+
+
+async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, streams):
     startup_deadline = time.monotonic() + 15
     shutdown_deadline = None
     ready = False
@@ -355,7 +360,8 @@ async def monitor(endpoints, token, analysis, poll_s, timeout, stop):
     while True:
         if stop.is_set() and shutdown_deadline is None:
             shutdown_deadline = time.monotonic() + 10
-        results = await asyncio.gather(*(pull(e.host, e.port, token, e.cursor, timeout) for e in endpoints),
+        results = await asyncio.gather(*(pull(e.host, e.port, token, e.cursor, timeout, connection=stream)
+                                         for e, stream in zip(endpoints, streams)),
                                        return_exceptions=True)
         complete, active, unreachable = True, 0, []
         for endpoint, result in zip(endpoints, results):
@@ -410,18 +416,20 @@ def emit(item):
 
 
 async def refresh_clocks(endpoints, token, clocks, stop):
-    while not stop.is_set():
-        results = await asyncio.gather(*(sample_clock(e.host, e.port, token, .25) for e in endpoints),
-                                       return_exceptions=True)
-        for endpoint, sample in zip(endpoints, results):
-            if isinstance(sample, Exception):
-                continue
-            if not endpoint.epoch or endpoint.epoch == sample.epoch:
-                clocks.add((endpoint.host, endpoint.port), sample)
-        try:
-            await asyncio.wait_for(stop.wait(), .1)
-        except asyncio.TimeoutError:
-            pass
+    async with connections(endpoints) as streams:
+        while not stop.is_set():
+            results = await asyncio.gather(*(sample_clock(e.host, e.port, token, .25, connection=stream)
+                                             for e, stream in zip(endpoints, streams)),
+                                           return_exceptions=True)
+            for endpoint, sample in zip(endpoints, results):
+                if isinstance(sample, Exception):
+                    continue
+                if not endpoint.epoch or endpoint.epoch == sample.epoch:
+                    clocks.add((endpoint.host, endpoint.port), sample)
+            try:
+                await asyncio.wait_for(stop.wait(), .1)
+            except asyncio.TimeoutError:
+                pass
 
 
 async def run(args, cfg):

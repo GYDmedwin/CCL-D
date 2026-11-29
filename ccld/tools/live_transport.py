@@ -2,7 +2,7 @@
 import argparse
 import asyncio
 from collections import Counter, defaultdict
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 import hmac
 from itertools import groupby
@@ -131,19 +131,35 @@ class NodeBuffer:
                 self.append(evidence_record(*fields, state=1))
         self.published_waits = self.waits.copy()
 
-    def batch(self, cursor):
+    def snapshot(self, cursor, limit=MAX_PULL, match=None):
         capacity = len(self.records)
         oldest = max(0, self.end - capacity)
-        count = min(MAX_PULL, self.end - cursor) if oldest <= cursor <= self.end else 0
+        count = min(limit, self.end - cursor) if oldest <= cursor <= self.end else 0
         start = cursor % capacity
-        contiguous = self.records[start:start + count]
-        records = contiguous + self.records[:count - len(contiguous)]
-        raw = b''.join(records)
-        compressed = zlib.compress(raw, level=1) if raw else b''
-        payload = compressed if len(compressed) < len(raw) else raw
+        if match is None:
+            contiguous = self.records[start:start + count]
+            records = contiguous + self.records[:count - len(contiguous)]
+            payload = b''.join(records)
+        else:
+            records = (self.records[(start + offset) % capacity] for offset in range(count))
+            payload = b''.join(raw for raw in records if match(raw))
         header = RESPONSE.pack(PROTOCOL, self.epoch, oldest, self.end, count, len(payload),
                                self.failed, self.active)
         return header, payload
+
+    def batch(self, cursor, limit=MAX_PULL, *, uncompressed=False):
+        header, raw = self.snapshot(cursor, limit)
+        return (header, raw) if uncompressed else encode_snapshot(header, raw)
+
+
+def encode_snapshot(header, raw):
+    if not raw:
+        return header, raw
+    compressed = zlib.compress(raw, level=1)
+    if len(compressed) >= len(raw):
+        return header, raw
+    magic, epoch, oldest, end, count, _, failed, active = RESPONSE.unpack(header)
+    return RESPONSE.pack(magic, epoch, oldest, end, count, len(compressed), failed, active), compressed
 
 
 def process_exited(process):
@@ -216,6 +232,9 @@ async def receive_rank(reader, writer, buffer):
                     await asyncio.sleep(.05)
                     exited = process_exited(process)
             for identity, last_op in ranks.items():
+                if not exited and buffer.process_streams.get(process, {}).get(identity, 0) > 1:
+                    # The same live process has already registered this rank on a replacement stream.
+                    continue
                 buffer.append(rank_stream_lost_record(identity, last_op, exited))
         elif not seen or remainder:
             buffer.failed += 1
@@ -233,28 +252,89 @@ async def receive_rank(reader, writer, buffer):
 
 async def serve_pull(reader, writer, buffer, token):
     try:
-        raw = await asyncio.wait_for(reader.readexactly(REQUEST.size), timeout=2)
-        received = time.monotonic_ns()
-        protocol, credential, cursor = REQUEST.unpack(raw)
-        if not hmac.compare_digest(credential, token):
-            return
-        if protocol == PROTOCOL:
-            buffer.capture_waits()
-            header, data = buffer.batch(cursor)
-            writer.write(header)
-            writer.write(data)
-        elif protocol == CLOCK_PROTOCOL and cursor == 0:
-            writer.write(CLOCK_RESPONSE.pack(CLOCK_PROTOCOL, buffer.epoch, received,
-                                             time.monotonic_ns(), buffer.hostname))
-        else:
-            return
-        await asyncio.wait_for(writer.drain(), timeout=2)
-    except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+        while True:
+            raw = await asyncio.wait_for(reader.readexactly(REQUEST.size), timeout=2)
+            received = time.monotonic_ns()
+            protocol, credential, cursor = REQUEST.unpack(raw)
+            if not hmac.compare_digest(credential, token):
+                return
+            if protocol == PROTOCOL:
+                buffer.capture_waits()
+                # Snapshot the single-writer ring before leaving the event loop.
+                header, data = buffer.snapshot(cursor)
+                header, data = await asyncio.to_thread(encode_snapshot, header, data)
+                writer.write(header)
+                writer.write(data)
+            elif protocol == CLOCK_PROTOCOL and cursor == 0:
+                writer.write(CLOCK_RESPONSE.pack(CLOCK_PROTOCOL, buffer.epoch, received,
+                                                 time.monotonic_ns(), buffer.hostname))
+            else:
+                return
+            await asyncio.wait_for(writer.drain(), timeout=2)
+    except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError, ValueError):
         pass
     finally:
         writer.close()
         with suppress(OSError):
             await writer.wait_closed()
+
+
+class PullConnection:
+    """One serialized stream per endpoint and I/O role."""
+
+    def __init__(self, host, port):
+        self.host, self.port = host, port
+        self.reader = self.writer = None
+        self.lock = asyncio.Lock()
+
+    async def close(self):
+        writer = self.writer
+        self.reader = self.writer = None
+        if writer is not None:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+    async def request(self, operation, timeout):
+        async def exchange():
+            # An idle direct peer or a pre-persistence agent may have closed
+            # the socket. Requests read by cursor and can be sent again.
+            for _ in range(2):
+                reused = self.writer is not None
+                try:
+                    if not reused:
+                        self.reader, self.writer = await asyncio.open_connection(self.host, self.port)
+                    return await operation(self.reader, self.writer)
+                except (OSError, asyncio.IncompleteReadError):
+                    await self.close()
+                    if not reused:
+                        raise
+                except BaseException:
+                    await self.close()
+                    raise
+            raise ConnectionError('could not reopen the node-agent stream')
+
+        async with self.lock:
+            return await asyncio.wait_for(exchange(), timeout)
+
+
+async def request_node(host, port, timeout, operation, connection=None):
+    if connection is not None:
+        return await connection.request(operation, timeout)
+    local = PullConnection(host, port)
+    try:
+        return await local.request(operation, timeout)
+    finally:
+        await local.close()
+
+
+@asynccontextmanager
+async def connections(endpoints):
+    nodes = [PullConnection(endpoint.host, endpoint.port) for endpoint in endpoints]
+    try:
+        yield nodes
+    finally:
+        await asyncio.gather(*(node.close() for node in nodes))
 
 
 @dataclass(frozen=True)
@@ -272,34 +352,28 @@ class Pull:
         return len(self.records) // RECORD_BYTES
 
 
-async def pull(host, port, token, cursor, timeout):
-    async def exchange():
-        reader, writer = await asyncio.open_connection(host, port)
-        try:
-            writer.write(REQUEST.pack(PROTOCOL, token, cursor))
-            await writer.drain()
-            raw = await reader.readexactly(RESPONSE.size)
-            protocol, epoch, oldest, end, count, encoded_bytes, failed, active = RESPONSE.unpack(raw)
-            expected = min(MAX_PULL, end - cursor) if oldest <= cursor <= end else 0
-            raw_bytes = count * RECORD_BYTES
-            if (protocol != PROTOCOL or oldest > end or count != expected or
-                    encoded_bytes > raw_bytes or (count > 0 and encoded_bytes == 0)):
-                raise ValueError('invalid node-agent response')
-            data = await reader.readexactly(encoded_bytes)
-            if encoded_bytes < raw_bytes:
-                expansion = zlib.decompressobj()
-                try:
-                    data = expansion.decompress(data, max_length=raw_bytes + 1)
-                except zlib.error as exc:
-                    raise ValueError('invalid compressed telemetry batch') from exc
-                if len(data) != raw_bytes or not expansion.eof or expansion.unused_data:
-                    raise ValueError('compressed telemetry batch size does not match its header')
-            return Pull(epoch, oldest, end, failed, active, data, encoded_bytes)
-        finally:
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
-    return await asyncio.wait_for(exchange(), timeout=timeout)
+async def pull(host, port, token, cursor, timeout, *, connection=None):
+    async def exchange(reader, writer):
+        writer.write(REQUEST.pack(PROTOCOL, token, cursor))
+        await writer.drain()
+        raw = await reader.readexactly(RESPONSE.size)
+        protocol, epoch, oldest, end, count, encoded_bytes, failed, active = RESPONSE.unpack(raw)
+        expected = min(MAX_PULL, end - cursor) if oldest <= cursor <= end else 0
+        raw_bytes = count * RECORD_BYTES
+        if (protocol != PROTOCOL or oldest > end or count != expected or
+                encoded_bytes > raw_bytes or (count > 0 and encoded_bytes == 0)):
+            raise ValueError('invalid node-agent response')
+        data = await reader.readexactly(encoded_bytes)
+        if encoded_bytes < raw_bytes:
+            expansion = zlib.decompressobj()
+            try:
+                data = expansion.decompress(data, max_length=raw_bytes + 1)
+            except zlib.error as exc:
+                raise ValueError('invalid compressed telemetry batch') from exc
+            if len(data) != raw_bytes or not expansion.eof or expansion.unused_data:
+                raise ValueError('compressed telemetry batch size does not match its header')
+        return Pull(epoch, oldest, end, failed, active, data, encoded_bytes)
+    return await request_node(host, port, timeout, exchange, connection)
 
 
 @dataclass(frozen=True)
@@ -311,27 +385,21 @@ class ClockSample:
     upper_ns: int
 
 
-async def sample_clock(host, port, token, timeout):
+async def sample_clock(host, port, token, timeout, *, connection=None):
     """Bound the agent-to-observer clock offset using a two-way exchange."""
-    async def exchange():
-        reader, writer = await asyncio.open_connection(host, port)
-        try:
-            sent = time.monotonic_ns()
-            writer.write(REQUEST.pack(CLOCK_PROTOCOL, token, 0))
-            await writer.drain()
-            raw = await reader.readexactly(CLOCK_RESPONSE.size)
-            received = time.monotonic_ns()
-            protocol, epoch, agent_received, agent_sent, name = CLOCK_RESPONSE.unpack(raw)
-            hostname = name.split(b'\0', 1)[0].decode()
-            lower, upper = sent - agent_received, received - agent_sent
-            if protocol != CLOCK_PROTOCOL or not hostname or agent_sent < agent_received or lower > upper:
-                raise ValueError('invalid clock sample')
-            return ClockSample(hostname, epoch, (agent_received + agent_sent) // 2, lower, upper)
-        finally:
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
-    return await asyncio.wait_for(exchange(), timeout=timeout)
+    async def exchange(reader, writer):
+        sent = time.monotonic_ns()
+        writer.write(REQUEST.pack(CLOCK_PROTOCOL, token, 0))
+        await writer.drain()
+        raw = await reader.readexactly(CLOCK_RESPONSE.size)
+        received = time.monotonic_ns()
+        protocol, epoch, agent_received, agent_sent, name = CLOCK_RESPONSE.unpack(raw)
+        hostname = name.split(b'\0', 1)[0].decode()
+        lower, upper = sent - agent_received, received - agent_sent
+        if protocol != CLOCK_PROTOCOL or not hostname or agent_sent < agent_received or lower > upper:
+            raise ValueError('invalid clock sample')
+        return ClockSample(hostname, epoch, (agent_received + agent_sent) // 2, lower, upper)
+    return await request_node(host, port, timeout, exchange, connection)
 
 
 async def serve(path, bind, port, capacity, token):

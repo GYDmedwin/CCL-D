@@ -117,8 +117,8 @@ private:
   }
 
   __device__ __forceinline__ void publishTreeWait() {
-    volatile uint64_t* output = flags & RoleWaitSend ? &ccldWaitChannel->credit : &ccldWaitChannel->data;
-    *output = ccldTreeSpins;
+    uint64_t* output = flags & RoleWaitSend ? &ccldWaitChannel->credit : &ccldWaitChannel->data;
+    __hip_atomic_store(output, uint64_t{ccldTreeSpins}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
   }
 
   template <int DirectRecv, int DirectSend, int Recv, int Send, int Src, int Dst>

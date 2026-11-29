@@ -15,6 +15,7 @@ class CcldQueue {
 
   struct Cell {
     std::atomic<size_t> sequence;
+    size_t batchRemaining;
     T value;
   };
 
@@ -45,7 +46,7 @@ class CcldQueue {
   }
 
   bool pushBatch(const T* values, size_t count) {
-    if (!cells || count == 0 || count > capacity) return false;
+    if (!cells || !values || count == 0 || count > capacity) return false;
     size_t pos = producer.load(std::memory_order_relaxed);
     for (;;) {
       size_t available = 0;
@@ -65,10 +66,26 @@ class CcldQueue {
     for (size_t offset = count; offset > 0; --offset) {
       // Publish the first cell last so the consumer sees the whole batch.
       Cell& cell = cells[(pos + offset - 1) % capacity];
+      cell.batchRemaining = count - offset + 1;
       cell.value = values[offset - 1];
       cell.sequence.store(pos + offset, std::memory_order_release);
     }
     return true;
+  }
+
+  const T* peek() const {
+    if (!cells) return nullptr;
+    const Cell& cell = cells[consumer % capacity];
+    const size_t sequence = cell.sequence.load(std::memory_order_acquire);
+    return sequence == consumer + 1 ? &cell.value : nullptr;
+  }
+
+  size_t popBatch(T* values, size_t limit) {
+    if (!peek()) return 0;
+    const size_t count = cells[consumer % capacity].batchRemaining;
+    if (count > limit) return 0;
+    for (size_t i = 0; i < count; ++i) pop(values[i]);
+    return count;
   }
 
   bool pop(T& value) {
