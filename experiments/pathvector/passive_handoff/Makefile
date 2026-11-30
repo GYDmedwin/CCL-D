@@ -1,0 +1,18 @@
+CXX ?= g++
+OUT ?= .
+CXXFLAGS ?= -O2
+CXXFLAGS += -std=c++17 -pthread
+.PHONY: test cuda hip cuda-production cuda-deferred cuda-deferred-production
+test:
+	$(CXX) $(CXXFLAGS) test_tracker.cc -o $(OUT)/test-passive-tracker
+	$(OUT)/test-passive-tracker
+cuda:
+	$(CXX) $(CXXFLAGS) -shared -fPIC -I$(CUDA_HOME)/include shim.cc service.cc -ldl -o $(OUT)/libccld_passive_cuda.so
+cuda-production:
+	$(CXX) $(CXXFLAGS) -shared -fPIC -DHANDOFF_PRODUCTION -I$(CUDA_HOME)/include shim.cc service.cc -ldl -o $(OUT)/libccld_passive_cuda.so
+cuda-deferred:
+	$(CXX) $(CXXFLAGS) -shared -fPIC -DHANDOFF_LAZY_CUDA -I$(CUDA_HOME)/include shim.cc service.cc -ldl -o $(OUT)/libccld_passive_cuda.so
+cuda-deferred-production:
+	$(CXX) $(CXXFLAGS) -shared -fPIC -DHANDOFF_LAZY_CUDA -DHANDOFF_PRODUCTION -I$(CUDA_HOME)/include shim.cc service.cc -ldl -o $(OUT)/libccld_passive_cuda.so
+hip:
+	$(CXX) $(CXXFLAGS) -shared -fPIC -DHANDOFF_HIP -D__HIP_PLATFORM_AMD__=1 -I$(DTK_HOME)/hip/include shim.cc service.cc -ldl -o $(OUT)/libccld_passive_hip.so

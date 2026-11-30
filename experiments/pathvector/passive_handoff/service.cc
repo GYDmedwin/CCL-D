@@ -1,0 +1,151 @@
+#include "service.hpp"
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace handoff {
+Tracker& tracker() {
+  static auto* state = new Tracker;
+  return *state;
+}
+static std::string details() {
+  auto& t=tracker();
+  std::ostringstream out;
+#ifdef HANDOFF_PRODUCTION
+  out<<"{\"diagnostic_counters_enabled\":false,\"actually_queried\":"<<t.actual_native_queries<<"}\n";
+#else
+  auto api=[&](const char* n, const Tracker::ApiCounts& a) {
+    out<<'\"'<<n<<"\":{\"valid\":"<<a.valid<<",\"empty\":"<<a.empty<<",\"failed\":"<<a.failed
+       <<",\"last_error\":"<<a.last_error<<"},";
+  };
+  out<<'{';
+  api("stream_context",t.stream_context); api("stream_device",t.stream_device);
+  api("current_context",t.current_context); api("current_device",t.current_device);
+  out<<"\"first_cold_entry_ordinals\":[";
+  for (size_t i=0;i<std::min<uint64_t>(t.cold_count.load(),t.cold_ordinals.size());++i)
+    out<<(i?",":"")<<t.cold_ordinals[i];
+  out<<"],\"last_cold_entry_ordinal\":"<<t.last_cold_ordinal<<',';
+  out<<"\"event_creates\":"<<t.event_creates<<",\"stream_creates\":"<<t.stream_creates
+     <<",\"context_reads\":"<<t.context_reads<<",\"device_reads\":"<<t.device_reads
+     <<",\"enters\":"<<t.enters<<",\"actually_queried\":"<<t.actual_native_queries
+     <<",\"event_live_evictions\":"<<t.event_live_evictions<<",\"stream_live_evictions\":"<<t.stream_live_evictions
+     <<",\"event_capacity_rejections\":"<<t.event_capacity_rejections
+     <<",\"stream_capacity_rejections\":"<<t.stream_capacity_rejections
+     <<",\"enter_outcome\":{";
+  for (size_t i=0;i<t.reasons.size();++i)
+    out<<(i?",":"")<<'\"'<<why_names[i]<<"\":"<<t.reasons[i];
+  out<<"}}\n";
+#endif
+  return out.str();
+}
+static void reply(int fd) {
+  char buf[192];
+  size_t used=0;
+  while (used+1<sizeof(buf)) {
+    ssize_t n=recv(fd,buf+used,sizeof(buf)-1-used,0);
+    if (n<=0) return;
+    used+=n;
+    if (memchr(buf,'\n',used)) break;
+  }
+  buf[used]=0;
+  std::istringstream request(buf);
+  std::string verb,extra;
+  request>>verb;
+  std::ostringstream out;
+  auto& t=tracker();
+  if (verb=="DETAILS" && !(request>>extra)) out<<details();
+  else if (verb=="STATS" && !(request>>extra)) {
+    out<<"STATS "<<t.records<<' '<<t.waits<<' '<<t.enters<<' '<<t.bound<<' '<<t.queries<<' '<<t.native_queries<<'\n';
+  } else {
+    uint64_t comm,op,expected;
+    if (verb!="QUERY" || !(request>>std::hex>>comm>>std::dec>>op>>expected) || (request>>extra)) return;
+    auto r=t.query(comm,op,expected,probe);
+    out<<"STATE "<<label(r.state)<<' '<<r.generation<<'\n';
+  }
+  auto s=out.str(); (void)send(fd,s.data(),s.size(),MSG_NOSIGNAL);
+}
+static void final_stats() {
+  const char* dir=getenv("CCLD_HANDOFF_STATS_DIR");
+  const char* rank=getenv("RANK");
+  if (!dir || !*dir || !rank || !*rank || strspn(rank,"0123456789")!=strlen(rank)) return;
+  auto& t=tracker();
+  const auto path=std::string(dir)+"/rank-"+rank+"-"+std::to_string(getpid())+".stats";
+  std::ofstream out(path+".tmp");
+  out<<"STATS "<<t.records<<' '<<t.waits<<' '<<t.enters<<' '<<t.bound<<' '<<t.queries<<' '<<t.native_queries<<'\n';
+  out.close();
+  if (out) rename((path+".tmp").c_str(),path.c_str());
+  std::ofstream extra(path+".details.tmp");
+  extra<<details(); extra.close();
+  if (extra) rename((path+".details.tmp").c_str(),(path+".details.json").c_str());
+}
+class Service {
+  std::string dir,filename;
+  int listener{-1};
+  std::mutex registry;
+  std::set<std::pair<uint64_t,int>> registered;
+public:
+  Service() {
+    std::atexit(final_stats);
+    const char* p=getenv("CCLD_HANDOFF_DIR");
+    if (!p || !*p) return;
+    dir=p;
+    filename="rank-process-"+std::to_string(getpid())+".sock";
+    const auto path=dir+"/"+filename;
+    sockaddr_un addr{};
+    if (path.size()>=sizeof(addr.sun_path)) { fprintf(stderr,"CCL-D passive socket path too long\n"); return; }
+    addr.sun_family=AF_UNIX;
+    memcpy(addr.sun_path,path.c_str(),path.size()+1);
+    listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+    if (listener<0 || bind(listener,reinterpret_cast<sockaddr*>(&addr),sizeof(addr)) ||
+        chmod(path.c_str(),0600) || listen(listener,16)) {
+      perror("CCL-D passive listener"); if (listener>=0) close(listener); listener=-1; return;
+    }
+    std::thread([this] {
+      for (;;) {
+        int fd=accept4(listener,nullptr,nullptr,SOCK_CLOEXEC);
+        if (fd<0) { if (errno==EINTR) continue; return; }
+        timeval limit{0,250000};
+        setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&limit,sizeof(limit));
+        reply(fd); close(fd);
+      }
+    }).detach();
+  }
+  void publish(uint64_t c,int member) {
+    if (listener<0) return;
+    // Rank labels usually alternate among a small set of process groups.
+    using Key=std::pair<uint64_t,int>;
+    static thread_local std::array<Key,8> recently{};
+    static thread_local std::array<bool,8> valid{};
+    auto slot=hash(c ^ hash(static_cast<uint32_t>(member)))%recently.size();
+    Key key{c,member};
+    if (valid[slot] && recently[slot]==key) return;
+    std::lock_guard<std::mutex> g(registry);
+    if (registered.insert(key).second) {
+      char alias[96];
+      snprintf(alias,sizeof(alias),"/%016llx-%d.sock",static_cast<unsigned long long>(c),member);
+      if (symlink(filename.c_str(),(dir+alias).c_str())) perror("CCL-D passive register (use a fresh local directory)");
+    }
+    recently[slot]=key; valid[slot]=true;
+  }
+};
+void publish_endpoint(uint64_t c,int member) {
+  static auto* service=new Service;
+  service->publish(c,member);
+}
+}
+extern "C" void ccldPassiveEnter(uint64_t c,uint64_t op,int rank,int device,uintptr_t stream,int valid) {
+  handoff::tracker().enter(c,op,rank,device,stream,valid!=0);
+  if (valid) handoff::publish_endpoint(c,rank);
+}
+extern "C" void ccldPassiveDiscard(uint64_t c,uint64_t op) { handoff::tracker().discard(c,op); }
