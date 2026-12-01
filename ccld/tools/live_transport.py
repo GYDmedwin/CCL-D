@@ -1,8 +1,9 @@
 """Node-local telemetry buffer and remote, cursor-based binary pulls."""
 import argparse
 import asyncio
+import json
 from collections import Counter, defaultdict
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import hmac
 from itertools import groupby
@@ -12,12 +13,14 @@ from pathlib import Path
 import secrets
 import signal
 import socket
+import sys
 import stat
 import struct
 import time
 import zlib
 
 from .decode_ccld_binary import Event, RANK_STREAM_LOST, FRAGMENT_KINDS, FRAGMENT_VERSION, RECORD_BYTES, TREE_WAIT
+from .node_heartbeat import PROTOCOL as WAKEUP_PROTOCOL, WakeupHeartbeat
 from .wait_memory import WAIT_ROW
 from .wait_observation import LIMIT, evidence_record, peer_process, process_groups, receive_wait, wait_socket
 
@@ -54,6 +57,10 @@ class NodeBuffer:
         self.end = 0
         self.failed = 0
         self.active = 0
+        self.heartbeat = None
+        self.compact_encoder = None
+        self.pathvector = None
+        self.pathvector_rank_socket = Counter()
         self.process_streams = defaultdict(Counter)
         self.binding_since = defaultdict(dict)
         self.wait_pages = {}
@@ -63,6 +70,8 @@ class NodeBuffer:
         self.next_wait_id = 0
 
     def append(self, raw):
+        if self.pathvector is not None and not self.pathvector.offer(raw):
+            return
         self.records[self.end % len(self.records)] = raw
         self.end += 1
 
@@ -187,6 +196,21 @@ def rank_stream_lost_record(identity, op_count, exited):
 
 
 async def receive_rank(reader, writer, buffer):
+    if buffer.pathvector is not None:
+        # Retain the queried socket option for audit. Linux AF_UNIX stream
+        # queue pressure is controlled by the peer's send budget.
+        options = buffer.pathvector_rank_socket
+        options["connections"] += 1
+        stream = writer.get_extra_info("socket")
+        if stream is not None:
+            try:
+                before = stream.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+                options[f"reported_before_{before}"] += 1
+                stream.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+                after = stream.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+                options[f"reported_after_{after}"] += 1
+            except OSError as error:
+                options[f"errno_{error.errno}"] += 1
     buffer.active += 1
     process = peer_process(writer)
     ranks = {}
@@ -216,6 +240,10 @@ async def receive_rank(reader, writer, buffer):
                 elif rank_identity not in ranks:
                     raise ValueError('event belongs to an unregistered rank')
                 ranks[rank_identity] = max(ranks[rank_identity], op_count)
+                if kind == 6:
+                    from .decode_ccld_binary import decode_record
+                    loss = decode_record(raw)
+                    print(f"CCLD_SOURCE_DROP {json.dumps(loss, default=str)}", flush=True)
                 buffer.append(raw)
                 if kind == 8:
                     del ranks[rank_identity]
@@ -236,6 +264,7 @@ async def receive_rank(reader, writer, buffer):
                 if not exited and buffer.process_streams.get(process, {}).get(identity, 0) > 1:
                     # The same live process has already registered this rank on a replacement stream.
                     continue
+                print(f"CCLD_STREAM_LOST {identity} {last_op} {exited}", flush=True)
                 buffer.append(rank_stream_lost_record(identity, last_op, exited))
         elif not seen or remainder:
             buffer.failed += 1
@@ -270,6 +299,13 @@ async def serve_pull(reader, writer, buffer, token):
             elif protocol == CLOCK_PROTOCOL and cursor == 0:
                 writer.write(CLOCK_RESPONSE.pack(CLOCK_PROTOCOL, buffer.epoch, received,
                                                  time.monotonic_ns(), buffer.hostname))
+            elif protocol == WAKEUP_PROTOCOL and buffer.heartbeat is not None:
+                writer.write(buffer.heartbeat.reply(buffer.epoch, received, buffer.hostname, cursor))
+            elif buffer.compact_encoder is not None:
+                from .compact_transport import COMPACT, DETAIL, reply
+                if protocol not in (COMPACT, DETAIL):
+                    return
+                await reply(reader, writer, buffer, protocol, cursor)
             else:
                 return
             await asyncio.wait_for(writer.drain(), timeout=2)
@@ -404,7 +440,7 @@ async def sample_clock(host, port, token, timeout, *, connection=None):
     return await request_node(host, port, timeout, exchange, connection)
 
 
-async def serve(path, bind, port, capacity, token, compress=True):
+async def serve(path, bind, port, capacity, token, compress=True, *, scope=False):
     source_directory = path.parent.stat()
     if source_directory.st_uid != os.getuid() or stat.S_IMODE(source_directory.st_mode) & 0o077:
         raise ValueError('the rank socket must be in a private directory owned by the job user')
@@ -414,6 +450,27 @@ async def serve(path, bind, port, capacity, token, compress=True):
     node = NodeBuffer(capacity, compress)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
+    if scope:
+        from .compact_codec import Encoder
+        node.compact_encoder = Encoder()
+        test_delay = int(os.environ.get('CCLD_HEARTBEAT_TEST_DELAY_MS', '0'))
+        node.heartbeat = WakeupHeartbeat(100, test_delay)
+        if test_delay:
+            loop.add_signal_handler(signal.SIGUSR1, node.heartbeat.delay_next.set)
+    if path_run := os.environ.get('CCLD_PATHVECTOR_DIR'):
+        from .pathvector.worker import PathVectorWorker
+        if not scope:
+            raise ValueError('path-vector needs the V2 scope heartbeat')
+        receiver_cpu = os.environ.get('CCLD_PV_RECEIVER_CPU')
+        worker_cpu = os.environ.get('CCLD_PV_WORKER_CPU')
+        node.pathvector = PathVectorWorker(
+            Path(path_run), bind, token, node.heartbeat,
+            record_bytes=RECORD_BYTES,
+            receiver_cpu=int(receiver_cpu) if receiver_cpu is not None else None,
+            worker_cpu=int(worker_cpu) if worker_cpu is not None else None,
+            probe_ms=int(os.environ.get('CCLD_PV_PROBE_MS', 30)),
+            hang_ms=int(os.environ.get('CCLD_PV_HANG_MS', 1000)),
+            timeout_ms=int(os.environ.get('CCLD_PV_TIMEOUT_MS', 150)))
     for signum in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(signum, stop.set)
     local = await asyncio.start_unix_server(lambda r, w: receive_rank(r, w, node), str(path), backlog=256)
@@ -423,8 +480,11 @@ async def serve(path, bind, port, capacity, token, compress=True):
         try:
             tcp = await asyncio.start_server(lambda r, w: serve_pull(r, w, node, token), bind, port)
             try:
-                print(f'CCLD_NODE_READY {bind}:{tcp.sockets[0].getsockname()[1]}', flush=True)
-                await stop.wait()
+                with node.heartbeat or nullcontext():
+                    if node.pathvector is not None:
+                        node.pathvector.start()
+                    print(f'CCLD_NODE_READY {bind}:{tcp.sockets[0].getsockname()[1]}', flush=True)
+                    await stop.wait()
             finally:
                 tcp.close()
                 await tcp.wait_closed()
@@ -436,6 +496,18 @@ async def serve(path, bind, port, capacity, token, compress=True):
         local.close()
         await local.wait_closed()
         path.unlink(missing_ok=True)
+        if node.pathvector is not None:
+            await node.pathvector.close()
+            from .pathvector.agent import atomic_json
+            index = node.pathvector.index
+            try:
+                await asyncio.to_thread(
+                    atomic_json, Path(path_run) / f'pv-rank-socket-{index}.json',
+                    dict(requested_bytes=4 * 1024 * 1024,
+                         socket_options=dict(node.pathvector_rank_socket)))
+            except OSError as error:
+                print(f'CCL-D Path-Vector socket receipt failed: {error}',
+                      file=sys.stderr, flush=True)
 
 
 def main():
@@ -445,12 +517,14 @@ def main():
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--records', type=int, default=16384, help='maximum number of retained records on this node')
     p.add_argument('--no-compress', action='store_true', help='send raw telemetry batches')
+    p.add_argument('--scope', action='store_true', help='enable compact scope pulls and 100 ms wakeup samples')
     args = p.parse_args()
     if not 0 <= args.port < 65536 or args.records < MAX_PULL:
         p.error(f'port out of range or --records below {MAX_PULL}')
     os.umask(0o077)
     try:
-        asyncio.run(serve(args.socket, args.bind, args.port, args.records, job_token(), not args.no_compress))
+        asyncio.run(serve(args.socket, args.bind, args.port, args.records, job_token(), not args.no_compress,
+                          scope=args.scope))
     except (OSError, ValueError) as exc:
         p.exit(1, f'CCL-D node agent: {exc}\n')
 

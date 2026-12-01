@@ -1,120 +1,176 @@
-# CCL-D for NCCL
+# CCL-D · HPDC research prototype
 
-CCL-D detects and locates slow or stalled collective operations in distributed
-training. This branch instruments NVIDIA NCCL **v2.24.3-1**. GPU kernels write
-progress counters to mapped host memory. Rank-local monitors sample the
-counters, node agents buffer the records in memory, and a separate CPU
-analyzer pulls those records over the job network.
+This branch implements online diagnosis and holdout evaluation for NCCL and RCCL.
+The training ranks publish telemetry to a node-local agent. A separate CPU
+observer pulls compact summaries, follows suspected stalls through the agents,
+and requests raw evidence when it needs to distinguish causes. Both accelerator
+backends use the same agent, observer, notice protocol, and scorer.
 
-[Paper](https://doi.org/10.1145/3774934.3786429) · [RCCL version](https://github.com/GYDmedwin/CCL-D/tree/rccl) · [Validation results](RESULTS.md)
+| Accelerator | Collective library | Source branch | Example target |
+| --- | --- | --- | --- |
+| NVIDIA H100 | NCCL 2.24.3 | `main` | `sm_90` |
+| Hygon BW1000 | RCCL 2.22.3-1 | `rccl` | `gfx936` |
+
+[`backends/versions.json`](backends/versions.json) records the exact base
+commits. The builder exports one base into a private directory, adds the
+optional host hook, and produces the collective library and its CUDA or HIP
+handoff sidecar. The [RC1 frozen branch](https://github.com/hpdss-group/CCL-D/tree/hpdc-rc1-freeze-20261201)
+preserves the original holdout implementation and evaluation contract.
 
 ## Build
 
-Use Linux, a CUDA and C++ toolchain, and Python 3.9 or later. This example
-builds for H100. Set `CUDA_HOME` to your toolkit and adjust `NVCC_GENCODE` for
-your GPU. The build writes `build/lib/libnccl.so.2`.
+Use Linux, Git, GNU Make, a C++17 compiler, and Python 3.10 or later. Use a CUDA
+toolkit for NCCL. For RCCL, activate the HIP or Hygon DTK environment, including
+CMake and the SDK's `hipify-perl`. On the training nodes use a matching CUDA or
+HIP build of PyTorch. Select the architecture exposed by the allocated devices.
 
-```bash
-git clone https://github.com/GYDmedwin/CCL-D.git
+```sh
+git clone --branch hpdc https://github.com/hpdss-group/CCL-D.git
 cd CCL-D
-make -j8 src.build CUDA_HOME=/usr/local/cuda \
-  NVCC_GENCODE='-gencode=arch=compute_90,code=sm_90'
+```
+
+### NCCL
+
+```sh
+python3 -m hpdc.build nccl --checkout "$PWD" --output build/nccl \
+  --sdk "$CUDA_HOME" --arch sm_90 --jobs 16
+```
+
+### RCCL
+
+```sh
+python3 -m hpdc.build rccl --checkout "$PWD" --output build/rccl \
+  --sdk "$ROCM_PATH" --arch gfx936 --jobs 16
+```
+
+Each output directory is new and contains `build.json` with the backend
+revision, runtime paths and file hashes. The builder can fetch the pinned
+commit when `--checkout` is omitted. For an offline build, export the pinned
+commit with `git archive --format=tar <commit> > base.tar` and use
+`--archive base.tar`.
+
+## Run a two-rank check
+
+Allocate two idle accelerators on one node and expose both to PyTorch through
+the scheduler or device visibility configuration. Run the matching command
+from the checkout.
+
+```sh
+# CUDA PyTorch environment
+python3 -m hpdc.smoke --package build/nccl --output runs/nccl-smoke
+
+# HIP/DTK PyTorch environment
+python3 -m hpdc.smoke --package build/rccl --output runs/rccl-smoke
+```
+
+If PyTorch lives in a separate environment, pass `--torch-python` with that
+interpreter path. The check starts a node agent and a separate observer
+process. Each rank verifies the library and sidecar it loads, checks the
+numerical result of each AllReduce, and writes a receipt. Rank 1 delays entry
+to one AllReduce. The shared scorer checks the first reported root, telemetry
+coverage, and primary alerts during the healthy steps. See
+`smoke-report.json`, `score.json`, and the per-process logs in the run directory.
+
+## Connect a training job
+
+Run an agent on each training node and place the observer on a CPU host that
+can reach the agents. The example uses one world communicator with a known
+schedule. For FSDP or 3D schedules, give the observer the relevant
+communicator-to-rank mapping and operation schedule with `--layout`. Put the
+same registry in `$RUN/scope-layout.json` for the agents before training.
+The [RC1 documentation](https://github.com/hpdss-group/CCL-D/tree/hpdc-rc1-freeze-20261201/experiments/pathvector)
+has the registered-schedule and evaluation examples.
+
+1. Set a common `CCLD_PULL_TOKEN` to a random 32-byte token encoded as hex
+   and set `RUN` to a private directory shared by the training nodes and
+   observer. Share the token through the job environment. Set `PACKAGE` to the
+   selected build output on each host and export
+   `PYTHONPATH="$PACKAGE/python${PYTHONPATH:+:$PYTHONPATH}"` where the agents and
+   observer run. Run those modules outside the source checkout so Python
+   loads the built native extensions.
+
+2. On each training node, provision one private directory for the Unix
+   sockets. Export these variables in the environment inherited by the local
+   ranks and agent. Set `TRAIN_HOST` to the node address reachable from the
+   observer and `WORLD_SIZE` to the number of training ranks.
+
+   ```sh
+   LOCAL=$(mktemp -d)
+   export NCCL_CCLD_NODE_SOCKET="$LOCAL/ranks.sock"
+   export CCLD_HANDOFF_DIR="$LOCAL/handoff"
+   mkdir -m 700 "$CCLD_HANDOFF_DIR"
+   export CCLD_PATHVECTOR_DIR="$RUN"
+   export CCLD_PV_WORLD="$WORLD_SIZE" CCLD_PV_PERIOD=1 CCLD_PV_FIRST=1
+   export CCLD_PV_WARMUP_STEPS=20
+   python3 -m ccld.tools.live_transport --socket "$NCCL_CCLD_NODE_SOCKET" \
+     --bind "$TRAIN_HOST" --port 0 --scope --no-compress &
+   AGENT_PID=$!
+   ```
+
+   Each `CCLD_NODE_READY` line gives the endpoint for the observer. Keep the
+   agents running while the ranks and observer finish.
+
+3. On the CPU host, launch the observer with one `--node host:port` per
+   training node and the number of measured steps following warmup. With the
+   flat schedule above, the first operation ordinal is 1 and each step has
+   one collective.
+
+   ```sh
+   export CCLD_PV_PASSIVE_HANDOFF=1
+   python3 -m ccld.analyzer.scope.compact_scope \
+     --node "$NODE_A" --node "$NODE_B" --world-size "$WORLD_SIZE" \
+     --period 1 --first-op 1 --warmup 20 --steps "$MEASURED_STEPS" \
+     --backend native --pathvector-notices "$RUN" --report "$RUN/scope-report.json" &
+   OBSERVER_PID=$!
+   ```
+
+4. After `CCLD_ANALYZER_READY`, export the settings below for the training
+   ranks and use the usual PyTorch launcher. Select the `LD_PRELOAD` line that
+   matches `PACKAGE`. Set the SDK's runtime library path through your CUDA
+   or HIP environment.
+
+   ```sh
+   export NCCL_CCLD_ENABLE=1 NCCL_CCLD_MODE=1 NCCL_CCLD_WAIT_ENABLE=1
+   export NCCL_CCLD_COMPLETION=event NCCL_CCLD_REUSE_NCCL_COMPLETION_EVENT=0
+   export NCCL_CCLD_POLL_US=200 NCCL_CCLD_FRAME_BLOCKS=64 NCCL_CCLD_QUEUE_SLOTS=4096
+
+   # NCCL
+   export LD_PRELOAD="$PACKAGE/lib/libccld_passive_cuda.so:$PACKAGE/lib/libnccl.so.2"
+   # RCCL
+   export LD_PRELOAD="$PACKAGE/lib/libccld_passive_hip.so:$PACKAGE/lib/librccl.so.1.0"
+   ```
+
+   Once the ranks have exited normally, send `SIGTERM` to the observer on
+   its host. When `$RUN/pv-input-drained` appears, send `SIGTERM` to the agent
+   on each training host. The observer writes `scope-report.json` and the
+   subscriber notices. Telemetry flows over the live pull and inquiry
+   connections. The shared directory holds registration and evaluation
+   receipts.
+
+## Score a captured run
+
+With an approved holdout plan and its recorded SHA-256, seal the capture
+directory and score its observer receipts. The same scorer handles both
+backends. For a normalized truth file and observer notice stream, use the
+last command directly.
+
+```sh
+CAPTURE_SHA=$(python3 -m hpdc.scoring.holdout_run seal "$RUN" "$SEAL")
+python3 -m hpdc.scoring.holdout_run score \
+  "$RUN" "$SEAL" "$CAPTURE_SHA" "$PLAN" "$PLAN_SHA" pathvector "$SCORE_DIR"
+python3 -m hpdc.scoring.holdout_score "$TRUTH" "$NOTICES"
+```
+
+## Validation
+
+See [PROGRESS.md](PROGRESS.md) for the platform integration checks.
+CPU-side regression tests run with:
+
+```sh
+python3 -m unittest discover -s tests
 python3 -m unittest discover -s ccld/tests
+make -C backends/handoff test OUT="$(mktemp -d)"
 ```
 
-The H100 validation used CUDA 12.8.2. See the
-[NCCL build options](README.NVIDIA.md#build).
-
-## Run with your training job
-
-Use the same CCL-D revision for the agents and analyzer. Generate one token
-with `openssl rand -hex 32` and export it as `CCLD_PULL_TOKEN` wherever the
-agents or analyzer run.
-
-1. **Start one agent per training node.** Set `TRAIN_NODE_ADDR` to the node
-   address reachable from the analyzer. Keep the local socket path for
-   that node's training ranks.
-
-   ```bash
-   socket_dir="$(mktemp -d)"
-   export NCCL_CCLD_NODE_SOCKET="$socket_dir/ccld.sock"
-   python3 -m ccld.tools.live_transport \
-     --socket "$NCCL_CCLD_NODE_SOCKET" --bind "$TRAIN_NODE_ADDR" --port 0
-   ```
-
-2. **Start the analyzer on a CPU host.** Use the `HOST:PORT` shown in each
-   agent's `CCLD_NODE_READY` line. The analyzer prints JSON decisions to
-   standard output.
-
-   ```bash
-   python3 -m ccld.analyzer.live --node "$AGENT_A" --node "$AGENT_B" \
-     --baseline-ms 1 --baseline-scope signature --poll-s 0.2
-   ```
-
-3. **Launch training with the instrumented library.** Export the agent
-   socket for each node into that node's training ranks. Set
-   `CCLD_NCCL_LIB` to the build's library directory and use the job's
-   existing PyTorch or MPI launcher.
-
-   ```bash
-   export NCCL_CCLD_NODE_SOCKET=/path/to/local/ccld.sock
-   export CCLD_NCCL_LIB=/path/to/CCL-D/build/lib
-   export NCCL_CCLD_ENABLE=1 NCCL_CCLD_MODE=1
-   export LD_LIBRARY_PATH="$CCLD_NCCL_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-   export LD_PRELOAD="$CCLD_NCCL_LIB/libnccl.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
-   ```
-
-Keep the agents running until the analyzer drains their buffers. See the
-[deployment guide](ccld/docs/live.md) for retention, pull tuning, and observed
-waits between communicators.
-
-Reserve one physical CPU core for each node agent on busy training hosts.
-Bind the agent to that core and exclude its logical CPUs from the
-training ranks' affinity masks. Run the analyzer on a separate CPU
-allocation.
-
-### Slurm FSDP example
-
-Run from a shared checkout with your CUDA PyTorch environment active. The
-example starts node agents and runs the analyzer on the batch host. It
-checks the NCCL library loaded by every rank and saves the training timings,
-losses, and diagnostic output under `runs/fsdp-$SLURM_JOB_ID`.
-
-```bash
-export CCLD_ROOT="$PWD"
-CCLD_PROFILE=smoke sbatch --account YOUR_ACCOUNT --partition YOUR_GPU_PARTITION \
-  ccld/slurm/fsdp_train.sh
-```
-
-## Diagnose collectives
-
-H1 identifies a rank that has yet to enter a collective. H2 uses mismatched
-signatures or partial completion. H3 uses stalled progress. A node agent
-can also report a verified rank process exit. Slow diagnoses can identify
-delayed entry, communication slowdown, or both. The analyzer reports the
-evidence and any root ranks it can confirm.
-
-### Directional waits
-
-- **Ring/Simple or Ring/LL.** Set `NCCL_ALGO=Ring` and
-  `NCCL_CCLD_WAIT_ENABLE=1` on the training ranks. For mixed slowdown across hosts,
-  add `--ring-wait-phases` and `--baseline-scope signature` to the analyzer.
-- **Tree/Simple AllReduce.** Set `NCCL_ALGO=Tree NCCL_PROTO=Simple` and
-  `NCCL_CCLD_TREE_WAIT_ENABLE=1`. For mixed slowdown across hosts, set
-  `NCCL_CCLD_TREE_SNAPSHOT_MS=1` and add `--tree-cross-host-phases` and
-  `--baseline-scope signature` to the analyzer. The analyzer bounds the
-  host clock offsets and compares Tree edge waits after the ranks enter.
-  The faster snapshot interval applies to active Tree operations.
-
-See the [telemetry reference](ccld/docs/telemetry.md) and the
-[replay and fault-injection examples](ccld/docs/experiments.md).
-
-## License and citation
-
-See the [NCCL license](LICENSE.txt), [NVTX license](LICENSE-NVTX.txt),
-[CCL-D license](LICENSE-CCLD.txt), and
-[third-party notices](THIRD_PARTY_NOTICES.md).
-
-Yida Gu, Fakang Wang, et al., *CCL-D: A High-Precision Diagnostic System for
-Slow and Hang Anomalies in Large-Scale Model Training*, PPoPP 2026.
-[DOI](https://doi.org/10.1145/3774934.3786429).
+See [LICENSE-CCLD.txt](LICENSE-CCLD.txt) and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for licensing.

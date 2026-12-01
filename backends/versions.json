@@ -1,0 +1,13 @@
+{
+  "repository": "https://github.com/hpdss-group/CCL-D.git",
+  "nccl": {
+    "branch": "main",
+    "commit": "519b6c476fe7ef8fdfaefb0dfa1e53a229f15579",
+    "version": "2.24.3"
+  },
+  "rccl": {
+    "branch": "rccl",
+    "commit": "b39be7cc16a8257fad75c625503a6f8f7b53a8b7",
+    "version": "2.22.3-1"
+  }
+}
