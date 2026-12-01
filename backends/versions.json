@@ -1,5 +1,5 @@
 {
-  "repository": "https://github.com/hpdss-group/CCL-D.git",
+  "repository": "https://github.com/GYDmedwin/CCL-D.git",
   "nccl": {
     "branch": "main",
     "commit": "519b6c476fe7ef8fdfaefb0dfa1e53a229f15579",

@@ -76,15 +76,22 @@ def build(args):
     sdk = args.sdk.resolve()
     output = args.output.resolve()
     output.mkdir(parents=True)
-    source, native, lib = [output / name for name in ("source", "native", "lib")]
+    source = output / "source"
     unpack_source(selection, source, args.checkout, args.archive)
     probe = source / "src/misc/ccld.cc"
     modified = probe.with_name("ccld-hpdc.cc")
     run(sys.executable, HANDOFF / "patch_host.py", probe, modified)
     modified.replace(probe)
-    library, target, sidecar = build_native(args.backend, source, native, sdk, args.arch, args.jobs)
+    built = build_native(args.backend, source, output / "native", sdk, args.arch, args.jobs)
+    package_build(args, output, sdk, built)
+
+
+def package_build(args, output, sdk, built):
+    selection = VERSIONS[args.backend]
+    library, target, sidecar = built
     if not library.is_file():
         raise FileNotFoundError(library)
+    lib = output / "lib"
     lib.mkdir()
     (lib / library.name).symlink_to(os.path.relpath(library, lib))
     run("make", "-C", HANDOFF, target, f"OUT={lib}", f"CUDA_HOME={sdk}", f"DTK_HOME={sdk}")

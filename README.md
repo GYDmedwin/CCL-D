@@ -11,11 +11,12 @@ backends use the same agent, observer, notice protocol, and scorer.
 | NVIDIA H100 | NCCL 2.24.3 | `main` | `sm_90` |
 | Hygon BW1000 | RCCL 2.22.3-1 | `rccl` | `gfx936` |
 
-[`backends/versions.json`](backends/versions.json) records the exact base
-commits. The builder exports one base into a private directory, adds the
+The builder exports one pinned base into a private directory, adds the
 optional host hook, and produces the collective library and its CUDA or HIP
-handoff sidecar. The [RC1 frozen branch](https://github.com/hpdss-group/CCL-D/tree/hpdc-rc1-freeze-20261201)
-preserves the original holdout implementation and evaluation contract.
+handoff sidecar. [Backend revisions](backends/versions.json)
+
+The original holdout implementation and evaluation contract are preserved in
+the [RC1 frozen branch](https://github.com/GYDmedwin/CCL-D/tree/hpdc-rc1-freeze-20261201).
 
 ## Build
 
@@ -25,7 +26,7 @@ CMake and the SDK's `hipify-perl`. On the training nodes use a matching CUDA or
 HIP build of PyTorch. Select the architecture exposed by the allocated devices.
 
 ```sh
-git clone --branch hpdc https://github.com/hpdss-group/CCL-D.git
+git clone --branch hpdc https://github.com/GYDmedwin/CCL-D.git
 cd CCL-D
 ```
 
@@ -75,11 +76,11 @@ coverage, and primary alerts during the healthy steps. See
 
 Run an agent on each training node and place the observer on a CPU host that
 can reach the agents. The example uses one world communicator with a known
-schedule. For FSDP or 3D schedules, give the observer the relevant
-communicator-to-rank mapping and operation schedule with `--layout`. Put the
-same registry in `$RUN/scope-layout.json` for the agents before training.
-The [RC1 documentation](https://github.com/hpdss-group/CCL-D/tree/hpdc-rc1-freeze-20261201/experiments/pathvector)
-has the registered-schedule and evaluation examples.
+schedule. For FSDP or 3D schedules, write the communicator-to-rank mapping
+and operation schedule to `$RUN/scope-layout.json` before training. Give
+the observer `--layout "$RUN/scope-layout.json"` in place of the flat
+schedule arguments `--world-size`, `--period`, and `--first-op`.
+[Registered-schedule examples](https://github.com/GYDmedwin/CCL-D/tree/hpdc-rc1-freeze-20261201/experiments/pathvector)
 
 1. Set a common `CCLD_PULL_TOKEN` to a random 32-byte token encoded as hex
    and set `RUN` to a private directory shared by the training nodes and
@@ -125,19 +126,33 @@ has the registered-schedule and evaluation examples.
    ```
 
 4. After `CCLD_ANALYZER_READY`, export the settings below for the training
-   ranks and use the usual PyTorch launcher. Select the `LD_PRELOAD` line that
-   matches `PACKAGE`. Set the SDK's runtime library path through your CUDA
-   or HIP environment.
+   ranks. Set the SDK's runtime library path through your CUDA or HIP
+   environment.
 
    ```sh
    export NCCL_CCLD_ENABLE=1 NCCL_CCLD_MODE=1 NCCL_CCLD_WAIT_ENABLE=1
    export NCCL_CCLD_COMPLETION=event NCCL_CCLD_REUSE_NCCL_COMPLETION_EVENT=0
    export NCCL_CCLD_POLL_US=200 NCCL_CCLD_FRAME_BLOCKS=64 NCCL_CCLD_QUEUE_SLOTS=4096
+   ```
 
-   # NCCL
+   For NCCL, preload the CUDA handoff and the NCCL library.
+
+   ```sh
    export LD_PRELOAD="$PACKAGE/lib/libccld_passive_cuda.so:$PACKAGE/lib/libnccl.so.2"
-   # RCCL
+   ```
+
+   For RCCL, preload the HIP handoff and the RCCL library.
+
+   ```sh
    export LD_PRELOAD="$PACKAGE/lib/libccld_passive_hip.so:$PACKAGE/lib/librccl.so.1.0"
+   ```
+
+   Launch the distributed job with one `torchrun` per node.
+
+   ```sh
+   torchrun --nnodes "$NNODES" --nproc-per-node "$LOCAL_WORLD_SIZE" \
+     --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR" \
+     --master-port "$MASTER_PORT" "$TRAIN_SCRIPT"
    ```
 
    Once the ranks have exited normally, send `SIGTERM` to the observer on
@@ -164,7 +179,7 @@ python3 -m hpdc.scoring.holdout_score "$TRUTH" "$NOTICES"
 ## Validation
 
 See [PROGRESS.md](PROGRESS.md) for the platform integration checks.
-CPU-side regression tests run with:
+Run the CPU-side regression tests from the checkout.
 
 ```sh
 python3 -m unittest discover -s tests
