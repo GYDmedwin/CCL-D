@@ -10,7 +10,7 @@ GROUP_SCOPE = "in_collective_stall"
 UNRESOLVED = "inputs_ready_execution_unresolved"
 
 
-async def decide(comm, op, members, query, inspect):
+async def decide(comm, op, members, query, inspect, inspect_many=None):
     """query returns (state, native event generation). inspect returns (admission, positive kernel evidence)."""
     ranks = tuple(members)
     evidence = dict(comm=comm, op=op, members=list(ranks), started_ns=time.monotonic_ns())
@@ -19,6 +19,8 @@ async def decide(comm, op, members, query, inspect):
         return dict(scope=scope, ranks=list(targets), reason=reason, evidence=evidence)
 
     async def admissions():
+        if inspect_many is not None:
+            return await inspect_many(comm, op, ranks)
         replies = await asyncio.gather(*(inspect(comm, op, r) for r in ranks))
         return dict(zip(ranks, replies))
 
@@ -140,7 +142,8 @@ class PassiveObserver:
     async def collect(self, key, row):
         comm, op = key
         try:
-            result = await decide(comm, op, self.relay.members(comm), self.relay.query, self.relay.evidence)
+            result = await decide(comm, op, self.relay.members(comm), self.relay.query,
+                                  self.relay.evidence, getattr(self.relay, "evidence_many", None))
         except (OSError, asyncio.TimeoutError) as exc:
             result = dict(scope=None, ranks=[], reason=type(exc).__name__, evidence=dict(comm=comm, op=op))
         scope = result["scope"]

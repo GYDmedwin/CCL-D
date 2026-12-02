@@ -189,10 +189,12 @@ def subscription(header, token):
 
 
 async def read_node(address, token, consume):
+    from ccld.tools.numeric_tcp import connect_tcp
+
     cursor = 0
     while True:
         try:
-            reader, writer = await asyncio.open_connection(*address, limit=1024 * 1024)
+            reader, writer = await connect_tcp(address, limit=1024 * 1024)
         except OSError:
             await asyncio.sleep(.1)
             continue
@@ -212,14 +214,18 @@ async def read_node(address, token, consume):
                     return cursor
                 consume(event)
                 cursor += 1
+                if cursor % 64 == 0:
+                    await asyncio.sleep(0)
         except ConnectionError:
             pass
         finally:
-            writer.close()
+            writer.transport.abort()
         await asyncio.sleep(.1)
 
 
 async def observe_stage(run, node_count, token, *, clock_rows=None, native_phase=None, passive_relay=None):
+    from ccld.tools.numeric_tcp import resolve_tcp
+
     index = NoticeIndex()
     cascade = CascadeIndex(clock_rows=clock_rows, gap_ms=int(os.environ.get("CCLD_PV_CASCADE_GAP_MS", "100")))
     layout_file = run / "scope-layout.json"
@@ -309,8 +315,15 @@ async def observe_stage(run, node_count, token, *, clock_rows=None, native_phase
             addresses = [json.loads(path.read_text()) for path in endpoints]
             if len({a["name"] for a in addresses}) != node_count or len(addresses) != node_count:
                 raise ValueError("Path-Vector observer endpoint membership differs")
-            tasks = [asyncio.create_task(read_node((a["bind"], a["port"]), token,
-                         lambda event, name=a["name"]: consume(event, name))) for a in addresses]
+            tcp_endpoints = await asyncio.gather(*(asyncio.to_thread(resolve_tcp, a["bind"], a["port"])
+                                                  for a in addresses))
+            prime_relay = getattr(passive_relay, "pre_resolve", None)
+            if prime_relay is not None:
+                prime_relay({(a["bind"], a["port"]): tcp
+                             for a, tcp in zip(addresses, tcp_endpoints)})
+            tasks = [asyncio.create_task(read_node(tcp, token,
+                         lambda event, name=a["name"]: consume(event, name)))
+                     for a, tcp in zip(addresses, tcp_endpoints)]
             totals = await asyncio.gather(*tasks)
             extra = {}
             if passive is not None:

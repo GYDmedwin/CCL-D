@@ -1,10 +1,10 @@
-# CCL-D · HPDC research prototype
+# CCL-D control plane for NCCL and RCCL
 
-This branch implements online diagnosis and holdout evaluation for NCCL and RCCL.
-The training ranks publish telemetry to a node-local agent. A separate CPU
-observer pulls compact summaries, follows suspected stalls through the agents,
-and requests raw evidence when it needs to distinguish causes. Both accelerator
-backends use the same agent, observer, notice protocol, and scorer.
+Training ranks publish telemetry to node-local agents. The agents trace stalls
+to the participating ranks using their local and peer observations. The central
+CPU observer reads compact summaries and verifies the training or
+communication boundary using targeted runtime queries. Both paths use the
+same registration, notice protocol, and scorer across NCCL and RCCL.
 
 | Accelerator | Collective library | Source branch | Example target |
 | --- | --- | --- | --- |
@@ -15,9 +15,6 @@ The builder exports one pinned base into a private directory, adds the
 optional host hook, and produces the collective library and its CUDA or HIP
 handoff sidecar. [Backend revisions](backends/versions.json)
 
-The original holdout implementation and evaluation contract are preserved in
-the [RC1 frozen branch](https://github.com/GYDmedwin/CCL-D/tree/hpdc-rc1-freeze-20261201).
-
 ## Build
 
 Use Linux, Git, GNU Make, a C++17 compiler, and Python 3.10 or later. Use a CUDA
@@ -26,7 +23,7 @@ CMake and the SDK's `hipify-perl`. On the training nodes use a matching CUDA or
 HIP build of PyTorch. Select the architecture exposed by the allocated devices.
 
 ```sh
-git clone --branch hpdc https://github.com/GYDmedwin/CCL-D.git
+git clone --branch dev/ccld-control-plane-20261202 https://github.com/GYDmedwin/CCL-D.git
 cd CCL-D
 ```
 
@@ -80,7 +77,6 @@ schedule. For FSDP or 3D schedules, write the communicator-to-rank mapping
 and operation schedule to `$RUN/scope-layout.json` before training. Give
 the observer `--layout "$RUN/scope-layout.json"` in place of the flat
 schedule arguments `--world-size`, `--period`, and `--first-op`.
-[Registered-schedule examples](https://github.com/GYDmedwin/CCL-D/tree/hpdc-rc1-freeze-20261201/experiments/pathvector)
 
 1. Set a common `CCLD_PULL_TOKEN` to a random 32-byte token encoded as hex
    and set `RUN` to a private directory shared by the training nodes and
@@ -103,6 +99,7 @@ schedule arguments `--world-size`, `--period`, and `--first-op`.
    export CCLD_PATHVECTOR_DIR="$RUN"
    export CCLD_PV_WORLD="$WORLD_SIZE" CCLD_PV_PERIOD=1 CCLD_PV_FIRST=1
    export CCLD_PV_WARMUP_STEPS=20
+   export CCLD_PV_BOOTSTRAP_RECORDS=131072
    python3 -m ccld.tools.live_transport --socket "$NCCL_CCLD_NODE_SOCKET" \
      --bind "$TRAIN_HOST" --port 0 --scope --no-compress &
    AGENT_PID=$!
@@ -110,6 +107,9 @@ schedule arguments `--world-size`, `--period`, and `--first-op`.
 
    Each `CCLD_NODE_READY` line gives the endpoint for the observer. Keep the
    agents running while the ranks and observer finish.
+   The startup buffer stores full records until the communicator layout is
+   published. It defaults to 65,536 records when the environment variable is
+   unset. Agent summaries expose its capacity and the number evicted.
 
 3. On the CPU host, launch the observer with one `--node host:port` per
    training node and the number of measured steps following warmup. With the
@@ -162,6 +162,41 @@ schedule arguments `--world-size`, `--period`, and `--first-op`.
    connections. The shared directory holds registration and evaluation
    receipts.
 
+## Independent clock calibration
+
+The optional clock service runs on a separate CPU and TCP port on each
+training node. It binds to the agent's verified network address and epoch.
+The client runs beside the observer on a separate CPU and samples every
+500 ms. Keep the calibration receipts with the observations for timestamp
+alignment and replay. The observer's regular heartbeat also records node
+agent scheduling.
+
+Start one server per Linux training node after its agent is ready.
+
+```sh
+taskset -c "$CLOCK_SERVER_CPU" python3 -m ccld.tools.clock_sync.server \
+  --upstream "$NODE_ENDPOINT" --agent-pid "$AGENT_PID" \
+  --cpu "$CLOCK_SERVER_CPU" --job-id "$RUN_ID" --out-dir "$CLOCK_SERVER_DIR"
+```
+
+Supply the agent endpoint as `hostname:port` and use the same
+`CCLD_PULL_TOKEN` and `RUN_ID` on all participating hosts. The client expects
+a JSON array containing the `ready.json` object from each server. It also
+reads the observer host's CPU plan. The plan contains `host`, `clock_cpu`,
+`trainer` (a list of per-rank CPU lists), `receiver`, `worker`, and
+`observer`. Use a spare physical core for `clock_cpu`.
+
+```sh
+taskset -c "$CLOCK_CLIENT_CPU" python3 -m ccld.tools.clock_sync.client \
+  --peers "$CLOCK_PEERS_JSON" --cpu-layout "$OBSERVER_CPU_LAYOUT" \
+  --coordinator-host "$(hostname)" --cpu "$CLOCK_CLIENT_CPU" \
+  --job-id "$RUN_ID" --out-dir "$RUN/independent-clock"
+```
+
+After training and observer drain, stop the clock client first, then the
+clock servers, then the node agents. The client seals the raw four timestamps
+and normalized offsets on normal shutdown.
+
 ## Score a captured run
 
 With an approved holdout plan and its recorded SHA-256, seal the capture
@@ -185,6 +220,17 @@ Run the CPU-side regression tests from the checkout.
 python3 -m unittest discover -s tests
 python3 -m unittest discover -s ccld/tests
 make -C backends/handoff test OUT="$(mktemp -d)"
+```
+
+The CPU-only control-plane stress test builds the native C++ codec and scoring
+extension and runs 64 local TCP endpoints with 512 simulated ranks.
+
+```sh
+scratch=$(mktemp -d)
+python3 tools/control_plane_stress/build.py "$scratch/runtime"
+python3 tools/control_plane_stress/run.py "$scratch/report" \
+  --runtime "$scratch/runtime" --seconds 305
+python3 tools/control_plane_stress/verify.py "$scratch/report"
 ```
 
 See [LICENSE-CCLD.txt](LICENSE-CCLD.txt) and

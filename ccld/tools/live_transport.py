@@ -281,6 +281,8 @@ async def receive_rank(reader, writer, buffer):
 
 
 async def serve_pull(reader, writer, buffer, token):
+    from .numeric_tcp import close_tcp
+
     try:
         while True:
             raw = await asyncio.wait_for(reader.readexactly(REQUEST.size), timeout=2)
@@ -312,9 +314,7 @@ async def serve_pull(reader, writer, buffer, token):
     except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError, ValueError):
         pass
     finally:
-        writer.close()
-        with suppress(OSError):
-            await writer.wait_closed()
+        await close_tcp(writer)
 
 
 class PullConnection:

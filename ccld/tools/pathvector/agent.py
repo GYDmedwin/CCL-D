@@ -233,12 +233,16 @@ class Agent:
         self.hang_ns = hang_ms * MS
         self.timeout = timeout_ms / 1000
         self.board = None
-        self.bootstrap = deque(maxlen=BOOTSTRAP_RECORDS)
+        bootstrap_records = int(os.environ.get("CCLD_PV_BOOTSTRAP_RECORDS", BOOTSTRAP_RECORDS))
+        if bootstrap_records < 1:
+            raise ValueError("CCLD_PV_BOOTSTRAP_RECORDS must be positive")
+        self.bootstrap = deque(maxlen=bootstrap_records)
         self.endpoints = {}
         self.cohort_hosts = set()
         self.last_endpoint_refresh = None
         self.connections = {}
         self.counters = Counter()
+        self.counters["bootstrap_capacity_records"] = self.bootstrap.maxlen
         self.remote_inquiries_by_step = Counter()
         self.remote_batches_by_step = Counter()
         self.max_remote_batch_ns_by_step = Counter()
@@ -333,6 +337,7 @@ class Agent:
         board = Board(layout, host, probe_ms=self.probe_ms, warmup_steps=self.warmup_steps,
                       cold_hang_ms=self.cold_hang_ms)
         # Publish only after replay. A peer request can run between batches.
+        self.counters["bootstrap_records_at_registration"] = len(self.bootstrap)
         while self.bootstrap:
             for _ in range(min(len(self.bootstrap), BOOTSTRAP_REPLAY_BATCH)):
                 self.record_on_registered_board(board, self.bootstrap.popleft())
@@ -726,8 +731,13 @@ class Agent:
                 return
 
     async def monitor(self, stop, bind, port, *, catch_up, final_drain, shutdown_stats):
+        from ..numeric_tcp import resolve_tcp
+
         index = self.index
-        address = os.environ.get("CCLD_PV_ADVERTISE_HOST") or bind
+        # The allocation fixes the peer addresses. Publish a numeric address while
+        # keeping the hostname separately for registry and authentication.
+        override = os.environ.get("CCLD_PV_ADVERTISE_HOST")
+        address = resolve_tcp(override, port)[0][4][0] if override else bind
         atomic_json(self.run_dir / f"pv-endpoint-{index}.json",
                     dict(name=self.host, bind=address, port=port, worker_pid=os.getpid(), cohort_protocol=1))
         writer_stop = asyncio.Event()

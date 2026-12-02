@@ -206,6 +206,7 @@ def smoke(package, output, torch_python):
                    CCLD_PV_NODE_ID="0", CCLD_PV_WORLD=str(WORLD), CCLD_PV_PERIOD="1", CCLD_PV_FIRST="1",
                    CCLD_PV_WARMUP_STEPS=str(WARMUP), CCLD_PV_HANG_MS="500", CCLD_PV_PASSIVE_HANDOFF="1",
                    CCLD_HANDOFF_DIR=str(handoff), CCLD_HANDOFF_STATS_DIR=str(stats))
+        env.setdefault("CCLD_PV_BOOTSTRAP_RECORDS", "131072")
         agent = spawn(files, output, "agent", env, [sys.executable, "-u", "-m", "ccld.tools.live_transport",
                       "--socket", rank_socket, "--bind", "127.0.0.1", "--port", "0", "--records", "4096",
                       "--scope", "--no-compress"])

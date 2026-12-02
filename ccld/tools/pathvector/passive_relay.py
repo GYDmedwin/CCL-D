@@ -1,7 +1,6 @@
 """Forward an on-demand observer query through the authenticated node worker."""
 
 import asyncio
-from contextlib import suppress
 import hmac
 import json
 import os
@@ -16,11 +15,18 @@ except ImportError:
     from evidence import Registry
     from protocol import Site
 
+from ccld.tools.numeric_tcp import connect_tcp, resolve_tcp
+
 
 MAGIC = b"CCLDHO01"
 BOARD = b"CCLDBD01"
+BATCH_BOARD = b"CCLDBM01"
 HEADER = struct.Struct("!8s32sQ")
 REQUEST = struct.Struct("!QQIIQ")  # communicator, op, global rank, local rank, generation
+BATCH_HEAD = struct.Struct("!QQH")
+BATCH_RANK = struct.Struct("!II")
+MAX_BATCH_RANKS = 256
+ADMISSION_CODES = ("unknown", "active", "not_entered", "completed")
 STATES = {"ready", "pending", "unknown", "unbound", "ambiguous", "stale", "destroyed", "unsupported"}
 UNKNOWN = ("unknown", 0)
 ADMISSIONS = {"active", "not_entered", "completed", "unknown"}
@@ -28,7 +34,7 @@ ADMISSIONS = {"active", "not_entered", "completed", "unknown"}
 
 def authenticated(header, token):
     magic, supplied, version = HEADER.unpack(header)
-    return magic in {MAGIC, BOARD} and version == 1 and hmac.compare_digest(supplied, token)
+    return magic in {MAGIC, BOARD, BATCH_BOARD} and version == 1 and hmac.compare_digest(supplied, token)
 
 
 def decode(line):
@@ -70,8 +76,12 @@ async def consume_prefix(ring, backlog, drain_batch, stopping, timeout=.1):
 
 async def serve(header, reader, writer, agent, refresh):
     """The worker calls this branch only after checking its usual job credential."""
+    magic = HEADER.unpack(header)[0]
+    if magic == BATCH_BOARD:
+        await serve_board_batch(reader, writer, agent, refresh)
+        return
     state, generation = UNKNOWN
-    board_query = HEADER.unpack(header)[0] == BOARD
+    board_query = magic == BOARD
     admission, primitive = "unknown", False
     try:
         data = await asyncio.wait_for(reader.readexactly(REQUEST.size), 1)
@@ -98,6 +108,30 @@ async def serve(header, reader, writer, agent, refresh):
     await writer.drain()
 
 
+async def serve_board_batch(reader, writer, agent, refresh):
+    try:
+        comm, op, count = BATCH_HEAD.unpack(await asyncio.wait_for(reader.readexactly(BATCH_HEAD.size), 1))
+        if not 0 < count <= MAX_BATCH_RANKS:
+            return
+        ranks = await asyncio.wait_for(reader.readexactly(count * BATCH_RANK.size), 1)
+        codes = bytearray(count)
+        if agent.board is not None and await refresh():
+            registry = agent.board.registry
+            domain = registry.domains.get(comm)
+            stamp = time.monotonic_ns()
+            for index, (rank, local) in enumerate(BATCH_RANK.iter_unpack(ranks)):
+                if (domain and local < len(domain.ranks) and domain.ranks[local] == rank
+                        and registry.hosts[rank] == agent.host):
+                    state, progress = agent.local_operation(Site(comm, op, rank), stamp)
+                    codes[index] = ADMISSION_CODES.index(state) | (int(progress) << 2)
+        elif agent.board is not None:
+            agent.counters["passive_ingress_not_current"] += count
+        writer.write(codes)
+        await writer.drain()
+    except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError, ValueError):
+        return
+
+
 class TrainingRelay:
     def __init__(self, run, token):
         self.run = Path(run)
@@ -105,14 +139,26 @@ class TrainingRelay:
         self.layout = None
         self.stamp = None
         self.addresses = {}
+        self.resolved_addresses = {}
+        self.next_layout_check = 0
+        self.rank_positions = {}
+
+    def pre_resolve(self, endpoints):
+        self.resolved_addresses.update(endpoints)
 
     def members(self, comm):
         try:
-            path = self.run / "scope-layout.json"
-            stamp = path.stat().st_mtime_ns
-            if self.stamp != stamp:
-                self.layout = Registry(json.loads(path.read_text()))
-                self.stamp = stamp
+            now = time.monotonic()
+            if self.next_layout_check <= now:
+                self.next_layout_check = now + .1
+                path = self.run / "scope-layout.json"
+                stamp = path.stat().st_mtime_ns
+                if self.stamp != stamp:
+                    self.layout = Registry(json.loads(path.read_text()))
+                    self.rank_positions.clear()
+                    self.stamp = stamp
+            if self.layout is None:
+                return ()
             return self.layout.domains[comm].ranks
         except (OSError, ValueError, KeyError):
             return ()
@@ -127,23 +173,31 @@ class TrainingRelay:
                 if name is not None:
                     candidates.setdefault(name, []).append((node["bind"], node["port"]))
             self.addresses = {h: a[0] for h, a in candidates.items() if len(a) == 1}
-        return self.addresses[host]
+        address = self.addresses[host]
+        if address not in self.resolved_addresses:
+            self.resolved_addresses[address] = resolve_tcp(*address)
+        return self.resolved_addresses[address]
 
     async def exchange(self, kind, comm, op, global_rank, expected_generation):
         async def request():
             members = self.members(comm)
-            if global_rank not in members:
-                return b""
-            reader, writer = await asyncio.open_connection(*self.address(global_rank), limit=160)
+            if comm not in self.rank_positions:
+                if not members:
+                    return b""
+                self.rank_positions[comm] = {rank: index for index, rank in enumerate(members)}
+            local_rank = self.rank_positions[comm][global_rank]
+            reader, writer = await connect_tcp(self.address(global_rank), limit=160)
             try:
                 writer.write(HEADER.pack(kind, self.token, 1) + REQUEST.pack(
-                    comm, op, global_rank, members.index(global_rank), expected_generation))
+                    comm, op, global_rank, local_rank, expected_generation))
                 await writer.drain()
-                return await reader.readline()
-            finally:
+                response = await reader.readline()
+            except BaseException:
+                writer.transport.abort()
+                raise
+            else:
                 writer.close()
-                with suppress(OSError):
-                    await writer.wait_closed()
+                return response
         try:
             return await asyncio.wait_for(request(), .6)
         except (OSError, asyncio.TimeoutError, ValueError, KeyError, struct.error):
@@ -161,3 +215,39 @@ class TrainingRelay:
         except (UnicodeError, ValueError):
             pass
         return "unknown", False
+
+    async def evidence_many(self, comm, op, ranks):
+        members = self.members(comm)
+        if not members:
+            return dict.fromkeys(ranks, ("unknown", False))
+        positions = {rank: index for index, rank in enumerate(members)}
+        batches = {}
+        result = dict.fromkeys(ranks, ("unknown", False))
+        for rank in ranks:
+            if rank in positions:
+                batches.setdefault(self.layout.hosts[rank], []).append((rank, positions[rank]))
+
+        async def exchange_batch(group):
+            reader, writer = await connect_tcp(self.address(group[0][0]))
+            try:
+                writer.write(HEADER.pack(BATCH_BOARD, self.token, 1) +
+                             BATCH_HEAD.pack(comm, op, len(group)) +
+                             b"".join(BATCH_RANK.pack(*row) for row in group))
+                await writer.drain()
+                codes = await reader.readexactly(len(group))
+                if any(code >= 8 for code in codes):
+                    return
+                for (rank, _), code in zip(group, codes):
+                    result[rank] = ADMISSION_CODES[code & 3], bool(code & 4)
+            finally:
+                writer.transport.abort()
+
+        async def read(group):
+            try:
+                await asyncio.wait_for(exchange_batch(group), .6)
+            except (OSError, asyncio.TimeoutError, KeyError, ValueError, asyncio.IncompleteReadError):
+                pass
+
+        await asyncio.gather(*(read(group[base:base + MAX_BATCH_RANKS])
+                               for group in batches.values() for base in range(0, len(group), MAX_BATCH_RANKS)))
+        return result

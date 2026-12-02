@@ -13,10 +13,11 @@ import time
 from ccld.analyzer import live
 from ccld.tools.compact_codec import (FRAGMENT_SHIFT, MAX_PULL, POSITION_MASK, RECORD_BYTES, WAIT_PREFIX,
                                        SpanAssembler, decode)
-from ccld.tools.compact_transport import DETAIL, MAX_KEYS, exchange
+from ccld.tools.compact_transport import COMPACT, DETAIL, MAX_KEYS, exchange
 from ccld.tools.decode_async_wait import WaitDecoder
 from ccld.tools.live_transport import REQUEST, RESPONSE, PullConnection, job_token
 from ccld.tools.node_heartbeat import sample_clock
+from ccld.tools.numeric_tcp import close_tcp, connect_tcp, resolve_tcp
 from ccld.tools.pathvector.evidence import host_identity
 
 from .live_clocks import IndexedHeartbeatClocks
@@ -27,6 +28,7 @@ from .scope_stream import Layout, read_layout
 # Bound retained rank spans while the trainer publishes its registry after warmup.
 # A slow trainer can emit many small pulls before the registry is ready.
 MAX_PREREGISTRATION_SPANS = 1 << 17
+PREREGISTRATION_SPANS_PER_RANK = 4096
 BACKFILL_CLOSED_STEPS = 8
 
 
@@ -39,16 +41,69 @@ class PendingRound:
         self.profile = None
 
 
+class ResolvedPullConnection(PullConnection):
+    """Connect to cached socket addresses while keeping the authenticated host identity."""
+
+    def __init__(self, endpoint, addresses, role):
+        super().__init__(endpoint.host, endpoint.port)
+        self.addresses = addresses
+        self.role = role
+
+    async def connect(self):
+        return await connect_tcp(self.addresses)
+
+    async def close(self):
+        writer = self.writer
+        self.reader = self.writer = None
+        if writer is not None:
+            await close_tcp(writer)
+
+    def discard(self):
+        writer = self.writer
+        self.reader = self.writer = None
+        if writer is not None:
+            writer.transport.abort()
+
+    async def request(self, operation, timeout):
+        async def exchange_once():
+            if self.role == "clock" and self.writer is not None:
+                try:
+                    return await operation(self.reader, self.writer)
+                except (OSError, asyncio.IncompleteReadError):
+                    # Preserve the heartbeat's single stale-stream retry inside its original deadline.
+                    self.discard()
+            if self.writer is None:
+                self.reader, self.writer = await self.connect()
+            return await operation(self.reader, self.writer)
+
+        async with self.lock:
+            try:
+                return await asyncio.wait_for(exchange_once(), timeout)
+            except BaseException:
+                # A failed or cancelled read may leave a partial frame. Never reuse it.
+                self.discard()
+                raise
+
+
+def observer_connections(endpoints):
+    by_role = {role: {} for role in ("clock", "detail", "summary")}
+    for endpoint in endpoints:
+        addresses = resolve_tcp(endpoint.host, endpoint.port)
+        for role, streams in by_role.items():
+            streams[endpoint.host] = ResolvedPullConnection(endpoint, addresses, role)
+    return by_role
+
+
 class CompactScope:
     def __init__(self, args, token):
         self.endpoints = args.node
         self.token = token
-        self.connections = {role: {e.host: PullConnection(e.host, e.port) for e in self.endpoints}
-                            for role in ("clock", "detail", "summary")}
+        self.connections = observer_connections(self.endpoints)
         self.clocks = IndexedHeartbeatClocks()
         self.pathvector_clock_rows = defaultdict(list)
         self.layout_file = args.layout
         self.world = args.world_size
+        self.pre_registration_limit = max(MAX_PREREGISTRATION_SPANS, PREREGISTRATION_SPANS_PER_RANK * self.world)
         self.period = args.period
         self.first_op = args.first_op
         self.discovered = defaultdict(dict)
@@ -95,7 +150,7 @@ class CompactScope:
             self.register(hostname, groups)
             if not self.stream.layouts:
                 self.pre_registration_spans += sum(len(rows) for _, rows in groups)
-                if self.pre_registration_spans > MAX_PREREGISTRATION_SPANS:
+                if self.pre_registration_spans > self.pre_registration_limit:
                     raise ValueError("training registry is missing after the pre-registration span budget")
                 self.pre_registration.append((hostname, first, groups))
                 return
@@ -158,12 +213,63 @@ class CompactScope:
         except OSError as error:
             print(f"could not save Path-Vector clock receipt: {error}", file=sys.stderr)
 
+    def transport_event(self, endpoint, role, cursor, state, attempt, started, first, error=None):
+        now = time.monotonic_ns()
+        record = dict(host=endpoint.host, port=endpoint.port, role=role, cursor=cursor,
+                      state=state, attempt=attempt, monotonic_ns=now,
+                      attempt_ms=(now - started) / 1e6, elapsed_ms=(now - first) / 1e6)
+        if error is not None:
+            record.update(error=type(error).__name__, message=str(error))
+        print("CCLD_OBSERVER_PULL " + json.dumps(record, separators=(",", ":")), file=sys.stderr, flush=True)
+
+    async def compact_pull(self, endpoint, cursor, protocol=COMPACT, *, limit=MAX_PULL, keys=()):
+        # Both protocols read an immutable cursor. State is advanced only by monitor/backfill.
+        if protocol not in (COMPACT, DETAIL):
+            raise ValueError("only cursor-based compact reads can be replayed")
+        role = "summary" if protocol == COMPACT else "detail"
+        stream = self.connections[role][endpoint.host]
+        first = time.monotonic_ns()
+        attempts = 3
+        for attempt in range(1, attempts + 1):
+            started = time.monotonic_ns()
+            try:
+                reply = await exchange(endpoint.host, endpoint.port, self.token, cursor, protocol,
+                                       limit=limit, keys=keys, connection=stream)
+                if endpoint.epoch and reply.epoch != endpoint.epoch:
+                    raise ValueError("node-agent epoch changed during compact pull")
+            except (TimeoutError, ConnectionError, asyncio.IncompleteReadError) as error:
+                state = "exhausted" if attempt == attempts else "retry"
+                self.transport_event(endpoint, role, cursor, state, attempt, started, first, error)
+                if attempt == attempts:
+                    raise
+                await asyncio.sleep(.05 * attempt)
+            except ValueError as error:
+                self.transport_event(endpoint, role, cursor, "invalid", attempt, started, first, error)
+                raise
+            else:
+                if attempt > 1:
+                    self.transport_event(endpoint, role, cursor, "transport_recovered", attempt, started, first)
+                return reply
+
     async def read_clocks(self, stop):
         async def take(endpoint):
             cursor = cursors.get(endpoint.host, 0)
-            return await sample_clock(endpoint.host, endpoint.port, self.token, .25, cursor,
-                                      connection=self.connections["clock"][endpoint.host])
+            started = time.monotonic_ns()
+            try:
+                reply = await sample_clock(endpoint.host, endpoint.port, self.token, .25, cursor,
+                                           connection=self.connections["clock"][endpoint.host])
+            except (TimeoutError, ConnectionError, asyncio.IncompleteReadError) as error:
+                # Heartbeat samples retain their ordinary cadence and 250 ms deadline.
+                first, count = clock_failures.get(endpoint.host, (started, 0))
+                clock_failures[endpoint.host] = (first, count + 1)
+                self.transport_event(endpoint, "clock", cursor, "sample_failed", count + 1, started, first, error)
+                raise
+            if endpoint.host in clock_failures and (not endpoint.epoch or endpoint.epoch == reply.epoch):
+                first, count = clock_failures.pop(endpoint.host)
+                self.transport_event(endpoint, "clock", cursor, "transport_recovered", count + 1, started, first)
+            return reply
 
+        clock_failures = {}
         cursors = {}
         while not stop.is_set():
             replies = await asyncio.gather(*(take(e) for e in self.endpoints), return_exceptions=True)
@@ -195,9 +301,8 @@ class CompactScope:
         detail = []
         payload = 0
         while cursor < end:
-            result = await exchange(endpoint.host, endpoint.port, self.token, cursor, DETAIL,
-                                    limit=min(MAX_PULL, end - cursor), keys=keys,
-                                    connection=self.connections["detail"][endpoint.host])
+            result = await self.compact_pull(endpoint, cursor, DETAIL,
+                                             limit=min(MAX_PULL, end - cursor), keys=keys)
             if result.epoch != endpoint.epoch or not result.consumed:
                 raise ValueError("missing retained raw evidence")
             payload += len(result.body)
@@ -254,9 +359,7 @@ class CompactScope:
         ready = False
         try:
             while True:
-                replies = await asyncio.gather(*(exchange(e.host, e.port, self.token, e.cursor,
-                                                          connection=self.connections["summary"][e.host])
-                                                 for e in self.endpoints))
+                replies = await asyncio.gather(*(self.compact_pull(e, e.cursor) for e in self.endpoints))
                 caught_up = True
                 for endpoint, reply in zip(self.endpoints, replies):
                     if endpoint.epoch and endpoint.epoch != reply.epoch:
@@ -325,7 +428,8 @@ async def run(args):
                   wire=dict(payload_bytes=collector.payload, header_bytes=collector.header_bytes,
                             counts=collector.raw_counts, folded=collector.folded,
                             max_pending_at_read=collector.peak_queue,
-                            pre_registration_spans=collector.pre_registration_spans),
+                            pre_registration_spans=collector.pre_registration_spans,
+                            pre_registration_limit=collector.pre_registration_limit),
                   details=collector.backfills)
     if args.report is not None:
         args.report.write_text(json.dumps(report, separators=(",", ":")) + "\n")

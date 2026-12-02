@@ -236,7 +236,8 @@ async def serve_agent(run, bind, token, ring, options):
 
     server = await asyncio.start_server(receive, bind, 0)
     try:
-        await agent.monitor(stop, bind, server.sockets[0].getsockname()[1],
+        address, port = server.sockets[0].getsockname()[:2]
+        await agent.monitor(stop, address, port,
                             catch_up=catch_up, final_drain=lambda: drain_batch(final=True),
                             shutdown_stats=receipt)
     finally:
