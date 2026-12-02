@@ -3,6 +3,7 @@
 import asyncio
 from collections import Counter
 from contextlib import AsyncExitStack, suppress
+import errno
 import json
 from pathlib import Path
 import socket
@@ -11,6 +12,9 @@ import types
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from ccld.analyzer.live import Endpoint
+from ccld.analyzer.scope.compact_scope import CompactScope
+from ccld.tools.live_transport import NodeBuffer, serve_pull
 from ccld.tools.numeric_tcp import close_tcp, resolve_tcp
 from ccld.tools.pathvector import passive_relay as relay
 from ccld.tools.pathvector.evidence import Registry
@@ -76,6 +80,38 @@ class Transport(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(set((await client.evidence_many(0xA1, 32, tuple(range(16)))).values()),
                                      {("unknown", False)})
                     self.assertEqual(counts, {"node-0": 1, "node-1": 1})
+
+    async def test_temporary_route_failure_retries_same_cursor(self):
+        buffer = NodeBuffer(8, compress=False)
+        buffer.compact_encoder = lambda raw: b""
+        address = "127.0.0.1"
+        async with await asyncio.start_server(lambda r, w: serve_pull(r, w, buffer, TOKEN), address, 0) as server:
+            endpoint = Endpoint(address, server.sockets[0].getsockname()[1])
+            scope = CompactScope(types.SimpleNamespace(node=[endpoint], layout=None, world_size=2,
+                                 period=1, first_op=1, backend="python", warmup=0, steps=1), TOKEN)
+            stream = scope.connections["summary"][address]
+            connect = stream.connect
+            attempts = 0
+
+            async def first_route_unavailable():
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise OSError(errno.EHOSTUNREACH, "no route to host")
+                return await connect()
+
+            with patch.object(stream, "connect", first_route_unavailable), patch.object(scope, "transport_event") as log:
+                try:
+                    receipt = await scope.compact_pull(endpoint, endpoint.cursor)
+                    self.assertEqual((receipt.epoch, receipt.consumed, attempts), (buffer.epoch, 0, 2))
+                    self.assertEqual([call.args[2:5] for call in log.call_args_list],
+                                     [(0, "retry", 1), (0, "transport_recovered", 2)])
+                    endpoint.epoch = b"X" * 16
+                    with self.assertRaisesRegex(ValueError, "epoch changed"):
+                        await scope.compact_pull(endpoint, endpoint.cursor)
+                    self.assertEqual(log.call_args.args[2:5], (0, "invalid", 1))
+                finally:
+                    await stream.close()
 
     async def test_stuck_graceful_close_aborts(self):
         writer = Mock()

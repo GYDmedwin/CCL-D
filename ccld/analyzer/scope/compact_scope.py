@@ -103,7 +103,7 @@ class CompactScope:
         self.pathvector_clock_rows = defaultdict(list)
         self.layout_file = args.layout
         self.world = args.world_size
-        self.pre_registration_limit = max(MAX_PREREGISTRATION_SPANS, PREREGISTRATION_SPANS_PER_RANK * self.world)
+        self.pre_registration_limit = max(MAX_PREREGISTRATION_SPANS, PREREGISTRATION_SPANS_PER_RANK * (self.world or 0))
         self.period = args.period
         self.first_op = args.first_op
         self.discovered = defaultdict(dict)
@@ -130,7 +130,10 @@ class CompactScope:
     def register(self, hostname, groups):
         if self.layout_file is not None:
             if self.layout_file.is_file():
-                self.stream.configure(*read_layout(self.layout_file))
+                layouts, hosts, coordinates = read_layout(self.layout_file)
+                if self.world is not None and set(hosts) != set(range(self.world)):
+                    raise ValueError("layout rank membership differs from --world-size")
+                self.stream.configure(layouts, hosts, coordinates)
             return
         for op, rows in groups:
             if op.ranks != self.world:
@@ -154,11 +157,14 @@ class CompactScope:
                     raise ValueError("training registry is missing after the pre-registration span budget")
                 self.pre_registration.append((hostname, first, groups))
                 return
-            for host, cursor, replay in self.pre_registration:
-                self.ingest(host, cursor, replay)
-                self.stream.advance()
-            self.pre_registration.clear()
+            self.replay_pre_registration()
         self.ingest(hostname, first, groups)
+
+    def replay_pre_registration(self):
+        for host, cursor, replay in self.pre_registration:
+            self.ingest(host, cursor, replay)
+            self.stream.advance()
+        self.pre_registration.clear()
 
     def ingest(self, hostname, first, groups):
         for op, spans in groups:
@@ -237,7 +243,7 @@ class CompactScope:
                                        limit=limit, keys=keys, connection=stream)
                 if endpoint.epoch and reply.epoch != endpoint.epoch:
                     raise ValueError("node-agent epoch changed during compact pull")
-            except (TimeoutError, ConnectionError, asyncio.IncompleteReadError) as error:
+            except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
                 state = "exhausted" if attempt == attempts else "retry"
                 self.transport_event(endpoint, role, cursor, state, attempt, started, first, error)
                 if attempt == attempts:
@@ -258,7 +264,7 @@ class CompactScope:
             try:
                 reply = await sample_clock(endpoint.host, endpoint.port, self.token, .25, cursor,
                                            connection=self.connections["clock"][endpoint.host])
-            except (TimeoutError, ConnectionError, asyncio.IncompleteReadError) as error:
+            except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError) as error:
                 # Heartbeat samples retain their ordinary cadence and 250 ms deadline.
                 first, count = clock_failures.get(endpoint.host, (started, 0))
                 clock_failures[endpoint.host] = (first, count + 1)
@@ -378,6 +384,11 @@ class CompactScope:
                         self.consume(endpoint.host, endpoint.cursor, groups)
                     endpoint.cursor += reply.consumed
                     caught_up &= endpoint.cursor == reply.end
+                # The final buffered completion can precede layout publication.
+                if self.pre_registration and self.layout_file is not None and caught_up:
+                    self.register(None, ())
+                    if self.stream.layouts:
+                        self.replay_pre_registration()
                 if not ready:
                     print("CCLD_ANALYZER_READY", file=sys.stderr, flush=True)
                     ready = True
@@ -453,9 +464,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node", type=live.address, action="append", required=True)
     parser.add_argument("--poll-s", type=float, default=.010)
-    registration = parser.add_mutually_exclusive_group(required=True)
-    registration.add_argument("--layout", type=Path)
-    registration.add_argument("--world-size", type=int)
+    parser.add_argument("--layout", type=Path)
+    parser.add_argument("--world-size", type=int, help="global rank count for flat discovery or a pending layout")
     parser.add_argument("--period", type=int, help="operations per step for the world communicator")
     parser.add_argument("--first-op", type=int, default=1)
     parser.add_argument("--steps", type=int, required=True)
@@ -466,8 +476,9 @@ def main():
     parser.add_argument("--usage", type=Path)
     args = parser.parse_args()
     if (args.warmup < 0 or args.steps < 1 or args.poll_s <= 0
-            or (args.world_size is not None and (args.world_size < 2 or not args.period
-                                                  or args.period < 1 or args.first_op < 0))):
+            or (args.world_size is not None and args.world_size < 2)
+            or (args.layout is None and (args.world_size is None or not args.period
+                                         or args.period < 1 or args.first_op < 0))):
         parser.error("invalid polling interval, step count or world communicator schedule")
     if len({node.host for node in args.node}) != len(args.node):
         parser.error("each training host must have one endpoint")

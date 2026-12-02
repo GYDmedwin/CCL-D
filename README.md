@@ -74,9 +74,10 @@ coverage, and primary alerts during the healthy steps. See
 Run an agent on each training node and place the observer on a CPU host that
 can reach the agents. The example uses one world communicator with a known
 schedule. For FSDP or 3D schedules, write the communicator-to-rank mapping
-and operation schedule to `$RUN/scope-layout.json` before training. Give
-the observer `--layout "$RUN/scope-layout.json"` in place of the flat
-schedule arguments `--world-size`, `--period`, and `--first-op`.
+and operation schedule to `$RUN/scope-layout.json`. Launch the observer with
+`--layout "$RUN/scope-layout.json"`. If training publishes this file after
+startup, pass `--world-size "$WORLD_SIZE"` as well so the observer sizes its
+registration buffer for the allocation and checks the layout membership.
 
 1. Set a common `CCLD_PULL_TOKEN` to a random 32-byte token encoded as hex
    and set `RUN` to a private directory shared by the training nodes and
