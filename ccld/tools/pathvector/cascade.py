@@ -52,6 +52,11 @@ def connected(parent, child, gap_ns):
     """The entire late cohort must lie on the upstream operation (or the observed frozen host)."""
     if parent.event["comm"] == child.event["comm"] or not child.late or not child.late <= parent.members:
         return False
+    # A single-rank phase measured for this operation stays visible even when
+    # another group's membership and time interval could also explain late entry.
+    if (len(child.late) == 1 and child.event.get("evidence_source") == "CCL-D passive handoff"
+            and child.event["scope"] in {"compute_input_pending", "host_pre_enqueue_late"}):
+        return False
     reverse_possible = bool(parent.late and parent.late <= child.members)
     for a in parent.observations.values():
         for b in child.observations.values():
