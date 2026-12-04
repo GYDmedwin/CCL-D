@@ -10,6 +10,12 @@
 #define CCLD_MAX_BLOCKS 512
 #define CCLD_GROUPS 2
 
+enum CcldCountMode : uint8_t {
+  CcldCountLegacy = 0,
+  CcldCountBuffered = 1,
+  CcldCountSilent = 2,
+};
+
 struct CcldChannel {
   uint64_t send, recv;
 };

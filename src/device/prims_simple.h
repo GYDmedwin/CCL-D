@@ -45,7 +45,9 @@ class Primitives<
                        AnyNetDeviceUnpack = 0x4000,
                        NvlsDirectRead = 0x8000,
                        NvlsDirectWrite = 0x10000,
-                       CcldTreePeerShift = 17;
+                       CcldTreePeerShift = 17,
+                       CcldBufferedCountRole = 1 << 19;
+  unsigned ccldCountCalls = 0, ccldPublishedCalls = 0;
   const int tid, tidInBlock;
   const int nthreads;
   int nworkers;
@@ -116,6 +118,16 @@ private:
 #endif
   }
 
+  __device__ __forceinline__ void publishBufferedCounts() {
+    if (ccldCountCalls == ccldPublishedCalls) return;
+    const unsigned subgroup = group == 0 ? 0 : 1;
+    const CcldChannel& local = ncclShmem.ccldCounts[subgroup];
+    CcldChannel* out = ncclShmem.ccldOut[subgroup];
+    __hip_atomic_store(&out->send, local.send, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(&out->recv, local.recv, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    ccldPublishedCalls = ccldCountCalls;
+  }
+
   template <int DirectRecv, int DirectSend, int Recv, int Send, int Src, int Dst>
   __device__ __forceinline__ void waitPeer(intptr_t srcIx, intptr_t dstIx, int offset, int nelts) {
     const bool isSendNotRecv = (Send && Recv) ? (flags & RoleWaitSend) : Send;
@@ -137,6 +149,7 @@ private:
           else ccldRingWaitAdd(group, isSendNotRecv, 1024, true);
         }
         if (checkAbort(spins)) break;
+        if (spins == (1 << 14) && (flags & CcldBufferedCountRole)) publishBufferedCounts();
         //if (spins == 0) printf("r=%d b=%d t=%d SPUN OUT got=%d want=%d\n", ncclShmem.comm.rank, blockIdx.x, threadIdx.x, int(connStepCache + (isSendNotRecv ? NCCL_STEPS : 0)), int(step+StepPerSlice));
         if (spins == 0 && repeat > 0) {
           repeat --;
@@ -405,7 +418,17 @@ private:
       offset += sliceSize;
       slice += 1;
     }
-    if (__builtin_expect(flags & CcldCountRole, 0)) ccldCountShmem(group, Send != 0, Recv != 0);
+    if (__builtin_expect(flags & CcldCountRole, 0)) {
+      if (flags & CcldBufferedCountRole) {
+        CcldChannel& local = ncclShmem.ccldCounts[group == 0 ? 0 : 1];
+        local.send += Send != 0;
+        local.recv += Recv != 0;
+        ++ccldCountCalls;
+        if (ccldCountCalls == 1 || (ccldCountCalls & 63) == 0) publishBufferedCounts();
+      } else {
+        ccldCountShmem(group, Send != 0, Recv != 0);
+      }
+    }
   }
 
   template <int REDUCE, int COPY, int MULTISRCS, int MULTIDSTS>
@@ -727,9 +750,12 @@ private:
     if (flags & (RoleWaitSend|RolePostSend)) peer = sendPeers[index];
     const unsigned subgroup = group == 0 ? 0 : 1;
     if (tid == 0) {
-      CcldChannel* out = ccldOutput(e, tid, group);
+      CcldChannel* out = e && e->ccldCountMode == CcldCountSilent ? nullptr : ccldOutput(e, tid, group);
       ncclShmem.ccldOut[subgroup] = out;
-      if (out) flags |= CcldCountRole;
+      if (out) {
+        flags |= CcldCountRole;
+        if (e->ccldCountMode == CcldCountBuffered) flags |= CcldBufferedCountRole;
+      }
     }
     if (flags & (RoleWaitRecv | RoleWaitSend)) {
       const bool credit = flags & RoleWaitSend;
@@ -767,6 +793,7 @@ private:
   }
 
   __forceinline__ __device__ ~Primitives() {
+    if (__builtin_expect(flags & CcldBufferedCountRole, 0)) publishBufferedCounts();
     if (__builtin_expect(flags & CcldRingWaitRole, 0)) ccldRingWaitAdd(group, flags & RoleWaitSend, 0, true);
     if (TreeFan && __builtin_expect(flags & CcldTreeWaitRole, 0))
       ccldTreeWaitAdd(unsigned(flags >> CcldTreePeerShift) & 3u, flags & RoleWaitSend, 0, true);

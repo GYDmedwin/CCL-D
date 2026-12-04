@@ -65,6 +65,7 @@ struct CcldState : public CcldCacheAligned {
   size_t waitBlockBytes = 0;
   size_t waitBytes = 0;
   uint64_t mode = 0;
+  uint8_t countMode = CcldCountLegacy;
   CcldSequence sequence;
   CcldPendingTable<> pending;
   struct ChannelSample {
@@ -732,6 +733,8 @@ void ccldInit(struct ncclComm* comm) {
     return;
   }
   state->mode = mode;
+  state->countMode = static_cast<uint8_t>(ccldEnvNumber(
+      "NCCL_CCLD_COUNT_MODE", CcldCountLegacy, CcldCountLegacy, CcldCountSilent));
   state->commHash = comm->commHash;
   for (auto& word : state->activeWords) word.store(0, std::memory_order_relaxed);
   state->rank = comm->rank;
@@ -1109,6 +1112,8 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   const bool wasIdle = state->activeFrames.fetch_add(1, std::memory_order_release) == 0;
   work->ccldSlotPlus1 = static_cast<uint16_t>(index + 1);
   work->ccldWaitMode = slot.treeWait ? CCLD_TREE_WAIT_MODE : (slot.ringWait ? CCLD_RING_WAIT_MODE : 0);
+  work->ccldCountMode = plan->ccldProtocol == NCCL_PROTO_SIMPLE
+      ? state->countMode : static_cast<uint8_t>(CcldCountLegacy);
   plan->ccldSlotPlus1 = static_cast<uint16_t>(index + 1);
   if (wasIdle) ccldProcessWorkers().wakeProbe();
 }
