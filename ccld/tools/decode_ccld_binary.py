@@ -142,6 +142,11 @@ def decode_event(e, raw, allow_fragment=False):
                       poll_us=e.pollUs, mode=e.mode, completion=text(e.reason))
     elif e.type == 2:
         result.update(op=text(e.op), count=e.count, bytes=e.bytes, datatype=text(e.datatype))
+    elif e.type in (5, 8) and text(e.reason) == 'frame_pool_v1':
+        result['frame_pool'] = dict(capacity=e.reserved, peak_active=e.count,
+                                    mapped_frame_bytes=e.frameBytes, mapped_wait_bytes=e.frameChannels,
+                                    synchronous_growths=e.bytes, background_growths=e.windowNs,
+                                    allocation_failed=bool(e.mode))
     elif e.type in (3, 4):
         if e.windowNs == 0 or e.nChannels == 0:
             raise ValueError('invalid channel snapshot dimensions')

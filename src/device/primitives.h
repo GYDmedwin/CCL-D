@@ -15,14 +15,10 @@
 #include "ccld.h"
 
 __device__ __forceinline__ CcldChannel* ccldOutput(ncclDevWorkColl* work, int tid, int group) {
-  if (tid != 0 || work == nullptr || work->ccldSlotPlus1 == 0 || ncclShmem.comm.ccldFrame == nullptr) return nullptr;
+  if (tid != 0 || work == nullptr || work->ccldChannels == nullptr) return nullptr;
   unsigned g = group == 0 ? 0 : 1;
-  if (g >= ncclShmem.comm.ccldGroups) return nullptr;
-  unsigned char* base = reinterpret_cast<unsigned char*>(ncclShmem.comm.ccldFrame) +
-      offsetof(CcldFrame, blocks) + (work->ccldSlotPlus1 - 1) * ncclShmem.comm.ccldBlockBytes +
-      offsetof(CcldBlock, channel);
-  CcldChannel* channels = reinterpret_cast<CcldChannel*>(base);
-  return &channels[ncclShmem.channelId * ncclShmem.comm.ccldGroups + g];
+  if (g >= work->ccldGroups) return nullptr;
+  return work->ccldChannels + ncclShmem.channelId * work->ccldGroups + g;
 }
 
 __device__ __forceinline__ void ccldCountShmem(int group, bool send, bool recv) {
@@ -35,19 +31,16 @@ __device__ __forceinline__ void ccldCountShmem(int group, bool send, bool recv) 
 }
 
 __device__ __forceinline__ CcldWaitChannel* ccldWaitOutput(ncclDevWorkColl* work, int group) {
-  if (!work || !work->ccldSlotPlus1 || work->ccldWaitMode != CCLD_RING_WAIT_MODE ||
-      !ncclShmem.comm.ccldWaitFrame || group != 0) return nullptr;
-  auto* base = reinterpret_cast<unsigned char*>(ncclShmem.comm.ccldWaitFrame) +
-      size_t(work->ccldSlotPlus1 - 1) * ncclShmem.comm.ccldWaitBlockBytes;
-  return reinterpret_cast<CcldWaitChannel*>(base) + ncclShmem.channelId;
+  if (!work || work->ccldWaitMode != CCLD_RING_WAIT_MODE ||
+      !work->ccldWaitChannels || group != 0) return nullptr;
+  return work->ccldWaitChannels + ncclShmem.channelId;
 }
 
 __device__ __forceinline__ CcldWaitChannel* ccldTreeWaitOutput(ncclDevWorkColl* work, unsigned peerSlot) {
-  if (!work || !work->ccldSlotPlus1 || work->ccldWaitMode != CCLD_TREE_WAIT_MODE ||
-      !ncclShmem.comm.ccldWaitFrame || peerSlot >= CCLD_TREE_PEERS) return nullptr;
-  auto* base = reinterpret_cast<unsigned char*>(ncclShmem.comm.ccldWaitFrame) +
-      size_t(work->ccldSlotPlus1 - 1) * ncclShmem.comm.ccldWaitBlockBytes;
-  return &reinterpret_cast<CcldTreeWaitChannel*>(base)[ncclShmem.channelId].peers[peerSlot];
+  if (!work || work->ccldWaitMode != CCLD_TREE_WAIT_MODE ||
+      !work->ccldWaitChannels || peerSlot >= CCLD_TREE_PEERS) return nullptr;
+  auto* channels = reinterpret_cast<CcldTreeWaitChannel*>(work->ccldWaitChannels);
+  return &channels[ncclShmem.channelId].peers[peerSlot];
 }
 
 __device__ __forceinline__ void ccldWaitAdd(CcldWaitChannel* out, CcldWaitChannel& local,

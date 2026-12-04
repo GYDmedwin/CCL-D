@@ -7,7 +7,6 @@
 // Keep the frame ABI aligned with the current NCCL CCL-D implementation.
 // Its variable tail stores only the communicator's active channels.
 #define CCLD_BLOCKS 8
-#define CCLD_MAX_BLOCKS 512
 #define CCLD_GROUPS 2
 
 enum CcldCountMode : uint8_t {
@@ -82,9 +81,6 @@ struct ncclInfo;
 struct ncclKernelPlan;
 void ccldInit(struct ncclComm* comm);
 void ccldFree(struct ncclComm* comm);
-void ccldDeviceConfig(struct ncclComm* comm, CcldFrame** frame, uint32_t* blockBytes,
-                      uint32_t* groups, CcldWaitChannel** waitFrame,
-                      uint32_t* waitBlockBytes);
 uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info);
 void ccldDiscardGroupedTask(struct ncclComm* comm, uint64_t seq);
 void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan);

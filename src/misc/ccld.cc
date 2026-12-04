@@ -1,5 +1,6 @@
 #include "ccld.h"
 #include "ccld_alloc.h"
+#include "ccld_frame_pool.h"
 #include "ccld_log.h"
 #include "ccld_pending.h"
 #include "ccld_plan.h"
@@ -9,9 +10,11 @@
 #include "collectives.h"
 #include "debug.h"
 #include "param.h"
+#include "rocmwrap.h"
 #include "utils.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -41,29 +44,28 @@ static uint64_t ccldEnvNumber(const char* name, uint64_t fallback,
   return static_cast<uint64_t>(parsed);
 }
 
+constexpr unsigned CcldLegacyMaxFrames = 512;
+constexpr unsigned CcldMaxFrames = 4096;
+// Eight initial slots and at most nine doublings reach the maximum.
+constexpr unsigned CcldMaxSegments = 10;
+static_assert(CcldMaxFrames < UINT16_MAX, "plan slot handles must fit");
+
 using CcldWriteValue32 = hipError_t (*)(hipStream_t, void*, uint32_t, unsigned int);
-constexpr unsigned CCLD_BITMAP_WORDS = (CCLD_MAX_BLOCKS + 63) / 64;
 
 struct CcldState : public CcldCacheAligned {
   explicit CcldState(size_t pendingSlots) : pending(pendingSlots) {}
 
-  CcldMappedAllocation frameAllocation;
-  CcldMappedAllocation waitAllocation;
-  CcldFrame* frame = nullptr;
-  uint32_t* completionHost = nullptr;
-  uint32_t* completionDevice = nullptr;
   CcldWriteValue32 writeValue32 = nullptr;
   std::atomic<bool> useMarker{false};
-  CcldWaitChannel* waitFrame = nullptr;
   std::unique_ptr<ncclTree[]> treeTopology;
   int parents[MAXCHANNELS] = {}, ringPrev[MAXCHANNELS] = {}, ringNext[MAXCHANNELS] = {};
   bool ringWaitEnabled = false;
   unsigned frameChannels = 0;
   unsigned frameGroups = 0;
-  unsigned frameBlocks = CCLD_BLOCKS;
-  size_t frameBytes = 0;
+  unsigned initialFrames = CCLD_BLOCKS, maxFrames = CCLD_BLOCKS;
   size_t waitBlockBytes = 0;
-  size_t waitBytes = 0;
+  hsa_agent_t growthAgent{};
+  hsa_amd_memory_pool_t growthPool{};
   uint64_t mode = 0;
   uint8_t countMode = CcldCountLegacy;
   CcldSequence sequence;
@@ -89,14 +91,65 @@ struct CcldState : public CcldCacheAligned {
     const char* protocol = nullptr;
     int channelLo = 0, channelHi = -1;
     unsigned activeGroups = 0;
-    bool ringWait = false;
+    const CcldWaitChannel* ringWait = nullptr;
     ChannelSample* channels = nullptr;
     const CcldTreeWaitChannel* treeWait = nullptr;
   };
-  std::unique_ptr<Slot[]> slots;
-  std::unique_ptr<ChannelSample[]> samples;
+  struct Segment {
+    Segment(unsigned first, unsigned count, unsigned channels, unsigned groups, size_t waitBlock)
+        : available(first, count), blockBytes(ccldBlockBytes(channels, groups)),
+          waitBlockBytes(waitBlock), slots(new (std::nothrow) Slot[count]),
+          samples(new (std::nothrow) ChannelSample[size_t(count) * channels]{}) {}
+
+    ~Segment() {
+      for (unsigned i = 0; i < events; ++i) hipEventDestroy(slots[i].completionEvent);
+      if (hsaMapping) {
+        if (waits.host) (void)rocm_hsa_amd_memory_pool_free(waits.host);
+        if (frame.host) (void)rocm_hsa_amd_memory_pool_free(frame.host);
+      } else {
+        (void)ccldMappedHostFree(&waits);
+        (void)ccldMappedHostFree(&frame);
+      }
+    }
+
+    unsigned char* block(unsigned local, bool device) const {
+      return static_cast<unsigned char*>(device ? frame.device : frame.host) +
+          offsetof(CcldFrame, blocks) + size_t(local) * blockBytes;
+    }
+    CcldChannel* counts(unsigned local, bool device) const {
+      return reinterpret_cast<CcldChannel*>(block(local, device) + offsetof(CcldBlock, channel));
+    }
+    CcldWaitChannel* wait(unsigned local, bool device) const {
+      auto* base = static_cast<unsigned char*>(device ? waits.device : waits.host);
+      return base ? reinterpret_cast<CcldWaitChannel*>(base + size_t(local) * waitBlockBytes) : nullptr;
+    }
+    uint32_t* completion(unsigned local, bool device) const {
+      if (completionOffset == 0) return nullptr;
+      auto* base = static_cast<unsigned char*>(device ? frame.device : frame.host);
+      return reinterpret_cast<uint32_t*>(base + completionOffset) + local;
+    }
+
+    CcldFrameSlots available;
+    size_t blockBytes, waitBlockBytes;
+    std::unique_ptr<Slot[]> slots;
+    std::unique_ptr<ChannelSample[]> samples;
+    CcldMappedAllocation frame, waits;
+    size_t completionOffset = 0;
+    unsigned events = 0;
+    bool hsaMapping = false;
+  };
+  using FramePool = CcldFramePool<Segment, CcldMaxSegments>;
+  FramePool pool;
+  // Unpublished segment metadata and whichever resources are prepared at
+  // communicator initialization. Growth completes the remaining resources.
+  std::array<std::unique_ptr<Segment>, CcldMaxSegments> prepared;
+  size_t preparedFrameBytes = 0, preparedWaitBytes = 0;
   std::atomic<unsigned> activeFrames{0};
-  alignas(64) std::atomic<uint64_t> activeWords[CCLD_BITMAP_WORDS]{};
+  std::atomic<unsigned> peakFrames{0}, growthRequest{0};
+  std::atomic<unsigned> asyncGrowths{0}, syncGrowths{0};
+  std::atomic<bool> growthFailed{false};
+  std::mutex segmentMu;
+  bool expandable() const { return maxFrames > initialFrames; }
   std::atomic<uint64_t> logDrops{0}, lastDroppedSeq{0};
   std::atomic<int> callbacksOutstanding{0};
   // Registry flags are guarded by their respective worker mutex.
@@ -121,7 +174,7 @@ struct CcldState : public CcldCacheAligned {
 #endif
 };
 
-struct CcldCallback { CcldState* state; unsigned slot; };
+struct CcldCallback { CcldState* state; CcldState::Slot* slot; };
 
 static CcldState* ccldState(struct ncclComm* comm) {
   return comm == nullptr ? nullptr : static_cast<CcldState*>(comm->ccldState);
@@ -129,6 +182,151 @@ static CcldState* ccldState(struct ncclComm* comm) {
 
 static bool ccldEnabled() {
   return ccldEnvNumber("NCCL_CCLD_ENABLE", 0, 0, 1) == 1;
+}
+
+enum class CcldGrowPreparation : unsigned {
+  None, Everything, Mapping, Events, Metadata
+};
+
+static std::unique_ptr<CcldState::Segment> ccldNewFrameSegment(
+    CcldState* state, unsigned first, unsigned count) {
+  std::unique_ptr<CcldState::Segment> segment(new (std::nothrow) CcldState::Segment(
+      first, count, state->frameChannels, state->frameGroups, state->waitBlockBytes));
+  if (!segment || !segment->available.valid() || !segment->slots || !segment->samples)
+    return nullptr;
+  for (unsigned i = 0; i < count; ++i)
+    segment->slots[i].channels = segment->samples.get() + size_t(i) * state->frameChannels;
+  return segment;
+}
+
+static hipError_t ccldAllocateFrameMapping(CcldState* state, bool hsa, size_t bytes,
+                                            CcldMappedAllocation* allocation) {
+  if (!hsa) return ccldMappedHostAlloc(allocation, bytes);
+  if (bytes == 0) return hipSuccess;
+  void* memory = nullptr;
+  if (rocmHsaHostAlloc(state->growthAgent, state->growthPool, bytes, &memory) != ncclSuccess)
+    return hipErrorUnknown;
+  memset(memory, 0, bytes);
+  *allocation = CcldMappedAllocation{memory, memory, bytes};
+  return hipSuccess;
+}
+
+static hipError_t ccldMapFrameSegment(CcldState* state, CcldState::Segment& segment, bool hsa = false) {
+  const unsigned count = segment.available.count;
+  segment.hsaMapping = hsa;
+  size_t bytes = ccldFrameBytes(state->frameChannels, state->frameGroups, count);
+  if (state->writeValue32) {
+    segment.completionOffset = (bytes + 63) & ~size_t(63);
+    bytes = segment.completionOffset + count * sizeof(uint32_t);
+  }
+  hipError_t error = ccldAllocateFrameMapping(state, hsa, bytes, &segment.frame);
+  if (error != hipSuccess) return error;
+  auto* frame = static_cast<CcldFrame*>(segment.frame.host);
+  frame->mode = state->mode;
+  frame->detectChannel = state->frameChannels;
+  return ccldAllocateFrameMapping(state, hsa, size_t(count) * state->waitBlockBytes, &segment.waits);
+}
+
+static hipError_t ccldCreateSegmentEvents(CcldState::Segment& segment) {
+  for (unsigned i = 0; i < segment.available.count; ++i) {
+    const auto error = hipEventCreateWithFlags(&segment.slots[i].completionEvent, hipEventDisableTiming);
+    if (error != hipSuccess) return error;
+    ++segment.events;
+  }
+  return hipSuccess;
+}
+
+static hipError_t ccldInitializeFramePool(CcldState* state) {
+  auto initial = ccldNewFrameSegment(state, 0, state->initialFrames);
+  if (!initial) return hipErrorOutOfMemory;
+  auto error = ccldMapFrameSegment(state, *initial);
+  if (error == hipSuccess && state->useEvent) error = ccldCreateSegmentEvents(*initial);
+  if (error != hipSuccess) return error;
+  if (!state->pool.publish(std::move(initial))) return hipErrorInvalidValue;
+
+  const auto preparation = static_cast<CcldGrowPreparation>(
+      ccldEnvNumber("NCCL_CCLD_GROW_PREALLOCATE", 0, 0,
+                    static_cast<unsigned>(CcldGrowPreparation::Metadata)));
+  if (!state->expandable() || preparation == CcldGrowPreparation::None) return hipSuccess;
+
+  const bool map = preparation == CcldGrowPreparation::Everything ||
+                   preparation == CcldGrowPreparation::Mapping;
+  const bool events = state->useEvent && (preparation == CcldGrowPreparation::Everything ||
+                                         preparation == CcldGrowPreparation::Events);
+  if (map) {
+    state->preparedFrameBytes = state->pool.at(0).frame.bytes;
+    state->preparedWaitBytes = state->pool.at(0).waits.bytes;
+  }
+  unsigned first = state->initialFrames;
+  for (unsigned index = 1; first < state->maxFrames; ++index) {
+    const unsigned count = std::min(first, state->maxFrames - first);
+    auto segment = ccldNewFrameSegment(state, first, count);
+    if (!segment) return hipErrorOutOfMemory;
+    if (map) {
+      error = ccldMapFrameSegment(state, *segment);
+      if (error != hipSuccess) return error;
+      state->preparedFrameBytes += segment->frame.bytes;
+      state->preparedWaitBytes += segment->waits.bytes;
+    }
+    if (events) {
+      error = ccldCreateSegmentEvents(*segment);
+      if (error != hipSuccess) return error;
+    }
+    state->prepared[index] = std::move(segment);
+    first += count;
+  }
+  return hipSuccess;
+}
+
+static hipError_t ccldFinishGrowth(CcldState* state, CcldState::Segment& segment, bool synchronous) {
+  const bool map = segment.frame.empty();
+  const bool events = state->useEvent && segment.events == 0;
+  if (!map && !events) return hipSuccess;
+  const bool hsa = map && state->growthPool.handle != 0;
+  const bool needsHipDevice = events || !hsa;
+  int device = -1;
+  auto error = needsHipDevice ? hipGetDevice(&device) : hipSuccess;
+  if (error == hipSuccess && needsHipDevice && device != state->device) error = hipSetDevice(state->device);
+  if (error != hipSuccess) return error;
+  const unsigned first = segment.available.first;
+  if (map) {
+    INFO(NCCL_INIT, "CCL-D grow rank %d comm %016" PRIx64 " slot %u mapping begin backend %s",
+         state->rank, state->commHash, first, hsa ? "hsa" : "hip");
+    error = ccldMapFrameSegment(state, segment, hsa);
+    INFO(NCCL_INIT, "CCL-D grow rank %d comm %016" PRIx64 " slot %u mapping end status %d backend %s",
+         state->rank, state->commHash, first, static_cast<int>(error), hsa ? "hsa" : "hip");
+  }
+  if (error == hipSuccess && events) {
+    INFO(NCCL_INIT, "CCL-D grow rank %d comm %016" PRIx64 " slot %u events begin",
+         state->rank, state->commHash, first);
+    error = ccldCreateSegmentEvents(segment);
+    INFO(NCCL_INIT, "CCL-D grow rank %d comm %016" PRIx64 " slot %u events end status %d",
+         state->rank, state->commHash, first, static_cast<int>(error));
+  }
+  if (synchronous && needsHipDevice && device != state->device && hipSetDevice(device) != hipSuccess)
+    WARN("CCL-D could not restore submission device %d", device);
+  return error;
+}
+
+static bool ccldGrowFramePool(CcldState* state, unsigned expected, bool synchronous) {
+  std::lock_guard<std::mutex> lock(state->segmentMu);
+  const unsigned size = state->pool.capacity();
+  if (size > expected) return true;
+  if (size >= state->maxFrames || state->growthFailed.load(std::memory_order_acquire))
+    return false;
+  auto segment = std::move(state->prepared[state->pool.segments()]);
+  if (!segment) segment = ccldNewFrameSegment(state, size, std::min(size, state->maxFrames - size));
+  auto error = segment ? ccldFinishGrowth(state, *segment, synchronous) : hipErrorOutOfMemory;
+  if (error == hipSuccess && !state->pool.publish(std::move(segment))) error = hipErrorInvalidValue;
+  if (error != hipSuccess) {
+    state->growthFailed.store(true, std::memory_order_release);
+    WARN("CCL-D rank %d could not grow frame pool: %s", state->rank, hipGetErrorString(error));
+    return false;
+  }
+  (synchronous ? state->syncGrowths : state->asyncGrowths).fetch_add(1, std::memory_order_relaxed);
+  INFO(NCCL_INIT, "CCL-D frame pool rank %d comm %016" PRIx64 " grew %u->%u (%s)",
+      state->rank, state->commHash, size, state->pool.capacity(), synchronous ? "sync" : "background");
+  return true;
 }
 
 static uint64_t ccldNow() { return clockNano(); }
@@ -146,6 +344,26 @@ static CcldLogEvent ccldLogBase(CcldState* state, CcldLogType type,
   event.nranks = state->nranks;
   snprintf(event.host, sizeof(event.host), "%s", state->host);
   return event;
+}
+
+static void ccldPoolSummary(CcldState* state, CcldLogEvent& event) {
+  const unsigned visible = state->pool.segments();
+  event.reserved = state->pool.capacity(visible);
+  event.count = state->peakFrames.load(std::memory_order_acquire);
+  event.bytes = state->syncGrowths.load(std::memory_order_relaxed);
+  event.windowNs = state->asyncGrowths.load(std::memory_order_relaxed);
+  event.mode = state->growthFailed.load(std::memory_order_relaxed);
+  if (state->preparedFrameBytes) {
+    event.frameBytes = state->preparedFrameBytes;
+    event.frameChannels = state->preparedWaitBytes;
+  } else {
+    for (unsigned i = 0; i < visible; ++i) {
+      const auto& segment = state->pool.at(i);
+      event.frameBytes += segment.frame.bytes;
+      event.frameChannels += segment.waits.bytes;
+    }
+  }
+  snprintf(event.reason, sizeof(event.reason), "%s", "frame_pool_v1");
 }
 
 static void ccldWrite(CcldState* state, const CcldLogEvent* events, size_t count) {
@@ -209,11 +427,9 @@ static uint64_t ccldLoad(const uint64_t* value) {
   return __atomic_load_n(value, __ATOMIC_RELAXED);
 }
 
-static void ccldSample(CcldState* state, unsigned index, bool done) {
-  CcldState::Slot& slot = state->slots[index];
-  CcldBlock* block = ccldFrameBlock(state->frame, index, state->frameChannels, state->frameGroups);
-  CcldChannel* channels = reinterpret_cast<CcldChannel*>(
-      reinterpret_cast<unsigned char*>(block) + offsetof(CcldBlock, channel));
+static void ccldSample(CcldState* state, CcldState::Segment& segment, unsigned local, bool done) {
+  CcldState::Slot& slot = segment.slots[local];
+  const CcldChannel* channels = segment.counts(local, false);
   uint64_t progress = 0;
   for (int channel = slot.channelLo; channel <= slot.channelHi; ++channel) {
     CcldState::ChannelSample& sample = slot.channels[channel];
@@ -236,10 +452,8 @@ static void ccldSample(CcldState* state, unsigned index, bool done) {
 static size_t ccldEmitPart(CcldState* state, CcldState::Slot& slot, CcldLogType type,
                         uint64_t now, unsigned part, unsigned parts, CcldLogEvent* records) {
   const bool tree = slot.treeWait != nullptr;
-  CcldLogEvent* wait = (tree || slot.ringWait) ? records : nullptr;
-  const CcldWaitChannel* ring = slot.ringWait ? reinterpret_cast<const CcldWaitChannel*>(
-      reinterpret_cast<const unsigned char*>(state->waitFrame) +
-      (slot.seq % state->frameBlocks) * state->waitBlockBytes) : nullptr;
+  const CcldWaitChannel* ring = slot.ringWait;
+  CcldLogEvent* wait = (tree || ring) ? records : nullptr;
   CcldLogEvent& event = records[wait != nullptr];
   event = ccldLogBase(state, type, slot.seq, now);
   if (parts > 1) {
@@ -309,8 +523,7 @@ static void ccldEmitWide(CcldState* state, CcldState::Slot& slot, CcldLogType ty
   ccldWrite(state, records, count);
 }
 
-static void ccldEmit(CcldState* state, unsigned index, bool complete, uint64_t now) {
-  CcldState::Slot& slot = state->slots[index];
+static void ccldEmit(CcldState* state, CcldState::Slot& slot, bool complete, uint64_t now) {
   const auto type = complete ? CcldLogComplete : CcldLogSnapshot;
   const unsigned channels = slot.channelHi - slot.channelLo + 1;
   const unsigned parts = (channels + CCLD_RECORD_CHANNELS - 1) / CCLD_RECORD_CHANNELS;
@@ -342,25 +555,22 @@ static bool ccldSelectEventDevice(CcldState* state, int& currentDevice) {
   return false;
 }
 
-static void ccldResetCompletedSlot(CcldState* state, unsigned index, CcldState::Slot& slot) {
-  memset(ccldFrameBlock(state->frame, index, state->frameChannels, state->frameGroups), 0,
-         ccldBlockBytes(state->frameChannels, state->frameGroups));
-  if (state->waitFrame)
-    memset(reinterpret_cast<unsigned char*>(state->waitFrame) + index * state->waitBlockBytes,
-           0, state->waitBlockBytes);
-  if (state->completionHost)
-    __atomic_store_n(state->completionHost + index, 0u, __ATOMIC_RELAXED);
+static void ccldResetCompletedSlot(CcldState::Segment& segment, unsigned local, CcldState::Slot& slot) {
+  memset(segment.block(local, false), 0, segment.blockBytes);
+  if (auto* waits = segment.wait(local, false)) memset(waits, 0, segment.waitBlockBytes);
+  if (auto* marker = segment.completion(local, false))
+    __atomic_store_n(marker, 0u, __ATOMIC_RELAXED);
   std::fill(slot.channels + slot.channelLo, slot.channels + slot.channelHi + 1, CcldState::ChannelSample{});
 }
 
-static void ccldPollSlot(CcldState* state, unsigned index, int& currentDevice, uint64_t now,
+static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned local, int& currentDevice, uint64_t now,
                          bool finishing) {
-  CcldState::Slot& slot = state->slots[index];
+  CcldState::Slot& slot = segment.slots[local];
   if (state->probeRuntimeUnloaded || slot.phase.load(std::memory_order_acquire) != 2) return;
   if (!slot.done.load(std::memory_order_relaxed) && !slot.eventFailed.load(std::memory_order_relaxed)) {
     bool complete = false;
     if (slot.markerArmed.load(std::memory_order_acquire)) {
-      complete = __atomic_load_n(state->completionHost + index, __ATOMIC_ACQUIRE) == slot.expectedTag;
+      complete = __atomic_load_n(segment.completion(local, false), __ATOMIC_ACQUIRE) == slot.expectedTag;
     } else if (slot.eventRecorded.load(std::memory_order_acquire)) {
       if (!ccldSelectEventDevice(state, currentDevice)) {
         if (state->probeRuntimeUnloaded) return;
@@ -385,33 +595,25 @@ static void ccldPollSlot(CcldState* state, unsigned index, int& currentDevice, u
     }
   }
   const bool done = slot.done.load(std::memory_order_acquire);
-  ccldSample(state, index, done);
+  ccldSample(state, segment, local, done);
   if (done) {
-    ccldEmit(state, index, true, slot.endNs.load(std::memory_order_relaxed));
-    ccldResetCompletedSlot(state, index, slot);
-    state->activeWords[index >> 6].fetch_and(~(1ull << (index & 63)), std::memory_order_release);
+    ccldEmit(state, slot, true, slot.endNs.load(std::memory_order_relaxed));
+    ccldResetCompletedSlot(segment, local, slot);
     state->activeFrames.fetch_sub(1, std::memory_order_release);
     slot.phase.store(0, std::memory_order_release);
-  } else if (finishing || (now >= slot.lastDumpNs &&
-             now - slot.lastDumpNs >= (slot.treeWait ? state->treeDumpNs : state->dumpNs))) {
-    ccldEmit(state, index, false, ccldNow());
+    segment.available.retire(local);
+  } else if (finishing || (now >= slot.lastDumpNs && now - slot.lastDumpNs >= (slot.treeWait ? state->treeDumpNs : state->dumpNs))) {
+    ccldEmit(state, slot, false, ccldNow());
   }
 }
 
 static void ccldPoll(CcldState* state, int& currentDevice, uint64_t now, bool finishing) {
-  if (finishing) {
-    for (unsigned index = 0; index < state->frameBlocks; ++index)
-      ccldPollSlot(state, index, currentDevice, now, true);
-    return;
-  }
-  const unsigned words = (state->frameBlocks + 63) / 64;
-  for (unsigned word = 0; word < words; ++word) {
-    uint64_t mask = state->activeWords[word].load(std::memory_order_acquire);
-    while (mask) {
-      const unsigned index = (word << 6) + unsigned(__builtin_ctzll(mask));
-      mask &= mask - 1;
-      ccldPollSlot(state, index, currentDevice, now, false);
-    }
+  const unsigned visible = state->pool.segments();
+  for (unsigned i = 0; i < visible; ++i) {
+    auto& segment = state->pool.at(i);
+    segment.available.forEachClaimed([&](unsigned local) {
+      ccldPollSlot(state, segment, local, currentDevice, now, finishing);
+    });
   }
 }
 
@@ -425,11 +627,53 @@ class CcldProcessWorkers {
   std::vector<CcldState*> probes, writers;
   std::thread probe, writer;
   bool stopProbe = false, stopWriter = false;
+  std::mutex growthMu;
+  std::condition_variable growthCv;
+  std::vector<CcldState*> expandable;
+  std::thread grower;
+  CcldState* growing = nullptr;
+  bool stopGrowth = false;
   CcldNodeStream stream;
   std::string socketPath;
   size_t onlineUsers = 0;
   bool connected = false;
   uint64_t connectionGeneration = 0, reconnectAtNs = 0, reconnectDelayMs = 10;
+
+  void requestGrowth(CcldState* state) {
+    const unsigned size = state->pool.capacity();
+    if (size >= state->maxFrames || state->peakFrames.load(std::memory_order_acquire) * 4 < size * 3 ||
+        state->growthFailed.load(std::memory_order_acquire) ||
+        state->growthRequest.load(std::memory_order_relaxed) != 0) return;
+    {
+      std::lock_guard<std::mutex> lock(growthMu);
+      state->growthRequest.store(size, std::memory_order_relaxed);
+    }
+    growthCv.notify_one();
+  }
+
+  void growLoop() {
+    (void)pthread_setname_np(pthread_self(), "ccld-grow");
+    std::unique_lock<std::mutex> lock(growthMu);
+    while (true) {
+      auto next = expandable.end();
+      growthCv.wait(lock, [&] {
+        if (stopGrowth) return true;
+        next = std::find_if(expandable.begin(), expandable.end(), [](CcldState* state) {
+          return state->growthRequest.load(std::memory_order_relaxed) != 0;
+        });
+        return next != expandable.end();
+      });
+      if (stopGrowth) return;
+      CcldState* state = *next;
+      const unsigned size = state->growthRequest.exchange(0, std::memory_order_relaxed);
+      growing = state;
+      lock.unlock();
+      ccldGrowFramePool(state, size, false);
+      lock.lock();
+      growing = nullptr;
+      growthCv.notify_all();
+    }
+  }
 
   void retireProbe() {
     stopProbe = true;
@@ -465,6 +709,7 @@ class CcldProcessWorkers {
             continue;
           }
           if (now >= state->nextPollNs && state->activeFrames.load(std::memory_order_acquire) != 0) {
+            if (state->expandable()) requestGrowth(state);
             ccldPoll(state, currentDevice, now, false);
             if (state->probeRuntimeUnloaded) {
               retireProbe();
@@ -479,7 +724,9 @@ class CcldProcessWorkers {
           // Park idle communicators until a heartbeat even in that mode.
           const uint64_t heartbeatNs = std::max(state->dumpNs, uint64_t{1000000000});
           if (now - state->lastHeartbeatNs >= heartbeatNs) {
-            ccldWrite(state, ccldLogBase(state, CcldLogHeartbeat, state->sequence.current(), now));
+            CcldLogEvent heartbeat = ccldLogBase(state, CcldLogHeartbeat, state->sequence.current(), now);
+            ccldPoolSummary(state, heartbeat);
+            ccldWrite(state, heartbeat);
             state->lastHeartbeatNs = now;
           }
           deadline = std::min(deadline, state->lastHeartbeatNs + heartbeatNs);
@@ -604,6 +851,7 @@ class CcldProcessWorkers {
           continue;
         }
         CcldLogEvent end = ccldLogBase(state, CcldLogEnd, state->sequence.next(), ccldNow());
+        ccldPoolSummary(state, end);
         if (!state->output) {
           mixed[used++] = end;
           --onlineUsers;
@@ -629,6 +877,11 @@ class CcldProcessWorkers {
 
   void stop() {
     {
+      std::lock_guard<std::mutex> lock(growthMu);
+      stopGrowth = true;
+    }
+    growthCv.notify_all();
+    {
       std::lock_guard<std::mutex> lock(probeMu);
       stopProbe = true;
     }
@@ -640,6 +893,7 @@ class CcldProcessWorkers {
     writerCv.notify_all();
     if (probe.joinable()) probe.join();
     if (writer.joinable()) writer.join();
+    if (grower.joinable()) grower.join();
   }
 
  public:
@@ -667,6 +921,12 @@ class CcldProcessWorkers {
     if (stopProbe || stopWriter) return false;
     probes.reserve(probes.size() + 1);
     writers.reserve(writers.size() + 1);
+    std::unique_lock<std::mutex> growthLock(growthMu, std::defer_lock);
+    if (state->expandable()) {
+      growthLock.lock();
+      expandable.reserve(expandable.size() + 1);
+      if (!grower.joinable()) grower = std::thread(&CcldProcessWorkers::growLoop, this);
+    }
     if (path) {
       if (!onlineUsers) socketPath = path;
       else if (socketPath != path) return false;
@@ -675,12 +935,18 @@ class CcldProcessWorkers {
     state->lastHeartbeatNs = ccldNow();
     probes.push_back(state);
     writers.push_back(state);
+    if (state->expandable()) expandable.push_back(state);
     wakeProbe();
     writerCv.notify_one();
     return true;
   }
 
   void detach(CcldState* state) {
+    if (state->expandable()) {
+      std::unique_lock<std::mutex> lock(growthMu);
+      expandable.erase(std::remove(expandable.begin(), expandable.end(), state), expandable.end());
+      growthCv.wait(lock, [this, state] { return growing != state; });
+    }
     {
       std::unique_lock<std::mutex> lock(probeMu);
       state->probeStop = true;
@@ -704,7 +970,7 @@ static CcldProcessWorkers& ccldProcessWorkers() {
 static void ccldDone(void* data) {
   CcldCallback* callback = static_cast<CcldCallback*>(data);
   CcldState* state = callback->state;
-  CcldState::Slot& slot = state->slots[callback->slot];
+  CcldState::Slot& slot = *callback->slot;
   slot.endNs.store(ccldNow(), std::memory_order_relaxed);
   slot.done.store(true, std::memory_order_release);
   delete callback;
@@ -736,7 +1002,6 @@ void ccldInit(struct ncclComm* comm) {
   state->countMode = static_cast<uint8_t>(ccldEnvNumber(
       "NCCL_CCLD_COUNT_MODE", CcldCountLegacy, CcldCountLegacy, CcldCountSilent));
   state->commHash = comm->commHash;
-  for (auto& word : state->activeWords) word.store(0, std::memory_order_relaxed);
   state->rank = comm->rank;
   state->nranks = comm->nRanks;
   state->device = comm->cudaDev;
@@ -793,51 +1058,32 @@ void ccldInit(struct ncclComm* comm) {
     for (unsigned c = 0; c < state->frameChannels; ++c)
       state->treeTopology[c] = comm->channels[c].tree;
   }
-  state->frameBlocks = static_cast<unsigned>(ccldEnvNumber(
-      "NCCL_CCLD_FRAME_BLOCKS", CCLD_BLOCKS, CCLD_BLOCKS, CCLD_MAX_BLOCKS));
-  state->slots.reset(new (std::nothrow) CcldState::Slot[state->frameBlocks]);
-  state->samples.reset(new (std::nothrow)
-      CcldState::ChannelSample[state->frameBlocks * state->frameChannels]{});
-  if (!state->slots || !state->samples) {
-    WARN("CCL-D slot metadata allocation failed");
-    delete state;
-    return;
-  }
-  for (unsigned i = 0; i < state->frameBlocks; ++i)
-    state->slots[i].channels = state->samples.get() + i * state->frameChannels;
-  state->frameBytes = ccldFrameBytes(state->frameChannels, state->frameGroups, state->frameBlocks);
-
-  const size_t completionOffset = (state->frameBytes + 63) & ~size_t(63);
-  const size_t allocationBytes = state->writeValue32 ?
-      completionOffset + state->frameBlocks * sizeof(uint32_t) : state->frameBytes;
-  hipError_t error = ccldMappedHostAlloc(&state->frameAllocation, allocationBytes);
-  if (error != hipSuccess) {
-    WARN("CCL-D mapped frame allocation failed: %s", hipGetErrorString(error));
-    delete state;
-    return;
-  }
-  state->frame = static_cast<CcldFrame*>(state->frameAllocation.host);
-  if (state->writeValue32) {
-    state->completionHost = reinterpret_cast<uint32_t*>(
-        static_cast<unsigned char*>(state->frameAllocation.host) + completionOffset);
-    state->completionDevice = reinterpret_cast<uint32_t*>(
-        static_cast<unsigned char*>(state->frameAllocation.device) + completionOffset);
-    state->useMarker.store(true, std::memory_order_relaxed);
-  }
-  state->frame->mode = mode;
-  state->frame->detectChannel = state->frameChannels;
-  if (treeWait || state->ringWaitEnabled) {
-    state->waitBlockBytes = state->frameChannels * (treeWait ? sizeof(CcldTreeWaitChannel) : sizeof(CcldWaitChannel));
-    state->waitBytes = state->frameBlocks * state->waitBlockBytes;
-    error = ccldMappedHostAlloc(&state->waitAllocation, state->waitBytes);
-    if (error != hipSuccess) {
-      WARN("CCL-D wait frame allocation failed: %s", hipGetErrorString(error));
-      ccldMappedHostFree(&state->frameAllocation);
+  const auto legacy = ccldEnvNumber("NCCL_CCLD_FRAME_BLOCKS", CCLD_BLOCKS, CCLD_BLOCKS, CcldLegacyMaxFrames);
+  state->initialFrames = static_cast<unsigned>(
+      ccldEnvNumber("NCCL_CCLD_INIT_FRAMES", legacy, CCLD_BLOCKS, CcldMaxFrames));
+  state->maxFrames = static_cast<unsigned>(
+      ccldEnvNumber("NCCL_CCLD_MAX_FRAMES", state->initialFrames, state->initialFrames, CcldMaxFrames));
+  if (state->expandable() && ccldEnvNumber("NCCL_CCLD_GROW_HSA_MAPPING", 0, 0, 1) == 1) {
+    if (!comm->validHsaAgent || rocmGetFineGrainHostPool(comm->hsaAgent, &state->growthPool) != ncclSuccess) {
+      WARN("CCL-D rank %d has no accessible fine-grained CPU pool for HSA frame growth", state->rank);
       delete state;
       return;
     }
-    state->waitFrame = static_cast<CcldWaitChannel*>(state->waitAllocation.host);
+    state->growthAgent = comm->hsaAgent;
+    if (state->writeValue32) {
+      INFO(NCCL_INIT, "CCL-D rank %d uses event completion for HSA frame growth", state->rank);
+      state->writeValue32 = nullptr;
+    }
   }
+  if (treeWait || state->ringWaitEnabled)
+    state->waitBlockBytes = state->frameChannels * (treeWait ? sizeof(CcldTreeWaitChannel) : sizeof(CcldWaitChannel));
+  const hipError_t error = ccldInitializeFramePool(state);
+  if (error != hipSuccess) {
+    WARN("CCL-D initial frame pool allocation failed: %s", hipGetErrorString(error));
+    delete state;
+    return;
+  }
+  state->useMarker.store(state->writeValue32 != nullptr, std::memory_order_relaxed);
 
   const char* outputDir = ncclGetEnv("NCCL_CCLD_OUT_DIR");
   const char* nodeSocket = ncclGetEnv("NCCL_CCLD_NODE_SOCKET");
@@ -847,8 +1093,6 @@ void ccldInit(struct ncclComm* comm) {
   if (!state->logQueue || !state->logQueue->valid() || !state->logQueue->lockFree() ||
       !state->enteredQueue || !state->enteredQueue->valid() || !state->enteredQueue->lockFree()) {
     WARN("CCL-D binary queue is unavailable");
-    ccldMappedHostFree(&state->waitAllocation);
-    ccldMappedHostFree(&state->frameAllocation);
     delete state;
     return;
   }
@@ -859,43 +1103,25 @@ void ccldInit(struct ncclComm* comm) {
     if (length < 0 || static_cast<size_t>(length) >= sizeof(path) ||
         (state->output = fopen(path, "wb")) == nullptr) {
       WARN("CCL-D rank %d could not open telemetry output", state->rank);
-      ccldMappedHostFree(&state->waitAllocation);
-      ccldMappedHostFree(&state->frameAllocation);
       delete state;
       return;
     }
   }
   if (state->output == nullptr && (nodeSocket == nullptr || *nodeSocket == '\0')) {
     WARN("CCL-D requires NCCL_CCLD_NODE_SOCKET or NCCL_CCLD_OUT_DIR for binary telemetry");
-    ccldMappedHostFree(&state->waitAllocation);
-    ccldMappedHostFree(&state->frameAllocation);
     delete state;
     return;
   }
 
-  if (state->useEvent) {
-    for (unsigned i = 0; i < state->frameBlocks; ++i) {
-      error = hipEventCreateWithFlags(&state->slots[i].completionEvent, hipEventDisableTiming);
-      if (error != hipSuccess) {
-        WARN("CCL-D completion event allocation failed: %s", hipGetErrorString(error));
-        for (unsigned j = 0; j < i; ++j) hipEventDestroy(state->slots[j].completionEvent);
-        ccldMappedHostFree(&state->waitAllocation);
-        ccldMappedHostFree(&state->frameAllocation);
-        if (state->output != nullptr) fclose(state->output);
-        delete state;
-        return;
-      }
-    }
-  }
   state->queueSlots = state->logQueue->slots();
   CcldLogEvent init = ccldLogBase(state, CcldLogInit, 0, ccldNow());
-  init.reserved = state->frameBlocks;
-  init.frameBytes = static_cast<uint32_t>(allocationBytes);
+  init.reserved = state->initialFrames;
+  init.frameBytes = state->preparedFrameBytes ? state->preparedFrameBytes : state->pool.at(0).frame.bytes;
   init.frameChannels = state->frameChannels;
   init.frameGroups = state->frameGroups;
   init.pollUs = static_cast<uint32_t>(state->pollUs);
   init.mode = static_cast<uint32_t>(state->mode);
-  init.count = state->waitBytes;
+  init.count = state->preparedFrameBytes ? state->preparedWaitBytes : state->pool.at(0).waits.bytes;
   init.bytes = state->queueSlots;
   init.windowNs = state->logQueue->allocatedBytes();
   const char* completionMode = state->writeValue32 ? "stream_memop" : (state->useEvent ? "event_query" : "hostfunc");
@@ -911,10 +1137,6 @@ void ccldInit(struct ncclComm* comm) {
   }
   if (!registered) {
     WARN("CCL-D rank %d could not register a telemetry sink", state->rank);
-    if (state->useEvent) for (unsigned i = 0; i < state->frameBlocks; ++i)
-      hipEventDestroy(state->slots[i].completionEvent);
-    ccldMappedHostFree(&state->waitAllocation);
-    ccldMappedHostFree(&state->frameAllocation);
     if (state->output != nullptr) fclose(state->output);
     delete state;
     return;
@@ -927,8 +1149,9 @@ void ccldFree(struct ncclComm* comm) {
   if (state == nullptr) return;
   ccldProcessWorkers().detach(state);
   bool active = state->callbacksOutstanding.load(std::memory_order_acquire) != 0;
-  for (unsigned i = 0; i < state->frameBlocks; ++i)
-    active = active || state->slots[i].phase.load(std::memory_order_acquire) != 0;
+  const unsigned visible = state->pool.segments();
+  for (unsigned i = 0; i < visible; ++i)
+    state->pool.at(i).available.forEachClaimed([&](unsigned) { active = true; });
   comm->ccldState = nullptr;
   if (state->output != nullptr) {
     fclose(state->output);
@@ -938,25 +1161,7 @@ void ccldFree(struct ncclComm* comm) {
     WARN("CCL-D retains mapped storage while completion callback is active");
     return;
   }
-  if (state->useEvent) for (unsigned i = 0; i < state->frameBlocks; ++i)
-    hipEventDestroy(state->slots[i].completionEvent);
-  ccldMappedHostFree(&state->waitAllocation);
-  ccldMappedHostFree(&state->frameAllocation);
   delete state;
-}
-
-void ccldDeviceConfig(struct ncclComm* comm, CcldFrame** frame, uint32_t* blockBytes,
-                      uint32_t* groups, CcldWaitChannel** waitFrame,
-                      uint32_t* waitBlockBytes) {
-  CcldState* state = ccldState(comm);
-  if (frame == nullptr || blockBytes == nullptr || groups == nullptr ||
-      waitFrame == nullptr || waitBlockBytes == nullptr) return;
-  *frame = state == nullptr ? nullptr : static_cast<CcldFrame*>(state->frameAllocation.device);
-  *blockBytes = state == nullptr ? 0 : static_cast<uint32_t>(
-      ccldBlockBytes(state->frameChannels, state->frameGroups));
-  *groups = state == nullptr ? 0 : state->frameGroups;
-  *waitFrame = state == nullptr ? nullptr : static_cast<CcldWaitChannel*>(state->waitAllocation.device);
-  *waitBlockBytes = state == nullptr ? 0 : static_cast<uint32_t>(state->waitBlockBytes);
 }
 
 uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info) {
@@ -1059,16 +1264,25 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
     ccldDropped(state, plan->ccldSeq, "pending_metadata_missing");
     return;
   }
-  const unsigned index = static_cast<unsigned>(plan->ccldSeq % state->frameBlocks);
-  CcldState::Slot& slot = state->slots[index];
-  int freePhase = 0;
-  if (!slot.phase.compare_exchange_strong(freePhase, 1, std::memory_order_acq_rel)) {
-    ccldDropped(state, plan->ccldSeq, "frame_slot_busy");
-    return;
+  auto claim = state->pool.claim(plan->ccldSeq);
+  if (!claim) {
+    const unsigned size = state->pool.capacity();
+    claim = state->pool.claim(plan->ccldSeq);
+    if (!claim && size < state->maxFrames && ccldGrowFramePool(state, size, true))
+      claim = state->pool.claim(plan->ccldSeq);
+    if (!claim) {
+      ccldDropped(state, plan->ccldSeq, state->growthFailed.load(std::memory_order_acquire)
+          ? "frame_segment_allocation_failed" : "frame_slot_busy");
+      return;
+    }
   }
+  auto& segment = *claim.segment;
+  auto& slot = segment.slots[claim.local];
+  slot.phase.store(1, std::memory_order_relaxed);
 
   ncclDevWorkColl* work = reinterpret_cast<ncclDevWorkColl*>(first + 1);
-  CcldBlock* block = ccldFrameBlock(state->frame, index, state->frameChannels, state->frameGroups);
+  auto* block = reinterpret_cast<CcldBlock*>(segment.block(claim.local, false));
+  auto* waits = segment.wait(claim.local, false);
   block->commHash = comm->commHash;
   block->opCount = plan->ccldSeq;
 #ifdef CCLD_FAULT_INJECTION
@@ -1080,16 +1294,16 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
     work->ccldFaultCycles = state->faultCycles;
   }
 #endif
-  __atomic_store_n(&state->frame->kernelIndex, uint64_t(index), __ATOMIC_RELAXED);
-  __atomic_store_n(&state->frame->counter, plan->ccldSeq, __ATOMIC_RELAXED);
-  __atomic_store_n(&state->frame->detectChannel, uint64_t(descriptor.channelHi - descriptor.channelLo + 1), __ATOMIC_RELAXED);
+  auto* frame = static_cast<CcldFrame*>(segment.frame.host);
+  __atomic_store_n(&frame->kernelIndex, uint64_t(claim.local), __ATOMIC_RELAXED);
+  __atomic_store_n(&frame->counter, plan->ccldSeq, __ATOMIC_RELAXED);
+  __atomic_store_n(&frame->detectChannel, uint64_t(descriptor.channelHi - descriptor.channelLo + 1), __ATOMIC_RELAXED);
   slot.seq = plan->ccldSeq;
   slot.startNs = start.ns;
   slot.treeWait = state->treeTopology && treeAllReduce && plan->ccldProtocol == NCCL_PROTO_SIMPLE ?
-      reinterpret_cast<const CcldTreeWaitChannel*>(
-          reinterpret_cast<const unsigned char*>(state->waitFrame) + index * state->waitBlockBytes) : nullptr;
+      reinterpret_cast<const CcldTreeWaitChannel*>(waits) : nullptr;
   slot.activeGroups = ringCollective ? 1 : state->frameGroups;
-  slot.ringWait = ringCollective && state->ringWaitEnabled;
+  slot.ringWait = ringCollective && state->ringWaitEnabled ? waits : nullptr;
   slot.firstProgressNs = 0;
   slot.count = start.count;
   slot.bytes = start.bytes;
@@ -1107,26 +1321,31 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   slot.markerArmed.store(false, std::memory_order_relaxed);
   slot.expectedTag = (uint32_t(slot.seq) & 0x7fffffffu) | 0x80000000u;
   slot.eventFailed.store(false, std::memory_order_relaxed);
+  const unsigned previous = state->activeFrames.fetch_add(1, std::memory_order_release);
+  unsigned peak = state->peakFrames.load(std::memory_order_relaxed);
+  while (peak <= previous && !state->peakFrames.compare_exchange_weak(
+      peak, previous + 1, std::memory_order_release, std::memory_order_relaxed)) {}
   slot.phase.store(2, std::memory_order_release);
-  state->activeWords[index >> 6].fetch_or(1ull << (index & 63), std::memory_order_release);
-  const bool wasIdle = state->activeFrames.fetch_add(1, std::memory_order_release) == 0;
-  work->ccldSlotPlus1 = static_cast<uint16_t>(index + 1);
+  work->ccldChannels = segment.counts(claim.local, true);
+  work->ccldWaitChannels = (slot.treeWait || slot.ringWait) ? segment.wait(claim.local, true) : nullptr;
+  work->ccldGroups = static_cast<uint8_t>(state->frameGroups);
   work->ccldWaitMode = slot.treeWait ? CCLD_TREE_WAIT_MODE : (slot.ringWait ? CCLD_RING_WAIT_MODE : 0);
   work->ccldCountMode = plan->ccldProtocol == NCCL_PROTO_SIMPLE
       ? state->countMode : static_cast<uint8_t>(CcldCountLegacy);
-  plan->ccldSlotPlus1 = static_cast<uint16_t>(index + 1);
-  if (wasIdle) ccldProcessWorkers().wakeProbe();
+  plan->ccldSlotPlus1 = static_cast<uint16_t>(claim.slot() + 1);
+  if (previous == 0) ccldProcessWorkers().wakeProbe();
 }
 
 void ccldCallbackEnqueue(struct ncclComm* comm, struct ncclKernelPlan* plan,
                          cudaStream_t stream) {
   CcldState* state = ccldState(comm);
   if (state == nullptr || plan == nullptr || plan->ccldSlotPlus1 == 0) return;
-  const unsigned index = plan->ccldSlotPlus1 - 1;
-  CcldState::Slot& slot = state->slots[index];
+  const auto claim = state->pool.locate(plan->ccldSlotPlus1 - 1, state->pool.segments());
+  CcldState::Slot& slot = claim.segment->slots[claim.local];
   if (state->useEvent) {
     if (state->useMarker.load(std::memory_order_relaxed)) {
-      const hipError_t result = state->writeValue32(stream, state->completionDevice + index, slot.expectedTag, 0);
+      const hipError_t result = state->writeValue32(
+          stream, claim.segment->completion(claim.local, true), slot.expectedTag, 0);
       if (result == hipSuccess) {
         slot.markerArmed.store(true, std::memory_order_release);
         return;
@@ -1144,7 +1363,7 @@ void ccldCallbackEnqueue(struct ncclComm* comm, struct ncclKernelPlan* plan,
     }
     return;
   }
-  CcldCallback* callback = new (std::nothrow) CcldCallback{state, index};
+  CcldCallback* callback = new (std::nothrow) CcldCallback{state, &slot};
   if (callback == nullptr) {
     ccldDropped(state, slot.seq, "host_callback_allocation_failed");
     return;

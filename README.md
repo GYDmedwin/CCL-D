@@ -79,6 +79,27 @@ Bind the agent to that core and exclude its logical CPUs from the
 training ranks' affinity masks. Run the analyzer on a separate CPU
 allocation.
 
+### Buffered counts and mapped frames
+
+Set `NCCL_CCLD_COUNT_MODE=1` on training ranks to buffer progress counters
+in LDS for Ring/Simple or Tree/Simple AllReduce. The kernel publishes the
+first update, periodic updates, and the final counts. The default count
+mode is `0`.
+
+On HIP runtimes with a GPU-accessible fine-grained HSA host pool, the
+following settings allocate 512 slots initially and grow up to 1024.
+Growth adds a mapped segment while keeping live slot addresses valid.
+
+```bash
+export NCCL_CCLD_INIT_FRAMES=512 NCCL_CCLD_MAX_FRAMES=1024
+export NCCL_CCLD_GROW_HSA_MAPPING=1 NCCL_CCLD_COMPLETION=event
+```
+
+The default maximum equals the configured initial capacity. Existing
+`NCCL_CCLD_FRAME_BLOCKS` values set the initial capacity when
+`NCCL_CCLD_INIT_FRAMES` is absent. With HSA growth enabled, a request for
+stream memory-operation completion uses HIP events.
+
 ## Diagnose collectives
 
 H1 identifies a rank that has yet to enter a collective. H2 uses mismatched

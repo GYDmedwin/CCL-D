@@ -6,6 +6,7 @@
  ************************************************************************/
 
 #include "nccl.h"
+#include "checks.h"
 #include "debug.h"
 #include "rocmwrap.h"
 #include "hsa/hsa.h"
@@ -14,6 +15,7 @@
 #include <dlfcn.h>
 #include <sys/utsname.h>
 #include <fstream>
+#include <limits>
 
 #define DECLARE_ROCM_PFN(symbol) PFN_##symbol pfn_##symbol = nullptr
 
@@ -260,6 +262,88 @@ ncclResult_t rocm_hsa_amd_memory_pool_allocate(hsa_amd_memory_pool_t memory_pool
 ncclResult_t rocm_hsa_amd_memory_pool_free(void* ptr)
 {
   CALL_FUNC(pfn_hsa_amd_memory_pool_free, ptr);
+}
+
+namespace {
+
+using AgentPoolInfo = decltype(&hsa_amd_agent_memory_pool_get_info);
+using PoolAllowAccess = decltype(&hsa_amd_agents_allow_access);
+
+AgentPoolInfo hostPoolAgentInfo() {
+  static auto info = reinterpret_cast<AgentPoolInfo>(
+      dlsym(getHsaLib(), "hsa_amd_agent_memory_pool_get_info"));
+  return info;
+}
+
+PoolAllowAccess hostPoolAllowAccess() {
+  static auto allow = reinterpret_cast<PoolAllowAccess>(dlsym(getHsaLib(), "hsa_amd_agents_allow_access"));
+  return allow;
+}
+
+struct FineGrainHostPool {
+  hsa_agent_t gpu;
+  hsa_amd_memory_pool_t pool{};
+  uint32_t hops = std::numeric_limits<uint32_t>::max();
+};
+
+hsa_status_t inspectHostPool(hsa_amd_memory_pool_t pool, void* data) {
+  auto& choice = *static_cast<FineGrainHostPool*>(data);
+  hsa_amd_segment_t segment{};
+  uint32_t flags = 0;
+  bool canAllocate = false;
+  if (pfn_hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_SEGMENT, &segment) != HSA_STATUS_SUCCESS ||
+      segment != HSA_AMD_SEGMENT_GLOBAL ||
+      pfn_hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, &flags) != HSA_STATUS_SUCCESS ||
+      !(flags & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED) ||
+      pfn_hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_ALLOWED, &canAllocate) !=
+          HSA_STATUS_SUCCESS || !canAllocate) return HSA_STATUS_SUCCESS;
+
+  auto info = hostPoolAgentInfo();
+  hsa_amd_memory_pool_access_t access{};
+  if (info(choice.gpu, pool, HSA_AMD_AGENT_MEMORY_POOL_INFO_ACCESS, &access) != HSA_STATUS_SUCCESS ||
+      access == HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED) return HSA_STATUS_SUCCESS;
+  uint32_t hops = std::numeric_limits<uint32_t>::max();
+  if (info(choice.gpu, pool, HSA_AMD_AGENT_MEMORY_POOL_INFO_NUM_LINK_HOPS, &hops) != HSA_STATUS_SUCCESS)
+    hops = std::numeric_limits<uint32_t>::max();
+  if (choice.pool.handle == 0 || hops < choice.hops) {
+    choice.pool = pool;
+    choice.hops = hops;
+  }
+  return HSA_STATUS_SUCCESS;
+}
+
+hsa_status_t inspectHostAgent(hsa_agent_t agent, void* data) {
+  hsa_device_type_t device{};
+  if (pfn_hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &device) != HSA_STATUS_SUCCESS ||
+      device != HSA_DEVICE_TYPE_CPU) return HSA_STATUS_SUCCESS;
+  return pfn_hsa_amd_agent_iterate_memory_pools(agent, inspectHostPool, data);
+}
+
+} // namespace
+
+ncclResult_t rocmGetFineGrainHostPool(hsa_agent_t gpu, hsa_amd_memory_pool_t* pool) {
+  if (gpu.handle == 0 || !pfn_hsa_iterate_agents || !pfn_hsa_agent_get_info ||
+      !pfn_hsa_amd_agent_iterate_memory_pools || !pfn_hsa_amd_memory_pool_get_info ||
+      !hostPoolAgentInfo() || !hostPoolAllowAccess()) return ncclInternalError;
+  FineGrainHostPool choice{};
+  choice.gpu = gpu;
+  NCCLCHECK(rocm_hsa_iterate_agents(inspectHostAgent, &choice));
+  if (choice.pool.handle == 0) return ncclInternalError;
+  *pool = choice.pool;
+  return ncclSuccess;
+}
+
+ncclResult_t rocmHsaHostAlloc(hsa_agent_t gpu, hsa_amd_memory_pool_t pool, size_t bytes, void** ptr) {
+  void* memory = nullptr;
+  NCCLCHECK(rocm_hsa_amd_memory_pool_allocate(pool, bytes, 0, &memory));
+  const auto result = hostPoolAllowAccess()(1, &gpu, nullptr, memory);
+  if (result != HSA_STATUS_SUCCESS) {
+    WARN("CCL-D HSA host memory access failed: %d", static_cast<int>(result));
+    (void)rocm_hsa_amd_memory_pool_free(memory);
+    return ncclInternalError;
+  }
+  *ptr = memory;
+  return ncclSuccess;
 }
 
 static hsa_status_t iterateGpuMemoryPoolCallback(hsa_amd_memory_pool_t pool, void* data)

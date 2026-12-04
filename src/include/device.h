@@ -310,9 +310,10 @@ struct alignas(16) ncclDevWorkColl {
   };
   uint64_t redOpArg;
   uint64_t opCount;
-  // 0 disables CCL-D for this work; 1..512 select a mapped frame slot.
-  // Kept as a separate field because RCCL's existing bitfields are full.
-  uint16_t ccldSlotPlus1;
+  // Stable device aliases of this work's slot in a mapped frame segment.
+  struct CcldChannel* ccldChannels;
+  struct CcldWaitChannel* ccldWaitChannels;
+  uint8_t ccldGroups;
   uint8_t ccldWaitMode;
   uint8_t ccldCountMode;
 #ifdef CCLD_FAULT_INJECTION
@@ -510,13 +511,6 @@ struct ncclDevComm {
   struct ncclDevChannel* channels/*[MAXCHANNELS]*/;
   int funcindex;
   uint64_t nBytes;
-
-  // CCL-D frame aliases and dynamic strides. Populated only when the
-  // communicator enables diagnostics; device hooks must tolerate null/zero.
-  struct CcldFrame* ccldFrame;
-  uint32_t ccldBlockBytes, ccldGroups;
-  struct CcldWaitChannel* ccldWaitFrame;
-  uint32_t ccldWaitBlockBytes;
 
 #if defined(ENABLE_NPKIT)
   NpKitEventCollectContext* npKitEventCollectContexts;

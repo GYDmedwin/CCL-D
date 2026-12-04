@@ -686,9 +686,6 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
   tmpCommAndChans.comm.nNodes = comm->nNodes;
   tmpCommAndChans.comm.abortFlag = comm->abortFlagDev;
   tmpCommAndChans.comm.p2pnChannelsPerPeer = comm->p2pnChannelsPerPeer;
-  ccldDeviceConfig(comm, &tmpCommAndChans.comm.ccldFrame,
-                   &tmpCommAndChans.comm.ccldBlockBytes, &tmpCommAndChans.comm.ccldGroups,
-                   &tmpCommAndChans.comm.ccldWaitFrame, &tmpCommAndChans.comm.ccldWaitBlockBytes);
   for (int p=0; p < NCCL_NUM_PROTOCOLS; p++) {
     tmpCommAndChans.comm.buffSizes[p] = comm->buffSizes[p];
   }

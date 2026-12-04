@@ -162,6 +162,9 @@ ncclResult_t rocm_hsa_amd_agent_iterate_memory_pools(hsa_agent_t agent,hsa_statu
 ncclResult_t rocm_hsa_amd_memory_pool_allocate(hsa_amd_memory_pool_t memory_pool, size_t size, uint32_t flags, void** ptr);
 ncclResult_t rocm_hsa_amd_memory_pool_free(void* ptr);
 
+ncclResult_t rocmGetFineGrainHostPool(hsa_agent_t gpu, hsa_amd_memory_pool_t* pool);
+ncclResult_t rocmHsaHostAlloc(hsa_agent_t gpu, hsa_amd_memory_pool_t pool, size_t bytes, void** ptr);
+
 ncclResult_t rocmGetHsaAgentFromBdf(struct hsaAgentInfo *agentInfo);
 ncclResult_t rocmAllocPcieLinkMem(hsa_agent_t agent_handle, size_t size, void** ptr);
 

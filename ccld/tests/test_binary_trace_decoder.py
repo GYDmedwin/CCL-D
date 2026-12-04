@@ -50,6 +50,19 @@ class BinaryTraceDecoderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode_record(bytes(e)[:-1])
 
+    def test_frame_pool_uses_existing_heartbeat_and_end_records(self):
+        for kind in (5, 8):
+            e = event(kind)
+            self.assertNotIn('frame_pool', decode_record(bytes(e)))
+            e.reason = b'frame_pool_v1'
+            e.reserved, e.count = 1024, 493
+            e.frameBytes, e.frameChannels, e.bytes, e.windowNs = 1081408, 8192, 0, 1
+            self.assertEqual(decode_record(bytes(e))['frame_pool'], {
+                'capacity': 1024, 'peak_active': 493, 'mapped_frame_bytes': 1081408,
+                'mapped_wait_bytes': 8192, 'synchronous_growths': 0, 'background_growths': 1,
+                'allocation_failed': False,
+            })
+
     def test_p2p_progress_and_coverage_gap_are_explicit(self):
         gap = event(7)
         gap.seq = 0
