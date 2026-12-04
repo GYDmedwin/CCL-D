@@ -67,7 +67,7 @@ struct CcldState : public CcldCacheAligned {
   hsa_agent_t growthAgent{};
   hsa_amd_memory_pool_t growthPool{};
   uint64_t mode = 0;
-  uint8_t countMode = CcldCountLegacy;
+  uint8_t countMode = CcldCountBuffered;
   CcldSequence sequence;
   CcldPendingTable<> pending;
   struct ChannelSample {
@@ -1000,7 +1000,7 @@ void ccldInit(struct ncclComm* comm) {
   }
   state->mode = mode;
   state->countMode = static_cast<uint8_t>(ccldEnvNumber(
-      "NCCL_CCLD_COUNT_MODE", CcldCountLegacy, CcldCountLegacy, CcldCountSilent));
+      "NCCL_CCLD_COUNT_MODE", CcldCountBuffered, CcldCountLegacy, CcldCountSilent));
   state->commHash = comm->commHash;
   state->rank = comm->rank;
   state->nranks = comm->nRanks;
@@ -1330,6 +1330,7 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   work->ccldWaitChannels = (slot.treeWait || slot.ringWait) ? segment.wait(claim.local, true) : nullptr;
   work->ccldGroups = static_cast<uint8_t>(state->frameGroups);
   work->ccldWaitMode = slot.treeWait ? CCLD_TREE_WAIT_MODE : (slot.ringWait ? CCLD_RING_WAIT_MODE : 0);
+  // Ring/LL still publishes progress directly to mapped host memory.
   work->ccldCountMode = plan->ccldProtocol == NCCL_PROTO_SIMPLE
       ? state->countMode : static_cast<uint8_t>(CcldCountLegacy);
   plan->ccldSlotPlus1 = static_cast<uint16_t>(claim.slot() + 1);

@@ -81,10 +81,12 @@ allocation.
 
 ### Buffered counts and mapped frames
 
-Set `NCCL_CCLD_COUNT_MODE=1` on training ranks to buffer progress counters
-in LDS for Ring/Simple or Tree/Simple AllReduce. The kernel publishes the
-first update, periodic updates, and the final counts. The default count
-mode is `0`.
+When CCL-D is enabled, `NCCL_CCLD_COUNT_MODE` defaults to `1`. It buffers
+progress counters in LDS for Ring/Simple collectives and Tree/Simple
+AllReduce. The kernel publishes the first update, periodic updates, and
+the final counts to mapped host memory. Set `NCCL_CCLD_COUNT_MODE=0` to
+publish every update directly or `NCCL_CCLD_COUNT_MODE=2` to skip progress
+counts on those Simple paths. Ring/LL continues to publish counts directly.
 
 On HIP runtimes with a GPU-accessible fine-grained HSA host pool, the
 following settings allocate 512 slots initially and grow up to 1024.
