@@ -17,11 +17,13 @@
 // pointers and accumulators reside in ncclShmem so Primitives carries zero
 // extra per-thread member fields across unrolled reduceCopy loops.
 __device__ __forceinline__ CcldChannel* ccldOutput(ncclDevWorkColl* work, int tid, int group) {
-  if (tid != 0 || work == nullptr || work->ccldSlotPlus1 == 0 || ncclShmem.comm.ccldFrame == nullptr) return nullptr;
+  if (tid != 0 || ncclShmem.comm.ccldFrame == nullptr) return nullptr;
+  const unsigned slot = ccldWorkSlotPlus1(work);
+  if (slot == 0) return nullptr;
   unsigned g = group == 0 ? 0 : 1;
   if (g >= ncclShmem.comm.ccldGroups) return nullptr;
   unsigned char* base = reinterpret_cast<unsigned char*>(ncclShmem.comm.ccldFrame) +
-      offsetof(CcldFrame, blocks) + size_t(work->ccldSlotPlus1 - 1) * ncclShmem.comm.ccldBlockBytes +
+      offsetof(CcldFrame, blocks) + size_t(slot - 1) * ncclShmem.comm.ccldBlockBytes +
       offsetof(CcldBlock, channel);
   CcldChannel* channels = reinterpret_cast<CcldChannel*>(base);
   return &channels[ncclShmem.channelId * ncclShmem.comm.ccldGroups + g];
@@ -56,24 +58,28 @@ __device__ __forceinline__ void ccldCountShmem(int group, bool send, bool recv) 
 __device__ __forceinline__ CcldWaitChannel* ccldWaitOutput(ncclDevWorkColl* work, int group) {
   const uint32_t rawCfg = ncclShmem.comm.ccldWaitBlockBytes;
   const uint32_t stride = rawCfg & CCLD_WAIT_BYTES_MASK;
-  if (!work || !work->ccldSlotPlus1 || !ncclShmem.comm.ccldWaitFrame || group != 0) return nullptr;
+  if (!ncclShmem.comm.ccldWaitFrame || group != 0) return nullptr;
+  const unsigned slot = ccldWorkSlotPlus1(work);
+  if (slot == 0) return nullptr;
   if ((rawCfg & (CCLD_WAIT_RING_FLAG | CCLD_WAIT_TREE_FLAG)) ? !(rawCfg & CCLD_WAIT_RING_FLAG)
                                                              : (ncclShmem.comm.ccldGroups != 1)) return nullptr;
   if ((ncclShmem.channelId + 1u) * sizeof(CcldWaitChannel) > stride) return nullptr;
   unsigned char* base = reinterpret_cast<unsigned char*>(ncclShmem.comm.ccldWaitFrame) +
-      size_t(work->ccldSlotPlus1 - 1) * stride;
+      size_t(slot - 1) * stride;
   return reinterpret_cast<CcldWaitChannel*>(base) + ncclShmem.channelId;
 }
 
 __device__ __forceinline__ CcldWaitChannel* ccldTreeWaitOutput(ncclDevWorkColl* work, unsigned peerSlot) {
   const uint32_t rawCfg = ncclShmem.comm.ccldWaitBlockBytes;
   const uint32_t stride = rawCfg & CCLD_WAIT_BYTES_MASK;
-  if (!work || !work->ccldSlotPlus1 || !ncclShmem.comm.ccldWaitFrame ||
+  if (!ncclShmem.comm.ccldWaitFrame ||
       ncclShmem.comm.ccldGroups != CCLD_GROUPS || peerSlot >= CCLD_TREE_PEERS) return nullptr;
+  const unsigned slot = ccldWorkSlotPlus1(work);
+  if (slot == 0) return nullptr;
   if ((rawCfg & (CCLD_WAIT_RING_FLAG | CCLD_WAIT_TREE_FLAG)) && !(rawCfg & CCLD_WAIT_TREE_FLAG)) return nullptr;
   if ((ncclShmem.channelId + 1u) * sizeof(CcldTreeWaitChannel) > stride) return nullptr;
   auto* base = reinterpret_cast<unsigned char*>(ncclShmem.comm.ccldWaitFrame) +
-      size_t(work->ccldSlotPlus1 - 1) * stride;
+      size_t(slot - 1) * stride;
   return &reinterpret_cast<CcldTreeWaitChannel*>(base)[ncclShmem.channelId].peers[peerSlot];
 }
 

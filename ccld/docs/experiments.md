@@ -70,7 +70,7 @@ It reports a candidate when all eligible channels support the same rank.
 The other statuses are `not_applicable`, `undetermined`, and `incomplete`.
 See [how to interpret online Tree decisions](live.md#interpret-tree-slow-decisions).
 
-## Fault simulation
+## Progress count modes and frame capacity
 
 With Simple, `NCCL_CCLD_COUNT_MODE=0` publishes progress after every
 primitive. Mode `1` accumulates in shared memory and publishes at first
@@ -78,6 +78,23 @@ progress, every 64 primitives, during a long wait by the counter owner,
 and when the owner exits. Mode `2` omits Simple progress counts while
 retaining completion and directional waits for overhead attribution.
 Set `NCCL_CCLD_ENABLE=0` for the diagnostic-off arm.
+
+For a CUDA frame-capacity experiment, start with 512 usable slots and
+permit growth to 1,024 as the available slots fill:
+
+```bash
+export NCCL_CCLD_INIT_FRAMES=512 NCCL_CCLD_MAX_FRAMES=1024
+```
+
+Without these settings, `NCCL_CCLD_FRAME_BLOCKS` selects a fixed pool.
+The maximum defaults to the initial capacity and can be set up to 2,048.
+CUDA initialization maps pinned storage and creates completion events
+for the configured maximum. Enqueue opens new ranges in the mapping with
+a host atomic operation. The pinned allocation therefore corresponds to
+the maximum, while the probe scans the currently usable range. A full
+pool emits `frame_slot_busy` and lets the collective proceed.
+
+## Fault simulation
 
 The [collective workload](../experiments/torch_collectives.py) supports
 `--fault H1`, `H2`, and `S1`. The NCCL source provides bounded GPU-side H3 and

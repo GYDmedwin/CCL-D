@@ -7,7 +7,7 @@
 // The variable tail contains only the communicator's actual channels. A
 // second subgroup is retained whenever Tree can be selected.
 #define CCLD_BLOCKS 8
-#define CCLD_MAX_BLOCKS 512
+#define CCLD_MAX_BLOCKS 2048
 #ifdef CCLD_NCCL_WIDE_CHANNELS
 #define CCLD_MAX_CHANNELS 64
 #else

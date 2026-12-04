@@ -1,4 +1,5 @@
 #include "ccld.h"
+#include "ccld_frame_pool.h"
 #include "ccld_alloc.h"
 #include "ccld_log.h"
 #include "ccld_pending.h"
@@ -57,6 +58,7 @@ static CcldCuStreamWriteValue32Fn ccldResolveStreamMemOp() {
 
 constexpr unsigned CCLD_BITMAP_WORDS = (CCLD_MAX_BLOCKS + 63) / 64;
 static_assert(CCLD_BITMAP_WORDS * 64 >= CCLD_MAX_BLOCKS, "active bitmap must cover all blocks");
+static_assert(CCLD_MAX_BLOCKS <= UINT16_MAX, "device slot index must fit the wide work layout");
 
 struct CcldSlot {
   // 0=free (pre-zeroed), 1=producer preparing fields, 2=visible to the sampler.
@@ -114,6 +116,7 @@ struct CcldState : public CcldCacheAligned {
   size_t waitBytes = 0, waitBlockBytes = 0;
   size_t frameBytes = 0;
   unsigned frameChannels = 0, frameGroups = 0, frameBlocks = CCLD_BLOCKS;
+  CcldFramePool framePool;
   std::unique_ptr<CcldSlot[]> slots;
   CcldPendingTable<> pending;
   std::unique_ptr<CcldQueue<CcldLogEvent>> logQueue;
@@ -402,11 +405,12 @@ static void ccldPollSlot(CcldState* s, unsigned i, int& currentDevice, uint64_t 
 }
 
 static void ccldPoll(CcldState* s, int& currentDevice, uint64_t now, bool draining) {
+  const unsigned blocks = s->framePool.expandable() ? s->framePool.capacity() : s->frameBlocks;
   if (draining) {
-    for (unsigned i = 0; i < s->frameBlocks; ++i) ccldPollSlot(s, i, currentDevice, now, true);
+    for (unsigned i = 0; i < blocks; ++i) ccldPollSlot(s, i, currentDevice, now, true);
     return;
   }
-  const unsigned words = (s->frameBlocks + 63) / 64;
+  const unsigned words = (blocks + 63) / 64;
   bool usedBitmap = false;
   for (unsigned w = 0; w < words; ++w) {
     uint64_t mask = s->activeWords[w].load(std::memory_order_acquire);
@@ -416,12 +420,12 @@ static void ccldPoll(CcldState* s, int& currentDevice, uint64_t now, bool draini
       const unsigned bit = unsigned(__builtin_ctzll(mask));
       mask &= mask - 1;
       const unsigned idx = (w << 6) + bit;
-      if (idx < s->frameBlocks) ccldPollSlot(s, idx, currentDevice, now, false);
+      if (idx < blocks) ccldPollSlot(s, idx, currentDevice, now, false);
     }
   }
   // Fallback for standalone unit tests that populate slot.phase directly without ccldPlan().
   if (!usedBitmap && s->activeFrames.load(std::memory_order_acquire) != 0) {
-    for (unsigned i = 0; i < s->frameBlocks; ++i) ccldPollSlot(s, i, currentDevice, now, false);
+    for (unsigned i = 0; i < blocks; ++i) ccldPollSlot(s, i, currentDevice, now, false);
   }
 }
 
@@ -856,7 +860,10 @@ void ccldInit(ncclComm* comm) {
     }
     for (unsigned c = 0; c < s->frameChannels; ++c) s->treeTopology[c] = comm->channels[c].tree;
   }
-  s->frameBlocks = unsigned(envNumber("NCCL_CCLD_FRAME_BLOCKS", CCLD_BLOCKS, CCLD_BLOCKS, CCLD_MAX_BLOCKS));
+  const unsigned fixed = unsigned(envNumber("NCCL_CCLD_FRAME_BLOCKS", CCLD_BLOCKS, CCLD_BLOCKS, CCLD_MAX_BLOCKS));
+  const unsigned initial = unsigned(envNumber("NCCL_CCLD_INIT_FRAMES", fixed, CCLD_BLOCKS, CCLD_MAX_BLOCKS));
+  s->frameBlocks = unsigned(envNumber("NCCL_CCLD_MAX_FRAMES", initial, initial, CCLD_MAX_BLOCKS));
+  s->framePool.initialize(initial, s->frameBlocks);
   s->slots.reset(new (std::nothrow) CcldSlot[s->frameBlocks]);
   if (!s->slots) {
     WARN("CCL-D frame slot metadata allocation failed");
@@ -898,6 +905,9 @@ void ccldInit(ncclComm* comm) {
       }
     }
   }
+  if (s->framePool.expandable())
+    INFO(NCCL_INIT, "CCL-D rank %d frame_pool initial=%u limit=%u mapped_frame_bytes=%zu mapped_wait_bytes=%zu",
+         s->rank, initial, s->frameBlocks, s->frameAllocation.bytes, s->waitAllocation.bytes);
   s->frame->mode = mode;
   gethostname(s->host, sizeof(s->host)-1);
   CcldLogEvent init = ccldLogBase(s, CcldLogInit, 0, ccldNow());
@@ -1007,13 +1017,15 @@ void ccldPlan(ncclComm* comm, ncclKernelPlan* plan) {
     ccldStatus(s, "dropped", task->ccldSeq, ccldPlanReasonString(decision.reason));
     return;
   }
-  const int index = int(task->ccldSeq % s->frameBlocks);
-  CcldSlot& slot = s->slots[index];
-  int freePhase = 0;
-  if (!slot.phase.compare_exchange_strong(freePhase, 1, std::memory_order_acq_rel)) {
+  const unsigned index = s->framePool.claim(task->ccldSeq, [s](unsigned candidate) {
+    int freePhase = 0;
+    return s->slots[candidate].phase.compare_exchange_strong(freePhase, 1, std::memory_order_acq_rel);
+  });
+  if (index == s->frameBlocks) {
     ccldStatus(s, "dropped", task->ccldSeq, "frame_slot_busy");
     return;
   }
+  CcldSlot& slot = s->slots[index];
   // Free slots (phase==0) are pre-zeroed at ccldInit and upon completion by ccld-probe.
   CcldBlock* block = ccldFrameBlock(s->frame, index, s->frameChannels, s->frameGroups);
   block->commHash = s->hash;
@@ -1049,7 +1061,7 @@ void ccldPlan(ncclComm* comm, ncclKernelPlan* plan) {
   slot.phase.store(2, std::memory_order_release);
   s->activeWords[unsigned(index) >> 6].fetch_or(1ull << (unsigned(index) & 63), std::memory_order_release);
   const bool wasIdle = s->activeFrames.fetch_add(1, std::memory_order_seq_cst) == 0;
-  work->ccldSlotPlus1 = index + 1;
+  ccldSetWorkSlotPlus1(work, index + 1);
   plan->ccldSlotPlus1 = index + 1;
   if (wasIdle && ccldProcessWorkers().isParked()) ccldProcessWorkers().wakeProbe();
 }
@@ -1147,6 +1159,9 @@ void ccldFree(ncclComm* comm) {
   CcldState* s = static_cast<CcldState*>(comm->ccldState);
   if (!s) return;
   ccldProcessWorkers().detach(s);
+  if (s->framePool.expandable())
+    INFO(NCCL_INIT, "CCL-D rank %d frame_pool final=%u limit=%u",
+         s->rank, s->framePool.capacity(), s->frameBlocks);
   INFO(NCCL_INIT, "CCL-D rank %d commHash=%016llx nccl_completion_events_reused=%llu",
        s->rank, static_cast<unsigned long long>(s->hash),
        static_cast<unsigned long long>(s->reusedCompletionEvents));
