@@ -1017,6 +1017,12 @@ void ccldPlan(ncclComm* comm, ncclKernelPlan* plan) {
     ccldStatus(s, "dropped", task->ccldSeq, ccldPlanReasonString(decision.reason));
     return;
   }
+  // The narrow slot encoding can reuse work->root only on rootless collectives.
+  if (task->func != ncclFuncAllReduce && task->func != ncclFuncAllGather &&
+      task->func != ncclFuncReduceScatter) {
+    ccldStatus(s, "dropped", task->ccldSeq, "unsupported_collective");
+    return;
+  }
   const unsigned index = s->framePool.claim(task->ccldSeq, [s](unsigned candidate) {
     int freePhase = 0;
     return s->slots[candidate].phase.compare_exchange_strong(freePhase, 1, std::memory_order_acq_rel);

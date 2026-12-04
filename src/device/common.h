@@ -40,6 +40,11 @@ struct ncclShmemGroup {
   int32_t dstSizes[NCCL_MAX_ARITY+1];
 };
 
+struct CcldCountPublication {
+  unsigned calls;
+  unsigned published;
+};
+
 struct ncclShmemData {
   struct ncclDevKernelArgs args;
   int channelId;
@@ -58,6 +63,7 @@ struct ncclShmemData {
   CcldWaitChannel* ccldWaitOut[CCLD_GROUPS];
   CcldWaitChannel* ccldTreePeerOut[CCLD_TREE_PEERS];
   CcldChannel ccldCounts[CCLD_GROUPS]; // GPU-local, one writer per subgroup
+  CcldCountPublication ccldPublications[CCLD_GROUPS]; // Owned by the subgroup's tid == 0
   CcldWaitChannel ccldWaitCounts[CCLD_GROUPS]; // GPU-local; one role per direction
   CcldWaitChannel ccldTreeWaitCounts[CCLD_TREE_PEERS]; // GPU-local; one role per (peer, direction)
   struct ncclShmemGroup groups[NCCL_MAX_GROUPS];

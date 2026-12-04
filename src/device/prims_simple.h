@@ -42,7 +42,6 @@ class Primitives<
                        CcldRingWaitRole = 0x20000,
                        CcldTreePeerShift = 18,
                        CcldBufferedCountRole = 1 << 20;
-  unsigned ccldCountCalls = 0, ccldPublishedCalls = 0;
 #ifdef CCLD_FAULT_INJECTION
   uint64_t ccldFaultCycles;
   uint32_t ccldFaultKind;
@@ -126,11 +125,12 @@ class Primitives<
   }
 
   __device__ __forceinline__ void publishBufferedCounts() {
-    if (ccldCountCalls == ccldPublishedCalls) return;
     const unsigned subgroup = group == 0 ? 0 : 1;
+    CcldCountPublication& publication = ncclShmem.ccldPublications[subgroup];
+    if (publication.calls == publication.published) return;
     const CcldChannel& local = ncclShmem.ccldCounts[subgroup];
     ccldStoreSys128(ncclShmem.ccldOut[subgroup], local.send, local.recv);
-    ccldPublishedCalls = ccldCountCalls;
+    publication.published = publication.calls;
   }
 
   template <int DirectRecv, int DirectSend, int Recv, int Send, int Src, int Dst>
@@ -370,11 +370,13 @@ class Primitives<
     }
     if (__builtin_expect((flags & CcldCountRole) != 0, 0)) {
       if (flags & CcldBufferedCountRole) {
-        CcldChannel& local = ncclShmem.ccldCounts[group == 0 ? 0 : 1];
+        const unsigned subgroup = group == 0 ? 0 : 1;
+        CcldChannel& local = ncclShmem.ccldCounts[subgroup];
         local.send += Send != 0;
         local.recv += Recv != 0;
-        ++ccldCountCalls;
-        if (ccldCountCalls == 1 || (ccldCountCalls & 63) == 0) publishBufferedCounts();
+        CcldCountPublication& publication = ncclShmem.ccldPublications[subgroup];
+        const unsigned calls = ++publication.calls;
+        if (calls == 1 || (calls & 63) == 0) publishBufferedCounts();
       } else {
         ccldCountShmem(group, Send, Recv);
       }
@@ -667,13 +669,17 @@ private:
     flags = 0;
     index = -1;
     if (tid == 0) {
+      const unsigned subgroup = group == 0 ? 0 : 1;
       if (CcldChannel* out = ccldOutput(collWork, 0, group)) {
-        ncclShmem.ccldOut[group == 0 ? 0 : 1] = out;
+        ncclShmem.ccldOut[subgroup] = out;
         const unsigned countMode = ncclShmem.comm.ccldCountMode;
         if (countMode != CcldCountSilent) flags |= CcldCountRole;
-        if (countMode == CcldCountBuffered) flags |= CcldBufferedCountRole;
+        if (countMode == CcldCountBuffered) {
+          ncclShmem.ccldPublications[subgroup] = {};
+          flags |= CcldBufferedCountRole;
+        }
       } else {
-        ncclShmem.ccldOut[group == 0 ? 0 : 1] = nullptr;
+        ncclShmem.ccldOut[subgroup] = nullptr;
       }
     }
     if (mode == primsModeDefault) { // Connect to ranks in sendPeers/recvPeers
