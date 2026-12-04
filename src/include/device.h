@@ -423,7 +423,8 @@ struct ncclDevComm {
   struct ncclDevChannel* channels/*[MAXCHANNELS]*/;
   int* rankToLocalRank;
   struct CcldFrame* ccldFrame;
-  uint32_t ccldBlockBytes, ccldGroups;
+  uint32_t ccldBlockBytes;
+  uint8_t ccldGroups, ccldCountMode;
   struct CcldWaitChannel* ccldWaitFrame;
   uint32_t ccldWaitBlockBytes;
 };

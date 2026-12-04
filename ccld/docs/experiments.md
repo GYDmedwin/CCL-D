@@ -72,6 +72,13 @@ See [how to interpret online Tree decisions](live.md#interpret-tree-slow-decisio
 
 ## Fault simulation
 
+With Simple, `NCCL_CCLD_COUNT_MODE=0` publishes progress after every
+primitive. Mode `1` accumulates in shared memory and publishes at first
+progress, every 64 primitives, during a long wait by the counter owner,
+and when the owner exits. Mode `2` omits Simple progress counts while
+retaining completion and directional waits for overhead attribution.
+Set `NCCL_CCLD_ENABLE=0` for the diagnostic-off arm.
+
 The [collective workload](../experiments/torch_collectives.py) supports
 `--fault H1`, `H2`, and `S1`. The NCCL source provides bounded GPU-side H3 and
 S2 simulations behind `CCLD_FAULT_INJECTION`. Use an isolated, time-limited

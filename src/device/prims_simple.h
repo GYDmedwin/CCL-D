@@ -40,7 +40,9 @@ class Primitives<
                        CcldTreeWaitRole = 0x8000,
                        CcldCountRole = 0x10000,
                        CcldRingWaitRole = 0x20000,
-                       CcldTreePeerShift = 18;
+                       CcldTreePeerShift = 18,
+                       CcldBufferedCountRole = 1 << 20;
+  unsigned ccldCountCalls = 0, ccldPublishedCalls = 0;
 #ifdef CCLD_FAULT_INJECTION
   uint64_t ccldFaultCycles;
   uint32_t ccldFaultKind;
@@ -123,6 +125,14 @@ class Primitives<
     return ld_volatile_global(ptr);
   }
 
+  __device__ __forceinline__ void publishBufferedCounts() {
+    if (ccldCountCalls == ccldPublishedCalls) return;
+    const unsigned subgroup = group == 0 ? 0 : 1;
+    const CcldChannel& local = ncclShmem.ccldCounts[subgroup];
+    ccldStoreSys128(ncclShmem.ccldOut[subgroup], local.send, local.recv);
+    ccldPublishedCalls = ccldCountCalls;
+  }
+
   template <int DirectRecv, int DirectSend, int Recv, int Send, int Src, int Dst>
   __device__ __forceinline__ void waitPeer(intptr_t srcIx, intptr_t dstIx, int offset, int nelts) {
     const bool isSendNotRecv = (Send && Recv) ? (flags & RoleWaitSend) : Send;
@@ -130,7 +140,8 @@ class Primitives<
     // coverity[dead_error_line]
     if ((flags & (Recv * RoleWaitRecv)) || (flags & (Send * RoleWaitSend))) {
       int spins = 0;
-      if (__builtin_expect((flags & (CcldRingWaitRole | CcldTreeWaitRole)) == 0, 1)) {
+      const bool observeWait = (flags & (CcldRingWaitRole | CcldTreeWaitRole)) != 0;
+      if (__builtin_expect((flags & (CcldRingWaitRole | CcldTreeWaitRole | CcldBufferedCountRole)) == 0, 1)) {
         while (connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice) {
           connStepCache = loadStepValue(connStepPtr);
           if (checkAbort(spins)) break;
@@ -141,13 +152,16 @@ class Primitives<
         CcldWaitChannel* ringOut = !TreeFan ? ncclShmem.ccldWaitOut[group == 0 ? 0 : 1] : nullptr;
         while (connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice) {
           connStepCache = loadStepValue(connStepPtr);
-          if ((++waitSpins & 1023) == 0) {
+          ++waitSpins;
+          if (waitSpins == (1u << 14) && (flags & CcldBufferedCountRole))
+            publishBufferedCounts();
+          if (observeWait && (waitSpins & 1023) == 0) {
             if (TreeFan) ccldTreeWaitFlush(treePeer, isSendNotRecv, 1024);
             else if (ringOut) ccldRingWaitFlush(ringOut, group, isSendNotRecv, 1024);
           }
           if (checkAbort(spins)) break;
         }
-        if (waitSpins & 1023) {
+        if (observeWait && (waitSpins & 1023)) {
           if (TreeFan) ccldTreeWaitAccum(treePeer, isSendNotRecv, waitSpins & 1023);
           else ccldRingWaitAccum(group, isSendNotRecv, waitSpins & 1023);
         }
@@ -354,7 +368,17 @@ class Primitives<
       offset += sliceSize;
       slice += 1;
     }
-    if (__builtin_expect((flags & CcldCountRole) != 0, 0)) ccldCountShmem(group, Send, Recv);
+    if (__builtin_expect((flags & CcldCountRole) != 0, 0)) {
+      if (flags & CcldBufferedCountRole) {
+        CcldChannel& local = ncclShmem.ccldCounts[group == 0 ? 0 : 1];
+        local.send += Send != 0;
+        local.recv += Recv != 0;
+        ++ccldCountCalls;
+        if (ccldCountCalls == 1 || (ccldCountCalls & 63) == 0) publishBufferedCounts();
+      } else {
+        ccldCountShmem(group, Send, Recv);
+      }
+    }
   }
 
 public:
@@ -645,7 +669,9 @@ private:
     if (tid == 0) {
       if (CcldChannel* out = ccldOutput(collWork, 0, group)) {
         ncclShmem.ccldOut[group == 0 ? 0 : 1] = out;
-        flags |= CcldCountRole;
+        const unsigned countMode = ncclShmem.comm.ccldCountMode;
+        if (countMode != CcldCountSilent) flags |= CcldCountRole;
+        if (countMode == CcldCountBuffered) flags |= CcldBufferedCountRole;
       } else {
         ncclShmem.ccldOut[group == 0 ? 0 : 1] = nullptr;
       }
@@ -754,6 +780,7 @@ private:
   }
 
   __device__ ~Primitives() {
+    if (__builtin_expect((flags & CcldBufferedCountRole) != 0, 0)) publishBufferedCounts();
     if (__builtin_expect((flags & (CcldRingWaitRole | CcldTreeWaitRole)) != 0, 0)) {
       const bool credit = (flags & RoleWaitSend) != 0;
       if (TreeFan) ccldTreeWaitFlushRoleExit(unsigned(flags >> CcldTreePeerShift) & 3u, credit);

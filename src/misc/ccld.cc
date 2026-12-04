@@ -121,6 +121,7 @@ struct CcldState : public CcldCacheAligned {
   size_t queueSlots = 0;
   uint64_t hash = 0, pollUs = 200, dumpNs = 1000000000ull, treeDumpNs = 1000000000ull;
   uint64_t mode = 1;
+  uint8_t countMode = CcldCountLegacy;
   int cudaDev = -1;
   bool useEvent = true;
   std::atomic<bool> useStreamMemOp{false};
@@ -787,6 +788,8 @@ void ccldInit(ncclComm* comm) {
   s->queueSlots = s->logQueue->slots();
   for (auto& word : s->activeWords) word.store(0, std::memory_order_relaxed);
   s->rank = comm->rank; s->nranks = comm->nRanks; s->hash = comm->commHash; s->mode = mode;
+  s->countMode = static_cast<uint8_t>(
+      envNumber("NCCL_CCLD_COUNT_MODE", CcldCountLegacy, CcldCountLegacy, CcldCountSilent));
   s->cudaDev = comm->cudaDev;
   const char* completion = getenv("NCCL_CCLD_COMPLETION");
   if (completion && strcmp(completion, "hostfunc") == 0) s->useEvent = false;
@@ -927,12 +930,14 @@ void ccldInit(ncclComm* comm) {
   }
   comm->ccldState = s;
 }
-void ccldDeviceConfig(ncclComm* comm, CcldFrame** frame, uint32_t* blockBytes, uint32_t* groups,
+void ccldDeviceConfig(ncclComm* comm, CcldFrame** frame, uint32_t* blockBytes,
+                      uint8_t* groups, uint8_t* countMode,
                       CcldWaitChannel** waitFrame, uint32_t* waitBlockBytes) {
   CcldState* s = static_cast<CcldState*>(comm->ccldState);
   *frame = s ? s->device : nullptr;
   *blockBytes = s ? uint32_t(ccldBlockBytes(s->frameChannels, s->frameGroups)) : 0;
   *groups = s ? s->frameGroups : 0;
+  *countMode = s ? s->countMode : static_cast<uint8_t>(CcldCountLegacy);
   *waitFrame = s ? s->waitDevice : nullptr;
   uint32_t waitCfg = s ? (uint32_t(s->waitBlockBytes) & CCLD_WAIT_BYTES_MASK) : 0;
   if (s && s->ringWaitEnabled) waitCfg |= CCLD_WAIT_RING_FLAG;

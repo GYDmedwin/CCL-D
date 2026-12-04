@@ -452,7 +452,8 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
   tmpCommAndChans.comm.isAllNvlink = comm->isAllNvlink;
   ccldDeviceConfig(comm, &tmpCommAndChans.comm.ccldFrame,
                    &tmpCommAndChans.comm.ccldBlockBytes, &tmpCommAndChans.comm.ccldGroups,
-                   &tmpCommAndChans.comm.ccldWaitFrame, &tmpCommAndChans.comm.ccldWaitBlockBytes);
+                   &tmpCommAndChans.comm.ccldCountMode, &tmpCommAndChans.comm.ccldWaitFrame,
+                   &tmpCommAndChans.comm.ccldWaitBlockBytes);
   for (int p=0; p < NCCL_NUM_PROTOCOLS; p++) {
     tmpCommAndChans.comm.buffSizes[p] = comm->buffSizes[p];
   }

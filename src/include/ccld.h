@@ -14,6 +14,13 @@
 #define CCLD_MAX_CHANNELS 32
 #endif
 #define CCLD_GROUPS 2
+
+enum CcldCountMode : uint8_t {
+  CcldCountLegacy = 0,
+  CcldCountBuffered = 1,
+  CcldCountSilent = 2,
+};
+
 struct CcldChannel {
   uint64_t send, recv;
 #ifdef CCLD_FAULT_INJECTION
@@ -64,7 +71,8 @@ struct ncclDevWorkColl;
 struct ncclKernelPlan;
 void ccldInit(struct ncclComm* comm);
 void ccldFree(struct ncclComm* comm);
-void ccldDeviceConfig(struct ncclComm* comm, CcldFrame** frame, uint32_t* blockBytes, uint32_t* groups,
+void ccldDeviceConfig(struct ncclComm* comm, CcldFrame** frame, uint32_t* blockBytes,
+                      uint8_t* groups, uint8_t* countMode,
                       CcldWaitChannel** waitFrame, uint32_t* waitBlockBytes);
 uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info);
 void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan);
