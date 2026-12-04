@@ -23,7 +23,7 @@ CMake and the SDK's `hipify-perl`. On the training nodes use a matching CUDA or
 HIP build of PyTorch. Select the architecture exposed by the allocated devices.
 
 ```sh
-git clone --branch dev/ccld-control-plane-20261202 https://github.com/GYDmedwin/CCL-D.git
+git clone --branch hpdc https://github.com/GYDmedwin/CCL-D.git
 cd CCL-D
 ```
 
@@ -40,6 +40,10 @@ python3 -m hpdc.build nccl --checkout "$PWD" --output build/nccl \
 python3 -m hpdc.build rccl --checkout "$PWD" --output build/rccl \
   --sdk "$ROCM_PATH" --arch gfx936 --jobs 16
 ```
+
+Set `NCCL_CCLD_COUNT_MODE=1` on RCCL training ranks to buffer the native
+progress counters in LDS for Ring/Simple or Tree/Simple AllReduce. The
+setting applies to the collective library in the package.
 
 Each output directory is new and contains `build.json` with the backend
 revision, runtime paths and file hashes. The builder can fetch the pinned
