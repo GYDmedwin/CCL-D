@@ -793,7 +793,7 @@ void ccldInit(ncclComm* comm) {
   for (auto& word : s->activeWords) word.store(0, std::memory_order_relaxed);
   s->rank = comm->rank; s->nranks = comm->nRanks; s->hash = comm->commHash; s->mode = mode;
   s->countMode = static_cast<uint8_t>(
-      envNumber("NCCL_CCLD_COUNT_MODE", CcldCountLegacy, CcldCountLegacy, CcldCountSilent));
+      envNumber("NCCL_CCLD_COUNT_MODE", CcldCountBuffered, CcldCountLegacy, CcldCountSilent));
   s->cudaDev = comm->cudaDev;
   const char* completion = getenv("NCCL_CCLD_COMPLETION");
   if (completion && strcmp(completion, "hostfunc") == 0) s->useEvent = false;

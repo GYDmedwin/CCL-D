@@ -73,9 +73,9 @@ See [how to interpret online Tree decisions](live.md#interpret-tree-slow-decisio
 ## Progress count modes and frame capacity
 
 With Simple, `NCCL_CCLD_COUNT_MODE=0` publishes progress after every
-primitive. Mode `1` accumulates in shared memory and publishes at first
-progress, every 64 primitives, during a long wait by the counter owner,
-and when the owner exits. Mode `2` omits Simple progress counts while
+primitive. The default, mode `1`, accumulates in shared memory and publishes
+at first progress, every 64 primitives, during a long wait by the counter
+owner, and when the owner exits. Mode `2` omits Simple progress counts while
 retaining completion and directional waits for overhead attribution.
 Set `NCCL_CCLD_ENABLE=0` for the diagnostic-off arm.
 
