@@ -87,6 +87,7 @@ struct CcldState : public CcldCacheAligned {
     uint64_t count = 0, bytes = 0;
     uint32_t builtinReduction = 0;
     int32_t root = -1;
+    bool mixedPlan = false;
     const char* op = nullptr;
     const char* datatype = nullptr;
     const char* algorithm = nullptr;
@@ -561,7 +562,7 @@ static bool ccldSelectEventDevice(CcldState* state, int& currentDevice) {
 static void ccldResetCompletedSlot(CcldState::Segment& segment, unsigned local, CcldState::Slot& slot) {
   if (auto* marker = segment.completion(local, false))
     __atomic_store_n(marker, 0u, __ATOMIC_RELAXED);
-  if (slot.root >= 0) return;
+  if (slot.root >= 0 || slot.mixedPlan) return;
   memset(segment.block(local, false), 0, segment.blockBytes);
   if (auto* waits = segment.wait(local, false)) memset(waits, 0, segment.waitBlockBytes);
   std::fill(slot.channels + slot.channelLo, slot.channels + slot.channelHi + 1, CcldState::ChannelSample{});
@@ -599,7 +600,7 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
     }
   }
   const bool done = slot.done.load(std::memory_order_acquire);
-  const bool completionOnly = slot.root >= 0;
+  const bool completionOnly = slot.root >= 0 || slot.mixedPlan;
   if (!completionOnly) ccldSample(state, segment, local, done);
   if (done) {
     const uint64_t endNs = slot.endNs.load(std::memory_order_relaxed);
@@ -614,7 +615,8 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
       event.bytes = slot.bytes;
       snprintf(event.op, sizeof(event.op), "%s", slot.op);
       snprintf(event.datatype, sizeof(event.datatype), "%s", slot.datatype);
-      ccldLogCompletionOnly(event, slot.root);
+      ccldLogReduction(event, slot.builtinReduction);
+      ccldLogCompletionOnly(event, slot.root, slot.mixedPlan);
       ccldWrite(state, event);
     }
     ccldResetCompletedSlot(segment, local, slot);
@@ -1197,7 +1199,7 @@ uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info) {
   }
   CcldStart start{clockNano(), static_cast<uint64_t>(info->count), bytes,
                   ncclFuncToString(info->coll), ncclDatatypeToString(info->datatype)};
-  if (info->coll == ncclFuncBroadcast) start.root = info->root;
+  if (info->coll == ncclFuncBroadcast || info->coll == ncclFuncReduce) start.root = info->root;
   if ((info->coll == ncclFuncAllReduce || info->coll == ncclFuncReduceScatter ||
        info->coll == ncclFuncReduce) && info->op >= ncclSum && info->op < ncclNumOps)
     start.builtinReduction = static_cast<uint32_t>(info->op) + 1;
@@ -1221,31 +1223,35 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   CcldState* state = ccldState(comm);
   if (state == nullptr || plan == nullptr || plan->ccldSeq == 0) return;
 
-  const bool completionOnly = plan->ccldFunc == ncclFuncBroadcast;
+  const bool rooted = plan->ccldFunc == ncclFuncBroadcast || plan->ccldFunc == ncclFuncReduce;
   CcldPlanDescriptor descriptor;
   descriptor.persistent = plan->persistent;
   descriptor.multipleCollectives = plan->ccldTaskCount != 1;
   descriptor.collective = plan->ccldFunc == ncclFuncAllReduce ? CcldCollective::AllReduce :
       plan->ccldFunc == ncclFuncAllGather ? CcldCollective::AllGather :
       plan->ccldFunc == ncclFuncReduceScatter ? CcldCollective::ReduceScatter :
-      completionOnly ? CcldCollective::Broadcast : CcldCollective::Other;
+      plan->ccldFunc == ncclFuncBroadcast ? CcldCollective::Broadcast :
+      plan->ccldFunc == ncclFuncReduce ? CcldCollective::Reduce : CcldCollective::Other;
   descriptor.algorithm = plan->ccldAlgorithm == NCCL_ALGO_RING ? CcldAlgorithm::Ring :
       plan->ccldAlgorithm == NCCL_ALGO_TREE ? CcldAlgorithm::Tree : CcldAlgorithm::Other;
 
   ncclWorkList* first = ncclIntruQueueHead(&plan->workQueue);
   ncclWorkList* node = first;
-  unsigned workCount = 0;
+  unsigned nonP2pWork = 0;
   while (node != nullptr) {
-    ++workCount;
     if (node->workType == ncclDevWorkTypeP2p) descriptor.p2pPresent = true;
+    else ++nonP2pWork;
     node = node->next;
   }
-  descriptor.multipleWork = workCount != 1;
+  descriptor.multipleWork = nonP2pWork != 1;
   if (first != nullptr && first->workType == ncclDevWorkTypeColl) {
     descriptor.workType = CcldWorkType::Collective;
   } else if (first != nullptr && first->workType == ncclDevWorkTypeCollReg) {
     descriptor.workType = CcldWorkType::CollectiveRegistered;
   }
+  descriptor.mixedPlanFence = descriptor.p2pPresent && nonP2pWork == 1 &&
+      descriptor.workType != CcldWorkType::Other;
+  const bool completionOnly = rooted || descriptor.mixedPlanFence;
 
   if (first != nullptr && !descriptor.p2pPresent &&
       (first->workType == ncclDevWorkTypeColl || first->workType == ncclDevWorkTypeCollReg)) {
@@ -1288,7 +1294,7 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
     ccldDropped(state, plan->ccldSeq, "pending_metadata_missing");
     return;
   }
-  if (completionOnly && (start.root < 0 || start.root >= state->nranks)) {
+  if (rooted && (start.root < 0 || start.root >= state->nranks)) {
     ccldDropped(state, plan->ccldSeq, "completion_only_invalid_root");
     return;
   }
@@ -1339,6 +1345,7 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   slot.bytes = start.bytes;
   slot.builtinReduction = start.builtinReduction;
   slot.root = start.root;
+  slot.mixedPlan = descriptor.mixedPlanFence;
   slot.op = start.op;
   slot.datatype = start.datatype;
   slot.algorithm = plan->ccldAlgorithm == NCCL_ALGO_RING ? "Ring" : "Tree";

@@ -110,8 +110,8 @@ the terminal record. Use the matching decoder and analyzer with a library that
 emits the `completion_only` tag. The binary record size remains 2,088 bytes.
 The analyzer checks the operation metadata across all participants before
 moving to the following operation. Broadcast is excluded from channel progress
-and slowdown baselines. Grouped, persistent and alternate-backend submissions
-are outside this completion path.
+and slowdown baselines. Plans with multiple collectives, persistent launches
+and alternate backends are outside this completion path.
 
 An older trace can report a Broadcast as `unsupported_collective`. Matching
 entry and exclusion records from every rank establish the sequence position
@@ -120,6 +120,37 @@ the same contiguous communicator trace can restore subsequent attribution.
 Before that point, all-rank signature differences can be reported as H2
 candidates with no confirmed root. Transport gaps and inconsistent exclusion
 records still prevent attribution.
+
+## Dense pipeline dependencies
+
+Instrument the pipeline scheduler with `ccld.tools.pipeline_trace.PipelineTrace`
+on each global rank. Give both sides of a transfer the same `PipelineEdge`
+with the training step, microbatch, forward/backward direction and source and
+destination ranks. Call `ready` when the source can enqueue its payload,
+`submitted` immediately before the native Send/Recv call, and `fenced` with the
+event recorded after the framework's work wait. Record pending receive
+dependencies around the actual TP or DP collective with `consumer`. Drain
+completed fences with `collect`.
+
+```bash
+python -m ccld.tools.pipeline_trace PIPELINE_LOG_DIR DECODED_LOG_DIR
+```
+
+Keep native decoded logs under global-rank directories named `rank-N`. The
+replay joins a pending receive to a unique native collective entry using the
+host monotonic clock. A dispatch delay while the send was ready can identify the
+global source rank. `--include-waits` also shows waits without that root
+evidence. The replay groups TP/DP consumers by the same transfer. It requires a
+shared clock for the endpoints.
+
+A native Ring Reduce uses the rooted launch-completion records with root, count,
+data type and built-in reduction. A nonpersistent plan with one supported
+collective work item and P2P can emit `plan_completion` for the entire launch.
+Those records advance the collective sequence after matching entry and
+completion evidence across ranks. They supply no channel samples to the
+slowdown baseline. A numbered `AllToAllPivot` exclusion requires a later
+consistent completion on the same contiguous communicator trace to restore
+attribution.
 
 ## Diagnose collectives
 

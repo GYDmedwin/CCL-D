@@ -140,13 +140,20 @@ def decode_event(e, raw, allow_fragment=False):
                       frame_groups=e.frameGroups, frame_blocks=e.reserved or 8,
                       queue_slots=e.bytes or 128, queue_bytes=e.windowNs or None,
                       poll_us=e.pollUs, mode=e.mode, completion=text(e.reason))
-    elif e.type in (2, 3, 4) and e.reason == b'completion_only':
-        if (e.version != 1 or e.type == 3 or e.nChannels or e.windowNs or e.mode or
-                e.op != b'Broadcast' or not e.seq or not e.count or not e.datatype or e.reserved >= e.nranks or
+    elif e.type in (2, 3, 4) and e.reason in (b'completion_only', b'plan_completion'):
+        mixed = e.reason == b'plan_completion'
+        rooted = e.op in (b'Broadcast', b'Reduce')
+        rootless = e.op in (b'AllReduce', b'AllGather', b'ReduceScatter')
+        if (e.version != 1 or e.type == 3 or e.nChannels or e.windowNs or e.mode & ~BUILTIN_REDUCTION or
+                not (rooted or (mixed and rootless)) or (mixed and e.type != 4) or
+                not e.seq or not e.count or not e.datatype or
+                (rooted and e.reserved >= e.nranks) or (not rooted and e.reserved != 0xffffffff) or
                 (e.type == 2 and e.startNs) or (e.type == 4 and not 0 < e.startNs <= e.nowNs)):
-            raise ValueError('invalid completion-only Broadcast record')
-        result.update(coverage='completion_only', root=e.reserved, op='Broadcast',
-                      count=e.count, bytes=e.bytes, datatype=text(e.datatype))
+            raise ValueError('invalid launch fence record')
+        result.update(coverage='plan_completion_only' if mixed else 'completion_only',
+                      op=text(e.op), count=e.count, bytes=e.bytes, datatype=text(e.datatype))
+        if rooted:
+            result['root'] = e.reserved
         if e.type == 4:
             result.update(start_mono_ns=e.startNs, duration_ns=e.nowNs - e.startNs)
     elif e.type == 2:

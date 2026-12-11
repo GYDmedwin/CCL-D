@@ -126,7 +126,7 @@ def channel_parents(event: dict) -> dict[int, int]:
 SIGNATURE_FIELDS = ('op', 'count', 'datatype', 'algorithm', 'protocol')
 ENTRY_FIELDS = SIGNATURE_FIELDS[:3]
 GROUPED_PLAN_SKIP = 'multiple_collectives'
-UNOBSERVED_BROADCAST = 'unsupported_collective'
+UNOBSERVED_COLLECTIVE = 'unsupported_collective'
 RECOVERABLE_DROP_REASONS = {GROUPED_PLAN_SKIP, 'frame_slot_busy'}
 
 
@@ -149,8 +149,8 @@ def acknowledged_exclusion(entry, dropped):
             any(not isinstance(value, str) or not value for value in (op, dtype))):
         return None
     if reason not in RECOVERABLE_DROP_REASONS and not (
-            reason == UNOBSERVED_BROADCAST and op.lower() == 'broadcast'
-            and entry.get('coverage') != 'completion_only'):
+            reason == UNOBSERVED_COLLECTIVE and op.lower() in ('broadcast', 'alltoallpivot')
+            and not fence_record(entry)):
         return None
     return dict(entry, event='skipped', reason=reason)
 
@@ -163,7 +163,7 @@ def aligned_exclusion(states, world):
     if len(reasons) != 1:
         return None
     reason = next(iter(reasons))
-    if reason in (GROUPED_PLAN_SKIP, UNOBSERVED_BROADCAST) and any(
+    if reason in (GROUPED_PLAN_SKIP, UNOBSERVED_COLLECTIVE) and any(
             e['event'] != 'skipped' for e in states.values()):
         return None
     first = states[0]
@@ -176,7 +176,7 @@ def aligned_exclusion(states, world):
 def exclusion_report(comm, op, reason):
     item = result_common(comm, op, 'unsupported' if reason == GROUPED_PLAN_SKIP else 'coverage')
     item.update(kind='skipped', roots=[], reason=reason)
-    if reason == UNOBSERVED_BROADCAST:
+    if reason == UNOBSERVED_COLLECTIVE:
         item['completion_observed'] = False
     return item
 
@@ -233,18 +233,24 @@ def operation_signature_partition(states: dict[int, dict], world_size: int,
     return {'status': 'minority', 'groups': reported, 'majority_ranks': sorted(majority), 'minority_ranks': roots}
 
 
-def broadcast_completion(states, world):
-    if not all(e.get('coverage') == 'completion_only' and
-               str(e.get('op')).lower() == 'broadcast' for e in states.values()):
-        return False
-    return operation_signature_partition(states, world, 'complete', ENTRY_FIELDS + ('root',))['status'] == 'consistent'
+def fence_record(event):
+    return event.get('coverage') in ('completion_only', 'plan_completion_only')
 
 
-def matches_broadcast_entry(entry, completion):
+def fence_completion(states, world):
+    mixed = any(e.get('coverage') == 'plan_completion_only' for e in states.values())
+    fields = ENTRY_FIELDS + ('root',) if any('root' in e for e in states.values()) else ENTRY_FIELDS
+    return ((mixed or all(fence_record(e) for e in states.values())) and
+            operation_signature_partition(states, world, 'complete', fields)['status'] == 'consistent')
+
+
+def matches_fence_entry(entry, completion):
     return (entry is not None and entry['event'] == 'entered'
-            and entry.get('coverage') == completion.get('coverage') == 'completion_only'
+            and fence_record(completion)
+            and (fence_record(entry) or completion.get('coverage') == 'plan_completion_only')
             and entry['mono_ns'] == completion.get('start_mono_ns')
-            and all(entry.get(field) == completion.get(field) for field in ENTRY_FIELDS + ('root',)))
+            and all(entry.get(field) == completion.get(field)
+                    for field in ENTRY_FIELDS + ('root', 'reduction_op')))
 
 
 def completion_checkpoint(states, world, cfg):
@@ -270,7 +276,7 @@ def blocked_signature_mismatch(comm, op, states, world, blocked_by):
                 candidate_ranks=partition['minority_ranks'],
                 operation_signature_groups=partition['groups'],
                 blocked_by_op_count=blocked_by,
-                reason='operation signatures differ; an earlier Broadcast lacks completion evidence')
+                reason='operation signatures differ; an earlier collective lacks completion evidence')
     return item
 
 
@@ -725,13 +731,13 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
                            'reason': event.get('reason', 'untraced activity')})
     completed: list[tuple[int, dict[int, dict], int]] = []
     earliest_incomplete = None
-    unobserved_broadcast = None
+    unobserved_collective = None
     previous_op = None
-    continuous_after_broadcast = True
+    continuous_after_exclusion = True
     tree_references = deque(tree_references, maxlen=4)
     for op in sorted(by_op.keys() | dropped.keys()):
-        if unobserved_broadcast is not None and op != previous_op + 1:
-            continuous_after_broadcast = False
+        if unobserved_collective is not None and op != previous_op + 1:
+            continuous_after_exclusion = False
         previous_op = op
         records = by_op.get(op, [])
         if gap_boundaries and op > min(gap_boundaries):
@@ -747,8 +753,8 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
             reason = recorded_exclusion(records, dropped[op], world)
             if reason:
                 output.append(exclusion_report(comm, op, reason))
-                if reason == UNOBSERVED_BROADCAST and unobserved_broadcast is None:
-                    unobserved_broadcast = op
+                if reason == UNOBSERVED_COLLECTIVE and unobserved_collective is None:
+                    unobserved_collective = op
                 continue
             item = result_common(comm, op, 'invalid')
             item.update(kind='undetermined', roots=[], reason='telemetry explicitly dropped',
@@ -766,26 +772,29 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
         measured = [e for e in states.values() if e['event'] in ('snapshot', 'complete')]
         is_barrier = bool(measured) and all(barrier(e) for e in measured)
         all_complete = len(states) == world and all(e['event'] == 'complete' for e in states.values())
-        blocked_by = earliest_incomplete if earliest_incomplete is not None else unobserved_broadcast
-        if any(e.get('coverage') == 'completion_only' for e in records):
-            entries = {e['rank']: e for e in records if e['event'] == 'entered'}
-            if (len(records) == 2 * world and broadcast_completion(states, world) and
-                    all(matches_broadcast_entry(entries.get(rank), e) for rank, e in states.items())):
+        blocked_by = earliest_incomplete if earliest_incomplete is not None else unobserved_collective
+        if any(fence_record(e) for e in records):
+            enters = [e for e in records if e['event'] == 'entered']
+            entries = {e['rank']: e for e in enters}
+            terminals = [e for e in records if e['event'] == 'complete']
+            if (len(enters) == len(entries) and len(terminals) == world and fence_completion(states, world) and
+                    all(matches_fence_entry(entries.get(rank), e)
+                        for rank, e in states.items() if fence_record(e))):
                 continue
             if all_complete:
                 item = result_common(comm, op, 'invalid')
-                item.update(kind='undetermined', roots=[], reason='inconsistent Broadcast completion evidence')
+                item.update(kind='undetermined', roots=[], reason='inconsistent launch fence evidence')
                 output.append(item)
             if earliest_incomplete is None:
                 earliest_incomplete = op
             continue
-        if unobserved_broadcast is not None and earliest_incomplete is None:
-            mismatch = blocked_signature_mismatch(comm, op, states, world, unobserved_broadcast)
+        if unobserved_collective is not None and earliest_incomplete is None:
+            mismatch = blocked_signature_mismatch(comm, op, states, world, unobserved_collective)
             if mismatch:
                 output.append(mismatch)
             terminals = [e for e in records if e['event'] == 'complete']
-            if continuous_after_broadcast and len(terminals) == world and completion_checkpoint(states, world, cfg):
-                unobserved_broadcast = None
+            if continuous_after_exclusion and len(terminals) == world and completion_checkpoint(states, world, cfg):
+                unobserved_collective = None
                 continue
         if not all_complete and not is_barrier and earliest_incomplete is None:
             earliest_incomplete = blocked_by if blocked_by is not None else op

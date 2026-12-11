@@ -12,9 +12,9 @@ import time
 
 from .ccld_analyze import (acknowledged_exclusion, add_decision_arguments, add_late_entry_evidence,
                            aligned_exclusion, analyze_comm, barrier,
-                           blocked_signature_mismatch, broadcast_completion, completed_mismatch,
-                           completion_checkpoint, decision_config, exclusion_report, matches_broadcast_entry, result_common,
-                           SlowWindows, UNOBSERVED_BROADCAST)
+                           blocked_signature_mismatch, completed_mismatch, fence_completion, fence_record,
+                           completion_checkpoint, decision_config, exclusion_report, matches_fence_entry, result_common,
+                           SlowWindows, UNOBSERVED_COLLECTIVE)
 from .clock_bounds import ClockBounds
 from .cross_domain import CrossDomainWaits
 from .tree_s1_vote import CLASSIFIED, vote
@@ -81,7 +81,7 @@ class Communicator:
         self.rank0_entry_ns = 0
         self.next_op = 1
         self.last_hang = None
-        self.unobserved_broadcast = None
+        self.unobserved_collective = None
         self.last_blocked_signature = None
         self.window = SlowWindow(comm, cfg, emit)
         self.gap = False
@@ -130,7 +130,7 @@ class Communicator:
             if skipped is not None:
                 states[rank] = skipped
                 return
-            if (event.get('reason') == UNOBSERVED_BROADCAST and op >= self.next_op and
+            if (event.get('reason') == UNOBSERVED_COLLECTIVE and op >= self.next_op and
                     (states is None or rank not in states) and len(self.pending) < self.MAX_PENDING):
                 self.pending[op][rank] = event
                 return
@@ -154,15 +154,15 @@ class Communicator:
                 self.mark_gap(op, 'progress after an explicit exclusion')
                 return
             if previous is not None and (
-                    event.get('coverage') == 'completion_only' or previous.get('coverage') == 'completion_only'):
+                    fence_record(event) or fence_record(previous)):
                 if kind == 'entered' and previous['event'] == 'complete' and not previous.get('_entry_matched'):
-                    if matches_broadcast_entry(event, previous):
+                    if matches_fence_entry(event, previous):
                         states[rank] = dict(previous, _entry_matched=True)
                         return
-                    self.mark_gap(op, 'Broadcast completion does not match its entry')
+                    self.mark_gap(op, 'launch fence completion does not match its entry')
                     return
-                if kind != 'complete' or not matches_broadcast_entry(previous, event):
-                    self.mark_gap(op, 'Broadcast completion does not match its entry')
+                if kind != 'complete' or not matches_fence_entry(previous, event):
+                    self.mark_gap(op, 'launch fence completion does not match its entry')
                     return
                 event = dict(event, _entry_matched=True)
             if kind == 'complete' and previous is not None and previous['event'] == 'complete':
@@ -206,7 +206,7 @@ class Communicator:
                 self.emit(item)
 
     def report_blocked_signature(self, states):
-        item = blocked_signature_mismatch(self.comm, self.next_op, states, self.world, self.unobserved_broadcast)
+        item = blocked_signature_mismatch(self.comm, self.next_op, states, self.world, self.unobserved_collective)
         if item is not None and item != self.last_blocked_signature:
             self.last_blocked_signature = item
             self.emit(item)
@@ -265,10 +265,10 @@ class Communicator:
             return
         while (states := self.pending.get(self.next_op)) is not None:
             kinds = {e['event'] for e in states.values()}
-            lifecycle_only = any(e.get('coverage') == 'completion_only' for e in states.values())
+            lifecycle_only = any(fence_record(e) for e in states.values())
             if len(states) != self.world or not kinds <= {'complete', 'skipped'}:
                 if allow_partial_hang and not kinds.intersection(('skipped', 'dropped')) and not lifecycle_only:
-                    if self.unobserved_broadcast is not None:
+                    if self.unobserved_collective is not None:
                         self.report_blocked_signature(states)
                     else:
                         self.diagnose_hang(states)
@@ -279,14 +279,14 @@ class Communicator:
                 self.mark_gap(op, 'operation exclusions did not align across ranks')
                 return
             if lifecycle_only:
-                if not broadcast_completion(states, self.world):
-                    self.mark_gap(op, 'inconsistent Broadcast completion evidence')
+                if not fence_completion(states, self.world):
+                    self.mark_gap(op, 'inconsistent launch fence evidence')
                     return
-                if not all(e.get('_entry_matched') for e in states.values()):
+                if not all(e.get('_entry_matched') for e in states.values() if fence_record(e)):
                     break
-            if self.unobserved_broadcast is not None and not (reason or lifecycle_only) and not allow_partial_hang:
+            if self.unobserved_collective is not None and not (reason or lifecycle_only) and not allow_partial_hang:
                 break
-            if self.unobserved_broadcast is not None and not (reason or lifecycle_only):
+            if self.unobserved_collective is not None and not (reason or lifecycle_only):
                 self.report_blocked_signature(states)
             self.next_op += 1
             del self.pending[op]
@@ -297,14 +297,14 @@ class Communicator:
             self.rank0_entry_ns = start
             if reason:
                 self.emit(exclusion_report(self.comm, op, reason))
-                if reason == UNOBSERVED_BROADCAST and self.unobserved_broadcast is None:
-                    self.unobserved_broadcast = op
+                if reason == UNOBSERVED_COLLECTIVE and self.unobserved_collective is None:
+                    self.unobserved_collective = op
                 continue
             if lifecycle_only:
                 continue
-            if self.unobserved_broadcast is not None:
+            if self.unobserved_collective is not None:
                 if completion_checkpoint(states, self.world, self.cfg):
-                    self.unobserved_broadcast = None
+                    self.unobserved_collective = None
                     self.last_blocked_signature = None
                 continue
             if all(barrier(e) for e in states.values()):

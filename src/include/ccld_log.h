@@ -51,10 +51,11 @@ static_assert(sizeof(CcldLogEvent) == 2088, "binary event layout changed");
 static_assert(std::is_trivially_copyable<CcldLogEvent>::value,
               "binary records must be trivially copyable");
 
-// A v1 Broadcast entry/completion has no channel records, and reserved is its root rank.
-inline void ccldLogCompletionOnly(CcldLogEvent& event, int32_t root) {
+// A fence record has no channel samples. UINT32_MAX is the rootless sentinel.
+inline void ccldLogCompletionOnly(CcldLogEvent& event, int32_t root, bool mixedPlan = false) {
   static constexpr char tag[] = "completion_only";
-  std::memcpy(event.reason, tag, sizeof(tag));
+  static constexpr char mixedTag[] = "plan_completion";
+  std::memcpy(event.reason, mixedPlan ? mixedTag : tag, sizeof(tag));
   event.reserved = static_cast<uint32_t>(root);
 }
 

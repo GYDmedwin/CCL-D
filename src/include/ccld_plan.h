@@ -8,7 +8,8 @@ enum class CcldCollective : uint8_t {
   AllGather,
   ReduceScatter,
   Other,
-  Broadcast
+  Broadcast,
+  Reduce
 };
 
 enum class CcldAlgorithm : uint8_t {
@@ -40,6 +41,7 @@ struct CcldPlanDescriptor {
   bool persistent = false;
   bool multipleCollectives = false;
   bool p2pPresent = false;
+  bool mixedPlanFence = false;
   bool multipleWork = false;
   CcldCollective collective = CcldCollective::Other;
   CcldAlgorithm algorithm = CcldAlgorithm::Other;
@@ -58,11 +60,11 @@ struct CcldPlanDecision {
 inline CcldPlanDecision ccldPlanDecision(const CcldPlanDescriptor& plan) {
   if (plan.persistent) return {CcldPlanReason::Persistent};
   if (plan.multipleCollectives) return {CcldPlanReason::MultipleCollectives};
-  if (plan.p2pPresent) return {CcldPlanReason::P2pPresent};
+  if (plan.p2pPresent && !plan.mixedPlanFence) return {CcldPlanReason::P2pPresent};
   if (plan.collective != CcldCollective::AllReduce &&
       plan.collective != CcldCollective::AllGather &&
       plan.collective != CcldCollective::ReduceScatter &&
-      plan.collective != CcldCollective::Broadcast) {
+      plan.collective != CcldCollective::Broadcast && plan.collective != CcldCollective::Reduce) {
     return {CcldPlanReason::UnsupportedCollective};
   }
   if (plan.algorithm != CcldAlgorithm::Ring &&
@@ -74,8 +76,9 @@ inline CcldPlanDecision ccldPlanDecision(const CcldPlanDescriptor& plan) {
     return {CcldPlanReason::UnexpectedWorkType};
   }
   if (plan.multipleWork) return {CcldPlanReason::MultipleWork};
-  // Broadcast needs a dedicated native launch fence, without a device frame.
-  if (plan.collective == CcldCollective::Broadcast) return {CcldPlanReason::Supported};
+  // A launch fence records terminal state without a device frame.
+  if (plan.p2pPresent || plan.collective == CcldCollective::Broadcast ||
+      plan.collective == CcldCollective::Reduce) return {CcldPlanReason::Supported};
   if (plan.frameChannels == 0 || plan.channelLo > plan.channelHi ||
       plan.channelHi >= plan.frameChannels) {
     return {CcldPlanReason::ChannelRange};

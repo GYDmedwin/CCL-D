@@ -22,6 +22,17 @@ static void test_supported_matrix() {
   assert(ccldPlanDecision(supported(CcldCollective::ReduceScatter, CcldAlgorithm::Ring)).supported());
   assert(ccldPlanDecision(supported(CcldCollective::AllReduce, CcldAlgorithm::Tree, 2)).supported());
 
+  auto reduce = supported(CcldCollective::Reduce, CcldAlgorithm::Ring);
+  reduce.frameChannels = 0;
+  assert(ccldPlanDecision(reduce).supported());
+  auto mixed = supported(CcldCollective::AllReduce, CcldAlgorithm::Ring);
+  mixed.p2pPresent = true;
+  mixed.mixedPlanFence = true;
+  mixed.frameChannels = 0;
+  assert(ccldPlanDecision(mixed).supported());
+  mixed.multipleCollectives = true;
+  assert(ccldPlanDecision(mixed).reason == CcldPlanReason::MultipleCollectives);
+
   CcldPlanDescriptor registered = supported(CcldCollective::AllReduce, CcldAlgorithm::Ring);
   registered.workType = CcldWorkType::CollectiveRegistered;
   assert(ccldPlanDecision(registered).supported());
