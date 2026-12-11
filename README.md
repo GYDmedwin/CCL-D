@@ -25,9 +25,12 @@ cmake --build build-ccld-gfx936 --parallel 12
 python3 -m unittest discover -s ccld/tests
 ```
 
-The BW1000 validation used DTK 26.04 and PyTorch 2.7.1. Use the full build
-for training that selects collectives and datatypes at runtime. See the
-[targeted-build examples](RESULTS.md).
+The BW1000 validation used DTK 26.04 with PyTorch 2.7.1 for the original
+validation and PyTorch 2.9.0 for the Dense pipeline replay. Use the full build
+for training that selects collectives and datatypes at runtime. The default
+build above supports training-framework fault injection and Dense replay. A
+separate fault-enabled build is required for the device-side H3 and S2 hooks.
+See the [targeted-build examples](RESULTS.md).
 
 ## Run with your training job
 
@@ -102,24 +105,27 @@ The default maximum equals the configured initial capacity. Existing
 `NCCL_CCLD_INIT_FRAMES` is absent. With HSA growth enabled, a request for
 stream memory-operation completion uses HIP events.
 
-## Broadcast completion coverage
+## Broadcast, Reduce, and mixed-plan completion coverage
 
-For a single native Ring Broadcast, CCL-D records the communicator sequence,
-count, data type and root at entry. The launch stream's completion fence supplies
-the terminal record. Use the matching decoder and analyzer with a library that
-emits the `completion_only` tag. The binary record size remains 2,088 bytes.
-The analyzer checks the operation metadata across all participants before
-moving to the following operation. Broadcast is excluded from channel progress
-and slowdown baselines. Plans with multiple collectives, persistent launches
-and alternate backends are outside this completion path.
+For a single native Ring Broadcast or Reduce, CCL-D records the communicator
+sequence, count, data type and root rank at entry. Reduce also records the
+built-in reduction when present. The launch stream's completion fence supplies
+the terminal record. A nonpersistent plan with one supported collective work
+item and P2P uses a fence for the whole launch. These records supply no channel
+samples to the slowdown baseline. The analyzer validates the entry and
+completion evidence before advancing the collective sequence.
 
-An older trace can report a Broadcast as `unsupported_collective`. Matching
-entry and exclusion records from every rank establish the sequence position
-while leaving completion unknown. A later consistent all-rank completion on
-the same contiguous communicator trace can restore subsequent attribution.
-Before that point, all-rank signature differences can be reported as H2
-candidates with no confirmed root. Transport gaps and inconsistent exclusion
-records still prevent attribution.
+Use the library, decoder and analyzer from the same checkout for the
+`completion_only` and `plan_completion` tags. The binary record size remains
+2,088 bytes. Plans with multiple collectives, persistent launches and
+alternate backends are outside this completion path.
+
+An older Broadcast trace or a numbered `AllToAllPivot` can report
+`unsupported_collective`. Matching entry and exclusion records from every rank
+establish the sequence position while leaving completion unknown. A later
+consistent all-rank completion on the same contiguous communicator trace can
+restore subsequent attribution. Before that point, all-rank signature
+differences can be reported as H2 candidates with no confirmed root.
 
 ## Dense pipeline dependencies
 
@@ -129,28 +135,31 @@ with the training step, microbatch, forward/backward direction and source and
 destination ranks. Call `ready` when the source can enqueue its payload,
 `submitted` immediately before the native Send/Recv call, and `fenced` with the
 event recorded after the framework's work wait. Record pending receive
-dependencies around the actual TP or DP collective with `consumer`. Drain
-completed fences with `collect`.
+dependencies around the actual TP or DP collective with `consumer`, passing
+the stream that waits on the receive event. Drain completed fences with
+`collect` and close the trace when the rank finishes.
+
+For file-based replay, create a `pipeline` directory in the shared run output
+and instantiate `PipelineTrace` there on each rank. Before creating the first
+communicator, have each process set `NCCL_CCLD_OUT_DIR` to its own existing
+`binary/rank-N` subdirectory using its **global** rank for `N`. This directs
+native records to per-rank binary files. From the source checkout, decode each
+rank separately and join the two traces.
 
 ```bash
-python -m ccld.tools.pipeline_trace PIPELINE_LOG_DIR DECODED_LOG_DIR
+for raw_rank in "$RUN"/binary/rank-*; do
+  python3 -m ccld.tools.decode_async_wait "$raw_rank" "$RUN/decoded/${raw_rank##*/}"
+done
+python3 -m ccld.tools.pipeline_trace "$RUN/pipeline" "$RUN/decoded" \
+  --threshold-ms 200 --include-waits > "$RUN/pp-analysis.jsonl"
 ```
 
-Keep native decoded logs under global-rank directories named `rank-N`. The
-replay joins a pending receive to a unique native collective entry using the
-host monotonic clock. A dispatch delay while the send was ready can identify the
-global source rank. `--include-waits` also shows waits without that root
-evidence. The replay groups TP/DP consumers by the same transfer. It requires a
-shared clock for the endpoints.
-
-A native Ring Reduce uses the rooted launch-completion records with root, count,
-data type and built-in reduction. A nonpersistent plan with one supported
-collective work item and P2P can emit `plan_completion` for the entire launch.
-Those records advance the collective sequence after matching entry and
-completion evidence across ranks. They supply no channel samples to the
-slowdown baseline. A numbered `AllToAllPivot` exclusion requires a later
-consistent completion on the same contiguous communicator trace to restore
-attribution.
+This offline replay matches a pending receive to a unique native TP/DP entry
+on the same host monotonic clock. `pp_peer_late` names the global sending rank
+in `roots` when dispatch was delayed after that sender was ready.
+`--include-waits` also shows `pp_receive_wait` evidence with an empty `roots`
+field. The tested replay used both endpoints on one host. The standard node
+agent and live analyzer above still handle native collective diagnostics.
 
 ## Diagnose collectives
 
@@ -182,17 +191,24 @@ python3 -m ccld.analyzer.ccld_analyze "$JSONL_DIR" \
   --baseline-ms 1 --baseline-scope signature
 ```
 
-For controlled fault validation, build a separate library with
-`-DCCLD_FAULT_INJECTION=ON` and use the evaluation runner.
+For a controlled device-side injection, configure a separate build directory
+with `-DCCLD_FAULT_INJECTION=ON`. The S2 smoke test below uses four BW1000
+devices. Run it inside a test allocation with the HIP toolchain loaded.
 
 ```bash
+cmake -S . -B build-ccld-gfx936-fault \
+  -DCMAKE_BUILD_TYPE=Release -DGPU_TARGETS=gfx936 -DCOMPILING_TARGETS=gfx936 \
+  -DCOLLTRACE=ON -DCCLD_FAULT_INJECTION=ON -DBUILD_TESTS=OFF
+cmake --build build-ccld-gfx936-fault --parallel 12
 RCCL_BUILD_DIR="$PWD/build-ccld-gfx936-fault" \
-  tools/tests/run_antccl_eval51_gfx936.sh --case H1
+  RCCL_LIB="$PWD/build-ccld-gfx936-fault/librccl.so.1.0" \
+  tools/tests/run_ccld_gfx936_fault_injection.sh
 ```
 
-The runner's `--help` lists its fault and topology options. See
-[validation results](RESULTS.md) for the tested collective and training
-configurations.
+For injection at the PyTorch API boundary, the regular build can run
+`tools/tests/ccld_torch_collectives_rccl.py` with `torchrun`. Its `--help`
+lists pre-call delays, skipped calls, and collective signature mismatches.
+See [validation results](RESULTS.md) for tested configurations.
 
 ## Licenses and attribution
 
