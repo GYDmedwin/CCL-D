@@ -13,6 +13,7 @@ struct CcldStart {
   const char* op = nullptr;
   const char* datatype = nullptr;
   uint32_t builtinReduction = 0;
+  int32_t root = -1;  // Broadcast metadata only.
 
   CcldStart() = default;
   CcldStart(uint64_t started, uint64_t elements, uint64_t size, const char* operation,
@@ -23,6 +24,7 @@ struct CcldStart {
 struct CcldEnteredSlim {
   uint64_t seq, nowNs, count, bytes;
   uint32_t op, datatype, reduction;
+  int32_t root;
 };
 static_assert(sizeof(CcldEnteredSlim) == 48, "compact entered event size");
 

@@ -2,6 +2,7 @@
 #define NCCL_CCLD_LOG_H_
 
 #include <stdint.h>
+#include <cstring>
 #include <type_traits>
 #include "ccld.h"
 
@@ -49,6 +50,13 @@ static_assert(sizeof(CcldTreeLogChannel) == sizeof(CcldLogChannel),
 static_assert(sizeof(CcldLogEvent) == 2088, "binary event layout changed");
 static_assert(std::is_trivially_copyable<CcldLogEvent>::value,
               "binary records must be trivially copyable");
+
+// A v1 Broadcast entry/completion has no channel records, and reserved is its root rank.
+inline void ccldLogCompletionOnly(CcldLogEvent& event, int32_t root) {
+  static constexpr char tag[] = "completion_only";
+  std::memcpy(event.reason, tag, sizeof(tag));
+  event.reserved = static_cast<uint32_t>(root);
+}
 
 // Progress records do not use the initialization record's frame dimensions.
 inline void ccldLogFirstProgress(CcldLogEvent& event, uint64_t monoNs) {

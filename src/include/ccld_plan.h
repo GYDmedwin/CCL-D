@@ -7,7 +7,8 @@ enum class CcldCollective : uint8_t {
   AllReduce,
   AllGather,
   ReduceScatter,
-  Other
+  Other,
+  Broadcast
 };
 
 enum class CcldAlgorithm : uint8_t {
@@ -60,7 +61,8 @@ inline CcldPlanDecision ccldPlanDecision(const CcldPlanDescriptor& plan) {
   if (plan.p2pPresent) return {CcldPlanReason::P2pPresent};
   if (plan.collective != CcldCollective::AllReduce &&
       plan.collective != CcldCollective::AllGather &&
-      plan.collective != CcldCollective::ReduceScatter) {
+      plan.collective != CcldCollective::ReduceScatter &&
+      plan.collective != CcldCollective::Broadcast) {
     return {CcldPlanReason::UnsupportedCollective};
   }
   if (plan.algorithm != CcldAlgorithm::Ring &&
@@ -72,6 +74,8 @@ inline CcldPlanDecision ccldPlanDecision(const CcldPlanDescriptor& plan) {
     return {CcldPlanReason::UnexpectedWorkType};
   }
   if (plan.multipleWork) return {CcldPlanReason::MultipleWork};
+  // Broadcast needs a dedicated native launch fence, without a device frame.
+  if (plan.collective == CcldCollective::Broadcast) return {CcldPlanReason::Supported};
   if (plan.frameChannels == 0 || plan.channelLo > plan.channelHi ||
       plan.channelHi >= plan.frameChannels) {
     return {CcldPlanReason::ChannelRange};

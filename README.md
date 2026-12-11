@@ -102,6 +102,25 @@ The default maximum equals the configured initial capacity. Existing
 `NCCL_CCLD_INIT_FRAMES` is absent. With HSA growth enabled, a request for
 stream memory-operation completion uses HIP events.
 
+## Broadcast completion coverage
+
+For a single native Ring Broadcast, CCL-D records the communicator sequence,
+count, data type and root at entry. The launch stream's completion fence supplies
+the terminal record. Use the matching decoder and analyzer with a library that
+emits the `completion_only` tag. The binary record size remains 2,088 bytes.
+The analyzer checks the operation metadata across all participants before
+moving to the following operation. Broadcast is excluded from channel progress
+and slowdown baselines. Grouped, persistent and alternate-backend submissions
+are outside this completion path.
+
+An older trace can report a Broadcast as `unsupported_collective`. Matching
+entry and exclusion records from every rank establish the sequence position
+while leaving completion unknown. A later consistent all-rank completion on
+the same contiguous communicator trace can restore subsequent attribution.
+Before that point, all-rank signature differences can be reported as H2
+candidates with no confirmed root. Transport gaps and inconsistent exclusion
+records still prevent attribution.
+
 ## Diagnose collectives
 
 H1 identifies a rank that has yet to enter a collective. H2 uses mismatched

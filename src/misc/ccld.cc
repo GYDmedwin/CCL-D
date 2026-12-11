@@ -68,6 +68,7 @@ struct CcldState : public CcldCacheAligned {
   hsa_amd_memory_pool_t growthPool{};
   uint64_t mode = 0;
   uint8_t countMode = CcldCountBuffered;
+  const uint32_t* abortFlag = nullptr;
   CcldSequence sequence;
   CcldPendingTable<> pending;
   struct ChannelSample {
@@ -85,6 +86,7 @@ struct CcldState : public CcldCacheAligned {
     uint64_t startNs = 0, lastDumpNs = 0, firstProgressNs = 0;
     uint64_t count = 0, bytes = 0;
     uint32_t builtinReduction = 0;
+    int32_t root = -1;
     const char* op = nullptr;
     const char* datatype = nullptr;
     const char* algorithm = nullptr;
@@ -387,6 +389,7 @@ static CcldLogEvent ccldExpandEntered(CcldState* state, const CcldEnteredSlim& s
   event.count = slim.count;
   event.bytes = slim.bytes;
   ccldLogReduction(event, slim.reduction);
+  if (slim.root >= 0) ccldLogCompletionOnly(event, slim.root);
   snprintf(event.op, sizeof(event.op), "%s", ncclFuncToString(static_cast<ncclFunc_t>(slim.op)));
   snprintf(event.datatype, sizeof(event.datatype), "%s", ncclDatatypeToString(static_cast<ncclDataType_t>(slim.datatype)));
   return event;
@@ -556,10 +559,11 @@ static bool ccldSelectEventDevice(CcldState* state, int& currentDevice) {
 }
 
 static void ccldResetCompletedSlot(CcldState::Segment& segment, unsigned local, CcldState::Slot& slot) {
-  memset(segment.block(local, false), 0, segment.blockBytes);
-  if (auto* waits = segment.wait(local, false)) memset(waits, 0, segment.waitBlockBytes);
   if (auto* marker = segment.completion(local, false))
     __atomic_store_n(marker, 0u, __ATOMIC_RELAXED);
+  if (slot.root >= 0) return;
+  memset(segment.block(local, false), 0, segment.blockBytes);
+  if (auto* waits = segment.wait(local, false)) memset(waits, 0, segment.waitBlockBytes);
   std::fill(slot.channels + slot.channelLo, slot.channels + slot.channelHi + 1, CcldState::ChannelSample{});
 }
 
@@ -595,14 +599,30 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
     }
   }
   const bool done = slot.done.load(std::memory_order_acquire);
-  ccldSample(state, segment, local, done);
+  const bool completionOnly = slot.root >= 0;
+  if (!completionOnly) ccldSample(state, segment, local, done);
   if (done) {
-    ccldEmit(state, slot, true, slot.endNs.load(std::memory_order_relaxed));
+    const uint64_t endNs = slot.endNs.load(std::memory_order_relaxed);
+    if (!completionOnly) {
+      ccldEmit(state, slot, true, endNs);
+    } else if (state->abortFlag && __atomic_load_n(state->abortFlag, __ATOMIC_ACQUIRE)) {
+      ccldDropped(state, slot.seq, "completion_only_aborted");
+    } else {
+      CcldLogEvent event = ccldLogBase(state, CcldLogComplete, slot.seq, endNs);
+      event.startNs = slot.startNs;
+      event.count = slot.count;
+      event.bytes = slot.bytes;
+      snprintf(event.op, sizeof(event.op), "%s", slot.op);
+      snprintf(event.datatype, sizeof(event.datatype), "%s", slot.datatype);
+      ccldLogCompletionOnly(event, slot.root);
+      ccldWrite(state, event);
+    }
     ccldResetCompletedSlot(segment, local, slot);
     state->activeFrames.fetch_sub(1, std::memory_order_release);
     slot.phase.store(0, std::memory_order_release);
     segment.available.retire(local);
-  } else if (finishing || (now >= slot.lastDumpNs && now - slot.lastDumpNs >= (slot.treeWait ? state->treeDumpNs : state->dumpNs))) {
+  } else if (!completionOnly && (finishing || (now >= slot.lastDumpNs &&
+             now - slot.lastDumpNs >= (slot.treeWait ? state->treeDumpNs : state->dumpNs)))) {
     ccldEmit(state, slot, false, ccldNow());
   }
 }
@@ -1005,6 +1025,7 @@ void ccldInit(struct ncclComm* comm) {
   state->rank = comm->rank;
   state->nranks = comm->nRanks;
   state->device = comm->cudaDev;
+  state->abortFlag = comm->abortFlag;
   gethostname(state->host, sizeof(state->host) - 1);
   state->pollUs = ccldEnvNumber("NCCL_CCLD_POLL_US", 200, 20, 1000000);
   state->dumpNs = ccldEnvNumber("NCCL_CCLD_DUMP_MS", 1000, 1, 60000) * 1000000ull;
@@ -1176,6 +1197,7 @@ uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info) {
   }
   CcldStart start{clockNano(), static_cast<uint64_t>(info->count), bytes,
                   ncclFuncToString(info->coll), ncclDatatypeToString(info->datatype)};
+  if (info->coll == ncclFuncBroadcast) start.root = info->root;
   if ((info->coll == ncclFuncAllReduce || info->coll == ncclFuncReduceScatter ||
        info->coll == ncclFuncReduce) && info->op >= ncclSum && info->op < ncclNumOps)
     start.builtinReduction = static_cast<uint32_t>(info->op) + 1;
@@ -1184,7 +1206,7 @@ uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info) {
     return seq;
   }
   ccldWriteEntered(state, CcldEnteredSlim{seq, start.ns, start.count, start.bytes,
-      static_cast<uint32_t>(info->coll), static_cast<uint32_t>(info->datatype), start.builtinReduction});
+      static_cast<uint32_t>(info->coll), static_cast<uint32_t>(info->datatype), start.builtinReduction, start.root});
   return seq;
 }
 
@@ -1199,12 +1221,14 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   CcldState* state = ccldState(comm);
   if (state == nullptr || plan == nullptr || plan->ccldSeq == 0) return;
 
+  const bool completionOnly = plan->ccldFunc == ncclFuncBroadcast;
   CcldPlanDescriptor descriptor;
   descriptor.persistent = plan->persistent;
   descriptor.multipleCollectives = plan->ccldTaskCount != 1;
   descriptor.collective = plan->ccldFunc == ncclFuncAllReduce ? CcldCollective::AllReduce :
       plan->ccldFunc == ncclFuncAllGather ? CcldCollective::AllGather :
-      plan->ccldFunc == ncclFuncReduceScatter ? CcldCollective::ReduceScatter : CcldCollective::Other;
+      plan->ccldFunc == ncclFuncReduceScatter ? CcldCollective::ReduceScatter :
+      completionOnly ? CcldCollective::Broadcast : CcldCollective::Other;
   descriptor.algorithm = plan->ccldAlgorithm == NCCL_ALGO_RING ? CcldAlgorithm::Ring :
       plan->ccldAlgorithm == NCCL_ALGO_TREE ? CcldAlgorithm::Tree : CcldAlgorithm::Other;
 
@@ -1238,12 +1262,12 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
     }
     return;
   }
-  if (plan->ccldProtocol == NCCL_PROTO_LL128) {
+  if (!completionOnly && plan->ccldProtocol == NCCL_PROTO_LL128) {
     state->pending.forget(plan->ccldSeq);
     ccldDropped(state, plan->ccldSeq, "ll128_unsupported_gfx936");
     return;
   }
-  if (plan->ccldProtocol != NCCL_PROTO_SIMPLE && plan->ccldProtocol != NCCL_PROTO_LL) {
+  if (!completionOnly && plan->ccldProtocol != NCCL_PROTO_SIMPLE && plan->ccldProtocol != NCCL_PROTO_LL) {
     state->pending.forget(plan->ccldSeq);
     ccldDropped(state, plan->ccldSeq, "unsupported_protocol");
     return;
@@ -1253,7 +1277,7 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
        plan->ccldFunc == ncclFuncReduceScatter);
   const bool treeAllReduce = plan->ccldAlgorithm == NCCL_ALGO_TREE &&
       plan->ccldFunc == ncclFuncAllReduce;
-  if (!ringCollective && !treeAllReduce) {
+  if (!completionOnly && !ringCollective && !treeAllReduce) {
     state->pending.forget(plan->ccldSeq);
     ccldDropped(state, plan->ccldSeq, "unsupported_collective_algorithm");
     return;
@@ -1262,6 +1286,10 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   CcldStart start{};
   if (!state->pending.take(plan->ccldSeq, &start)) {
     ccldDropped(state, plan->ccldSeq, "pending_metadata_missing");
+    return;
+  }
+  if (completionOnly && (start.root < 0 || start.root >= state->nranks)) {
+    ccldDropped(state, plan->ccldSeq, "completion_only_invalid_root");
     return;
   }
   auto claim = state->pool.claim(plan->ccldSeq);
@@ -1281,23 +1309,25 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   slot.phase.store(1, std::memory_order_relaxed);
 
   ncclDevWorkColl* work = reinterpret_cast<ncclDevWorkColl*>(first + 1);
-  auto* block = reinterpret_cast<CcldBlock*>(segment.block(claim.local, false));
-  auto* waits = segment.wait(claim.local, false);
-  block->commHash = comm->commHash;
-  block->opCount = plan->ccldSeq;
+  auto* waits = completionOnly ? nullptr : segment.wait(claim.local, false);
+  if (!completionOnly) {
+    auto* block = reinterpret_cast<CcldBlock*>(segment.block(claim.local, false));
+    block->commHash = comm->commHash;
+    block->opCount = plan->ccldSeq;
 #ifdef CCLD_FAULT_INJECTION
-  work->ccldFaultKind = 0;
-  work->ccldFaultCycles = 0;
-  if (state->faultKind != 0 && state->faultRank == static_cast<uint64_t>(state->rank) &&
-      plan->ccldSeq >= state->faultOp && plan->ccldSeq - state->faultOp < state->faultRepeats) {
-    work->ccldFaultKind = static_cast<uint32_t>(state->faultKind);
-    work->ccldFaultCycles = state->faultCycles;
-  }
+    work->ccldFaultKind = 0;
+    work->ccldFaultCycles = 0;
+    if (state->faultKind != 0 && state->faultRank == static_cast<uint64_t>(state->rank) &&
+        plan->ccldSeq >= state->faultOp && plan->ccldSeq - state->faultOp < state->faultRepeats) {
+      work->ccldFaultKind = static_cast<uint32_t>(state->faultKind);
+      work->ccldFaultCycles = state->faultCycles;
+    }
 #endif
-  auto* frame = static_cast<CcldFrame*>(segment.frame.host);
-  __atomic_store_n(&frame->kernelIndex, uint64_t(claim.local), __ATOMIC_RELAXED);
-  __atomic_store_n(&frame->counter, plan->ccldSeq, __ATOMIC_RELAXED);
-  __atomic_store_n(&frame->detectChannel, uint64_t(descriptor.channelHi - descriptor.channelLo + 1), __ATOMIC_RELAXED);
+    auto* frame = static_cast<CcldFrame*>(segment.frame.host);
+    __atomic_store_n(&frame->kernelIndex, uint64_t(claim.local), __ATOMIC_RELAXED);
+    __atomic_store_n(&frame->counter, plan->ccldSeq, __ATOMIC_RELAXED);
+    __atomic_store_n(&frame->detectChannel, uint64_t(descriptor.channelHi - descriptor.channelLo + 1), __ATOMIC_RELAXED);
+  }
   slot.seq = plan->ccldSeq;
   slot.startNs = start.ns;
   slot.treeWait = state->treeTopology && treeAllReduce && plan->ccldProtocol == NCCL_PROTO_SIMPLE ?
@@ -1308,6 +1338,7 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   slot.count = start.count;
   slot.bytes = start.bytes;
   slot.builtinReduction = start.builtinReduction;
+  slot.root = start.root;
   slot.op = start.op;
   slot.datatype = start.datatype;
   slot.algorithm = plan->ccldAlgorithm == NCCL_ALGO_RING ? "Ring" : "Tree";
@@ -1326,13 +1357,15 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   while (peak <= previous && !state->peakFrames.compare_exchange_weak(
       peak, previous + 1, std::memory_order_release, std::memory_order_relaxed)) {}
   slot.phase.store(2, std::memory_order_release);
-  work->ccldChannels = segment.counts(claim.local, true);
-  work->ccldWaitChannels = (slot.treeWait || slot.ringWait) ? segment.wait(claim.local, true) : nullptr;
-  work->ccldGroups = static_cast<uint8_t>(state->frameGroups);
-  work->ccldWaitMode = slot.treeWait ? CCLD_TREE_WAIT_MODE : (slot.ringWait ? CCLD_RING_WAIT_MODE : 0);
-  // Ring/LL still publishes progress directly to mapped host memory.
-  work->ccldCountMode = plan->ccldProtocol == NCCL_PROTO_SIMPLE
-      ? state->countMode : static_cast<uint8_t>(CcldCountLegacy);
+  if (!completionOnly) {
+    work->ccldChannels = segment.counts(claim.local, true);
+    work->ccldWaitChannels = (slot.treeWait || slot.ringWait) ? segment.wait(claim.local, true) : nullptr;
+    work->ccldGroups = static_cast<uint8_t>(state->frameGroups);
+    work->ccldWaitMode = slot.treeWait ? CCLD_TREE_WAIT_MODE : (slot.ringWait ? CCLD_RING_WAIT_MODE : 0);
+    // Ring/LL still publishes progress directly to mapped host memory.
+    work->ccldCountMode = plan->ccldProtocol == NCCL_PROTO_SIMPLE
+        ? state->countMode : static_cast<uint8_t>(CcldCountLegacy);
+  }
   plan->ccldSlotPlus1 = static_cast<uint16_t>(claim.slot() + 1);
   if (previous == 0) ccldProcessWorkers().wakeProbe();
 }
