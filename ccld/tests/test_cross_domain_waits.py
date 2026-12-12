@@ -141,6 +141,16 @@ class LocalWaitRequestTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(sys.platform == 'linux', 'shared wait sockets use Linux peer credentials')
 class SharedWaitIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def test_wait_page_size_is_sealed_and_not_inheritable(self):
+        fd = new_page_fd()
+        self.addCleanup(os.close, fd)
+        size = os.fstat(fd).st_size
+        self.assertFalse(os.get_inheritable(fd))
+        for invalid in (size - 1, size + 1):
+            with self.assertRaises(OSError):
+                os.ftruncate(fd, invalid)
+        self.assertEqual(os.fstat(fd).st_size, size)
+
     def test_cleared_page_can_be_reused_without_exposing_old_scope(self):
         fd = new_page_fd()
         self.addCleanup(os.close, fd)

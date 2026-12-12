@@ -6,12 +6,13 @@ from dataclasses import dataclass, field
 import heapq
 import json
 import math
+from pathlib import Path
 import signal
 import sys
 import time
 
 from .ccld_analyze import (acknowledged_exclusion, add_decision_arguments, add_late_entry_evidence,
-                           aligned_exclusion, analyze_comm, barrier,
+                           admission_mismatch, aligned_exclusion, analyze_comm, barrier, carry_progress_sample,
                            blocked_signature_mismatch, completed_mismatch, fence_completion, fence_record,
                            completion_checkpoint, decision_config, exclusion_report, matches_fence_entry, result_common,
                            SlowWindows, UNOBSERVED_COLLECTIVE)
@@ -20,6 +21,7 @@ from .cross_domain import CrossDomainWaits
 from .tree_s1_vote import CLASSIFIED, vote
 from ..tools.decode_async_wait import RECORD_BYTES, WaitDecoder
 from ..tools.live_transport import connections, job_token, pull, sample_clock
+from ..tools.pathvector.pp_attribution import PipelineLive
 
 
 class SlowWindow(SlowWindows):
@@ -83,6 +85,7 @@ class Communicator:
         self.last_hang = None
         self.unobserved_collective = None
         self.last_blocked_signature = None
+        self.admission_reported = None
         self.window = SlowWindow(comm, cfg, emit)
         self.gap = False
 
@@ -169,6 +172,8 @@ class Communicator:
                 event = dict(event, _terminal_conflict=True)
             if (previous is None or kind == 'complete' or
                     (previous['event'] != 'complete' and event['mono_ns'] >= previous['mono_ns'])):
+                if self.cfg.baseline_scope == 'signature' and previous and previous['event'] == 'snapshot':
+                    event = carry_progress_sample(event, previous)
                 states[rank] = event
             if (self.phase_samples is not None and kind == 'snapshot' and
                     (event.get('wait_probe') is True or event.get('tree_wait_probe') is True)):
@@ -200,7 +205,10 @@ class Communicator:
                 }
                 if len(known_signatures) <= 1:
                     continue
-            key = (item['op_count'], item['kind'], tuple(item['roots']))
+            # A provisional absence set remains available to explicit wait-edge
+            # matching even when it is unsafe to promote the set to roots.
+            key = (item['op_count'], item.get('candidate_kind', item['kind']),
+                   tuple(item.get('missing_ranks', item['roots'])))
             if key != self.last_hang:
                 self.last_hang = key
                 self.emit(item)
@@ -270,8 +278,13 @@ class Communicator:
                 if allow_partial_hang and not kinds.intersection(('skipped', 'dropped')) and not lifecycle_only:
                     if self.unobserved_collective is not None:
                         self.report_blocked_signature(states)
-                    else:
-                        self.diagnose_hang(states)
+                    elif self.admission_reported != self.next_op:
+                        mismatch = admission_mismatch(self.comm, self.next_op, states, self.world)
+                        if mismatch:
+                            self.admission_reported = self.next_op
+                            self.emit(mismatch)
+                        else:
+                            self.diagnose_hang(states)
                 break
             op = self.next_op
             reason = aligned_exclusion(states, self.world) if 'skipped' in kinds else None
@@ -311,7 +324,8 @@ class Communicator:
                 continue
             mismatch = completed_mismatch(self.comm, op, states, self.world)
             if mismatch:
-                self.emit(mismatch)
+                if self.admission_reported != op:
+                    self.emit(mismatch)
             else:
                 self.diagnose_hang(states)
                 heapq.heappush(self.completed_by_time, (states[0]['mono_ns'], op, states))
@@ -332,11 +346,13 @@ class Communicator:
 
 
 class LiveAnalysis:
-    def __init__(self, cfg, emit):
-        self.cfg, self.emit = cfg, emit
+    def __init__(self, cfg, emit, pipeline_layout=None, pipeline_warmup_pairs=0):
+        self.pipeline = (PipelineLive(pipeline_layout, emit, pipeline_warmup_pairs)
+                         if pipeline_layout is not None else None)
+        self.cfg, self.emit = cfg, self.pipeline.annotate if self.pipeline is not None else emit
         self.comms = {}
         self.cross_domain = CrossDomainWaits()
-        self.clocks = ClockBounds() if cfg.tree_cross_host_phases else None
+        self.clocks = ClockBounds() if (cfg.tree_cross_host_phases or cfg.ring_wait_phases) else None
         self.events = Counter()
         self.completed = Counter()
         self.first_complete_ns = None
@@ -344,6 +360,12 @@ class LiveAnalysis:
 
     def add(self, event):
         self.events[event['event']] += 1
+        if self.pipeline is not None:
+            self.pipeline.add(event)
+        if event.get('native_p2p'):
+            if event['event'] == 'complete':
+                self.completed[event['op']] += 1
+            return
         if event['event'] == 'wait_observation':
             self.cross_domain.add(event)
             return
@@ -363,11 +385,15 @@ class LiveAnalysis:
                 self.add(event)
 
     def evaluate(self, allow_partial_hang=True):
+        if allow_partial_hang and self.pipeline is not None:
+            self.pipeline.evaluate()
         for comm, state in list(self.comms.items()):
             state.evaluate(allow_partial_hang)
             if len(state.ended) == state.world:
                 if state.pending:
                     state.mark_gap(state.next_op, 'rank streams closed with incomplete operations')
+                if self.cfg.flush_last_window and not state.gap:
+                    state.window.flush()
                 self.gaps += int(state.gap)
                 del self.comms[comm]
         if allow_partial_hang:
@@ -470,6 +496,8 @@ def address(value):
 def emit(item):
     now = time.monotonic_ns()
     if item.get('category') in ('rank_liveness', 'hang', 'slow', 'cross_domain', 'collective_mismatch'):
+        from ..tools.trace_agent import notify
+        notify('observer')
         item = dict(item, observer_mono_ns=now, timing_note='analyzer local observation time')
     print(json.dumps(item, sort_keys=True), flush=True)
 
@@ -495,7 +523,8 @@ async def run(args, cfg):
     stop = asyncio.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(signum, stop.set)
-    analysis = make_analysis(cfg, emit, args.decode_workers, args.coalesce_completed)
+    analysis = make_analysis(cfg, emit, args.decode_workers, args.coalesce_completed,
+                             args.pipeline_layout, args.pipeline_warmup_pairs)
     token = job_token()
     sampler = None
     if analysis.clocks is not None and len(args.node) > 1:
@@ -514,9 +543,9 @@ async def run(args, cfg):
           'communicators_with_gaps': analysis.gaps + sum(comm.gap for comm in analysis.comms.values())})
 
 
-def make_analysis(cfg, emit, workers, coalesce_completed=False):
+def make_analysis(cfg, emit, workers, coalesce_completed=False, pipeline_layout=None, pipeline_warmup_pairs=0):
     if workers == 1:
-        return LiveAnalysis(cfg, emit)
+        return LiveAnalysis(cfg, emit, pipeline_layout, pipeline_warmup_pairs)
     from .parallel import ParallelAnalysis
     return ParallelAnalysis(cfg, emit, workers, coalesce_completed)
 
@@ -528,6 +557,10 @@ def main():
     p.add_argument('--timeout-s', type=float, default=2.)
     p.add_argument('--decode-workers', type=int, default=1,
                    help='decode in this process (1) or use multiple rank-sharded CPU workers')
+    p.add_argument('--pipeline-layout', type=Path,
+                   help='registered communicator membership for native point-to-point pairing')
+    p.add_argument('--pipeline-warmup-pairs', type=int, default=0,
+                   help='exclude this many startup PP pairs per direction from alerts')
     p.add_argument('--coalesce-completed', action='store_true',
                    help='fold progress superseded by completion within a decoder batch')
     add_decision_arguments(p)
@@ -538,6 +571,10 @@ def main():
         p.error('poll and timeout intervals must be positive')
     if len({(e.host, e.port) for e in args.node}) != len(args.node):
         p.error('node endpoints must be distinct')
+    if args.pipeline_layout is not None and args.decode_workers != 1:
+        p.error('pipeline endpoint pairing uses a single shared decoder')
+    if args.pipeline_warmup_pairs < 0 or (args.pipeline_warmup_pairs and args.pipeline_layout is None):
+        p.error('--pipeline-warmup-pairs requires --pipeline-layout and a nonnegative pair count')
     if args.decode_workers < 1:
         p.error('--decode-workers must be positive')
     if args.coalesce_completed and args.decode_workers == 1:

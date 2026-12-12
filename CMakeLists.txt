@@ -573,6 +573,7 @@ set(SRC_FILES
   src/misc/api_trace.c
   src/misc/api_trace.cc
   src/misc/ccld.cc
+  src/include/ccld_launch_fence.h
 # src/misc/cudawrap.cc
 # src/misc/gdrwrap.cc
   src/misc/hip_prof_rccl.cc
@@ -658,6 +659,15 @@ foreach(SRC_FILE ${SRC_FILES})
     string(REPLACE "\.cu" "\.cu.cpp" HIP_FILE ${HIP_FILE})
     list(APPEND HIP_SOURCES ${HIP_FILE})
 
+    if(SRC_FILE STREQUAL "src/misc/ccld.cc" OR SRC_FILE STREQUAL "src/enqueue.cc")
+      # Both canonical host sources already use HIP. Keep their bytes intact.
+      add_custom_command(OUTPUT "${HIP_FILE}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${HIP_FILE_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/${SRC_FILE}" "${HIP_FILE}"
+        MAIN_DEPENDENCY "${SRC_FILE}" VERBATIM)
+      continue()
+    endif()
+
     # Create a custom command to create hipified source code
     add_custom_command(
       OUTPUT ${HIP_FILE}
@@ -717,6 +727,7 @@ add_custom_target(git_version_check
 #==================================================================================================
 ## Set RCCL source files
 add_library(rccl ${HIP_SOURCES})
+target_include_directories(rccl PRIVATE "${CMAKE_SOURCE_DIR}/src/include/ccld_pp")
 
 ## Set RCCL dependencies
 add_dependencies(rccl git_version_check)                                      # Execute git_version_check during build

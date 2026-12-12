@@ -134,6 +134,21 @@ def decode_event(e, raw, allow_fragment=False):
         raise ValueError('invalid CCL-D binary header')
     result = {'event': KINDS[e.type], 'comm_hash': f'{e.hash:016x}', 'rank': e.rank,
               'world_size': e.nranks, 'mono_ns': e.nowNs, 'op_count': e.seq}
+    if e.mode & (1 << 29):
+        op = text(e.op)
+        ordinal = (e.frameGroups << 32) | e.frameChannels
+        if (e.type not in (2, 4, 6) or op not in ("Send", "Recv") or not (e.seq >> 63)
+                or not ordinal or e.frameBytes >= e.nranks or e.frameBytes == e.rank
+                or not 0 < e.startNs <= e.nowNs or e.nChannels):
+            raise ValueError("invalid native point-to-point record")
+        result.update(op=op, count=e.count, bytes=e.bytes, datatype=text(e.datatype),
+                      peer=e.frameBytes, peer_ordinal=ordinal, native_p2p=True)
+        if e.type == 4:
+            result.update(start_mono_ns=e.startNs, duration_ns=e.nowNs-e.startNs,
+                          completion_scope="plan_event")
+        if e.type == 6:
+            result["reason"] = text(e.reason)
+        return result
     if e.type == 1:
         # Original v1 init records have reserved=0 and always used eight blocks.
         result.update(host=text(e.host), frame_bytes=e.frameBytes, frame_channels=e.frameChannels,
@@ -195,6 +210,8 @@ def decode_event(e, raw, allow_fragment=False):
             raise ValueError('invalid wait observation record')
         result.update(active=e.reserved == 1, wait_id=e.windowNs, producer_comm=f'{e.startNs:016x}',
                       producer_op=e.count, producer_rank=e.bytes)
+        if e.reason:
+            result['wait_source'] = text(e.reason)
     if e.type in (2, 3, 4) and e.mode & BUILTIN_REDUCTION:
         if not 1 <= e.frameGroups <= len(REDUCTIONS):
             raise ValueError('invalid builtin reduction')
@@ -209,15 +226,17 @@ def decode_record(raw):
     return record
 
 
-def decode_file(source, target):
-    data = Path(source).read_bytes()
-    if len(data) % RECORD_BYTES:
-        raise ValueError(f'{source}: incomplete CCL-D binary record')
-    records = [decode_record(data[i:i + RECORD_BYTES]) for i in range(0, len(data), RECORD_BYTES)]
+def decode_file(source, target, decoder_factory=None):
+    if __package__:
+        from .trace_storage import events, sources
+    else:
+        from trace_storage import events, sources
+    count = 0
     with Path(target).open('x') as stream:
-        for record in records:
+        for record in events(sources(source), decoder_factory() if decoder_factory else None):
             stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n')
-    return len(records)
+            count += 1
+    return count
 
 
 def follow(source_dir, target_dir, interval):
@@ -268,6 +287,9 @@ def main():
         p.error('interval must be positive')
     if a.follow:
         follow(a.source, a.target, a.interval_s)
+    elif a.source.is_dir() and any(a.source.rglob('*.ccldt')):
+        a.target.mkdir(parents=True, exist_ok=True)
+        decode_file(a.source, a.target / 'ccld-archive.jsonl')
     elif a.source.is_dir():
         a.target.mkdir(parents=True, exist_ok=True)
         for source in sorted(a.source.glob('ccld-*.ccldbin')):

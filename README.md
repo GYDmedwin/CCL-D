@@ -9,6 +9,82 @@ CPU analyzer pulls those records over the job network.
 
 [Paper](https://doi.org/10.1145/3774934.3786429) · [NCCL version](https://github.com/GYDmedwin/CCL-D/tree/main) · [Validation results](RESULTS.md)
 
+## Dense diagnosis with the unified RCCL candidate
+
+Use the same revision of the decoder, node agent and analyzer on every node.
+The `rccl` branch owns the native HIP implementation, including the
+completion and PP hooks in `src/misc/ccld.cc` and `src/enqueue.cc`.
+Build in a fresh directory after updating these files. Native endpoint
+capture requires the matching library and Python tools.
+
+The HPDC build exports an exact commit from this branch. When updating
+shared diagnosis logic, run the HPDC parity check against this source tree
+and refresh the HPDC pin before releasing a paired build. HPDC historical
+measurements continue to identify the original binaries.
+
+The short single-node Dense regression enables the following options in
+addition to the standard training environment. The frame pool sizes apply
+per communicator and increase the mapped host-memory budget. Review the
+reported peak and skipped operations on the target workload.
+
+```sh
+export NCCL_CCLD_ENABLE=1 NCCL_CCLD_MODE=1 NCCL_CCLD_COUNT_MODE=1
+export NCCL_CCLD_COMPLETION=event NCCL_CCLD_FUSED_END_EVENT=1
+export NCCL_CCLD_COMMON_PROBE=1 NCCL_CCLD_P2P_ENABLE=1
+export NCCL_CCLD_INIT_FRAMES=128 NCCL_CCLD_MAX_FRAMES=256
+export NCCL_CCLD_GROW_HSA_MAPPING=1
+```
+
+With `--baseline-scope signature`, completed Ring AllReduces can share a
+long interval with no observed progress. If every rank has a late zero
+snapshot, a positive completion and a closely overlapping neighboring
+operation, the first such interval is recorded as an `overlapping_wait`
+observation. This does not prove a kernel stall or identify a source rank.
+Repetition is counted independently of localized slowdowns. Missing
+snapshots, earlier progress or directional probes keep the ordinary path.
+When a single Ring rank enters late and its own duration is within the
+slow threshold, confirmation requires repeated evidence for that rank.
+A preceding communication slowdown cannot confirm a new late entrant.
+Use `roots` for the reported ranks. Ring reports reserve `compute_roots`
+and `communication_roots` for confirmed components. The corresponding
+`*_candidates` fields retain unconfirmed evidence for inspection.
+
+For mixed slowdowns, enable `NCCL_CCLD_WAIT_ENABLE=1` on the ranks and
+`--baseline-scope signature --ring-wait-phases` on the analyzer.
+Live agents on multiple hosts supply clock bounds. A single rank can now
+be both the late submitter and the slow sender if two distinct post-entry
+snapshots per rank independently preserve its directional lead and the
+result repeats in at least two of three windows. Missing clock evidence
+blocks this inference across hosts. The usual low-overhead profile keeps
+these optional directional probes off.
+For communication-only delays this mode also keeps a summary of consecutive
+slow operations. At least three consistent directional votes and at least
+two consecutive slow windows are required for this additional evidence
+path. A larger configured repetition count still applies.
+
+Use the native event stream for diagnosis. For PP online attribution pass
+`--pipeline-layout` with the ordered global rank map for each communicator
+and set `--pipeline-warmup-pairs` to match actual startup traffic.
+A PP ordinal is independent of the collective sequence. Broadcast, Reduce
+and eligible mixed plans provide entry and completion evidence without
+channel counters. Incomplete evidence blocks downstream certainty. Legacy
+unsupported operations do not count as completed.
+
+H1 describes provisional local absence. Several absences with no upstream
+proof remain candidates, which can still be linked by explicit wait edges.
+An API signature conflict requires a full group and a strict majority for a
+rank decision. A complete set of conflicting entries can establish H2 before
+a GPU snapshot. A recovered late entry on a common host clock is reported as
+`resolved` with `late_entry_ranks`. It does not by itself establish recurring S1.
+Use communicator membership to translate local collective ranks to global
+training ranks. The native PP decision already reports global ranks.
+
+The default 300 s hang threshold cannot diagnose an unrecovered 180 s
+watchdog timeout in time. Calibrate `--hang-s` to exceed healthy waits and
+leave headroom for sampling, analysis and shutdown before the watchdog.
+The 1 s setting in the short regression is specific to the injected test.
+Retain all candidate lists, coverage skips and recovery updates in evaluation.
+
 ## Build
 
 Load your HIP toolchain and use Python 3.10 or later. This example builds

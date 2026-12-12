@@ -11,6 +11,12 @@ import statistics
 import time
 
 
+if __package__:
+    from .clock_bounds import rank_clock_shifts
+else:
+    from clock_bounds import rank_clock_shifts
+
+
 PHASE_WINDOW_NS = 2_500_000
 PHASE_ENTRY_GAP_NS = 1_000_000
 WAIT_FIELDS = ('wait_data_spins', 'wait_credit_spins')
@@ -192,6 +198,107 @@ def phase_vote(states, boundaries, gap):
             return None
         roots.append(candidates[0])
     return roots[0] if roots[0] == roots[1] else None
+
+
+def common_rank_vote(states, snapshots, hosts, clocks, base_ms, gap):
+    """Test waits strictly after the latest possible admission of every rank."""
+    if len(states) < 3 or not snapshots or not all(hosts.get(r) for r in states):
+        return None
+    if len({hosts[r] for r in states}) == 1:
+        offsets = {r: (0, 0) for r in states}
+    elif clocks is not None:
+        offsets = rank_clock_shifts(states, hosts, 0, clocks)
+    else:
+        return None
+    if not offsets or any(type(e.get('start_mono_ns')) is not int for e in states.values()):
+        return None
+    starts = {r: s['start_mono_ns'] + offsets[r][0] for r, s in states.items()}
+    late = max(starts, key=starts.get)
+    prior = max(s['start_mono_ns'] + offsets[r][1] for r, s in states.items() if r != late)
+    if starts[late] - prior <= PHASE_ENTRY_GAP_NS:
+        return None
+    cutoff = states[late]['start_mono_ns'] + offsets[late][1]
+    bounds = {}
+    for rank, final in states.items():
+        # Distinct samples after all peers arrived remove waits caused by the
+        # host delay itself. Keep a substantial tail for both subtractions.
+        eligible = {}
+        for sample in snapshots.get(rank, ()):
+            when = sample['mono_ns']
+            if (sample.get('start_mono_ns') == final['start_mono_ns']
+                    and when + offsets[rank][0] > cutoff
+                    and final['mono_ns'] - when > 4 * base_ms * 1e6):
+                eligible[when] = sample
+        if len(eligible) < 2:
+            return None
+        bounds[rank] = tuple(eligible[t] for t in sorted(eligible)[:2])
+    try:
+        winner = phase_vote(states, (None, bounds), gap)
+    except (KeyError, ValueError):
+        return None
+    return late if winner == late else None
+
+
+class CommonRankWait:
+    """Corroborate co-located delays without replacing a distinct directional root."""
+
+    def __init__(self):
+        self.history = deque(maxlen=3)
+
+    def refine(self, item, vote, operation, window, repeats):
+        if self.history:
+            last, prior, _ = self.history[-1]
+            if operation <= last or not 0 < window - prior <= 2:
+                self.history.clear()
+        self.history.append((operation, window, vote))
+        if (vote is None or not item or item.get('detections', 0) < repeats
+                or len(self.history) < 3 or sum(v == vote for _, _, v in self.history) < 2):
+            return item
+        if item.get('kind') == 'S3' and set(item.get('roots', ())) != {vote}:
+            return item
+        return dict(item, kind='S3', roots=[vote], compute_roots=[vote],
+                    communication_roots=[vote], method='same_rank_post_entry_ring_wait',
+                    evidence_scope='repeated_post_entry_directional_wait',
+                    reason='bounded late entry and both post-entry Ring votes identify the same rank')
+
+
+class UniformRingRun:
+    """Keep a bounded summary of consecutive, independently scored slow operations."""
+
+    def __init__(self):
+        self.rank = None
+        self.first = self.last = self.window = None
+        self.windows = 0
+
+    def add(self, states, op, window, base, cfg):
+        durations = [e['duration_ns'] / 1e6 for e in states.values()]
+        hi, lo = max(durations), min(durations)
+        rank = None
+        if lo > base * (1 + cfg.slow_threshold) and hi - lo < cfg.alpha * (hi - base):
+            try:
+                score = graph_wait_scores(states)
+            except ValueError:
+                score = None
+            if (score and score['top_gap'] is not None and score['top_gap'] >= cfg.ring_wait_gap
+                    and len(score['forced_top_ranks']) == 1):
+                rank = score['forced_top_ranks'][0]
+        if (rank is None or rank != self.rank or op != self.last + 1
+                or window - self.window not in (0, 1)):
+            self.first, self.windows = op, 1
+        elif window != self.window:
+            self.windows += 1
+        self.rank, self.last, self.window = rank, op, window
+
+    def refine(self, item, op, window, repeats):
+        # Never reuse a pre-recovery vote or let one busy window confirm itself.
+        if (self.rank is None or window != self.window or not self.first <= op <= self.last
+                or self.last - self.first < 2 or self.windows < max(2, repeats)
+                or not item or item.get('kind') != 'detected' or item.get('detections', 0) < repeats):
+            return item
+        return dict(item, kind='S2', roots=[self.rank], compute_roots=[],
+                    communication_roots=[self.rank], method='directional_ring_wait',
+                    evidence_ops=[self.first, self.last], evidence_windows=self.windows,
+                    reason='consecutive Ring operations agree across confirmed slow windows')
 
 
 class RingWaitAttribution:

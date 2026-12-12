@@ -54,6 +54,11 @@ class NodeBuffer:
         self.end = 0
         self.failed = 0
         self.active = 0
+        self.trace = None
+        self.heartbeat = None
+        self.compact_encoder = None
+        self.pathvector = None
+        self.pathvector_rank_socket = Counter()
         self.process_streams = defaultdict(Counter)
         self.binding_since = defaultdict(dict)
         self.wait_pages = {}
@@ -61,12 +66,57 @@ class NodeBuffer:
         self.waits = {}
         self.published_waits = {}
         self.next_wait_id = 0
+        self.native_wait_enabled = os.environ.get('CCLD_HANDOFF_TRANSPARENT_WAITS') == '1'
+        self.native_waits = defaultdict(list)
+        self.native_seen = {}
+        self.native_completed = {}
+        self.native_active = 0
 
     def append(self, raw):
+        if self.trace is not None:
+            self.trace.append(raw)
+        if self.pathvector is not None and not self.pathvector.offer(raw):
+            return
         self.records[self.end % len(self.records)] = raw
         self.end += 1
+        if self.native_wait_enabled and len(raw) == RECORD_BYTES and raw[8] == 4:
+            event = Event.from_buffer_copy(raw)
+            producer = event.hash, event.seq, event.rank
+            self.native_completed[producer] = event.nowNs
+            if len(self.native_completed) > 8192:
+                self.native_completed.pop(next(iter(self.native_completed)))
+            for fields in self.native_waits.pop(producer, ()):
+                self.native_active -= 1
+                self.append(evidence_record(*fields, state=2, source=b'transparent_device'))
+
+    def native_edge(self, consumer, producer, world, began, observed, host):
+        if not self.native_wait_enabled:
+            return False
+        identity = (producer, consumer, began, observed, host)
+        if identity in self.native_seen:
+            return True
+        expired = host or producer in self.native_completed
+        if not expired and self.native_active >= 1024:
+            return False
+        self.native_seen[identity] = True
+        if len(self.native_seen) > 8192:
+            self.native_seen.pop(next(iter(self.native_seen)))
+        self.next_wait_id += 1
+        fields = consumer, producer, world, self.next_wait_id
+        source = b'transparent_host' if host else b'transparent_device'
+        # The edge becomes available at the consumer's real entry, including
+        # for host waits whose earlier interval had no known consumer.
+        self.append(evidence_record(*fields, state=1, observed=observed, source=source))
+        if expired:
+            self.append(evidence_record(*fields, state=2, source=source))
+        else:
+            self.native_waits[producer].append(fields)
+            self.native_active += 1
+        return True
 
     def bind_rank(self, process, identity):
+        if self.trace is not None:
+            self.trace.bind(process, identity)
         self.process_streams[process][identity] += 1
         self.binding_since[process][identity[:2]] = time.monotonic_ns()
 
@@ -89,6 +139,20 @@ class NodeBuffer:
             if owner == process and any((c[0], c[2]) == (comm, rank) or (p[0], p[2]) == (comm, rank)
                                         for c, p, _, _ in records):
                 del self.waits[wait_id]
+        if self.native_wait_enabled:
+            for producer, pending in list(self.native_waits.items()):
+                remaining = []
+                for fields in pending:
+                    consumer = fields[0]
+                    if (comm, rank) in (producer[::2], consumer[::2]):
+                        self.native_active -= 1
+                        self.append(evidence_record(*fields, state=2, source=b'transparent_device'))
+                    else:
+                        remaining.append(fields)
+                if remaining:
+                    self.native_waits[producer] = remaining
+                else:
+                    del self.native_waits[producer]
 
     def capture_shared_waits(self):
         active = {}
@@ -187,6 +251,21 @@ def rank_stream_lost_record(identity, op_count, exited):
 
 
 async def receive_rank(reader, writer, buffer):
+    if buffer.pathvector is not None:
+        # Retain the queried socket option for audit. Linux AF_UNIX stream
+        # queue pressure is controlled by the peer's send budget.
+        options = buffer.pathvector_rank_socket
+        options["connections"] += 1
+        stream = writer.get_extra_info("socket")
+        if stream is not None:
+            try:
+                before = stream.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+                options[f"reported_before_{before}"] += 1
+                stream.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+                after = stream.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+                options[f"reported_after_{after}"] += 1
+            except OSError as error:
+                options[f"errno_{error.errno}"] += 1
     buffer.active += 1
     process = peer_process(writer)
     ranks = {}
@@ -215,7 +294,12 @@ async def receive_rank(reader, writer, buffer):
                         buffer.bind_rank(process, rank_identity)
                 elif rank_identity not in ranks:
                     raise ValueError('event belongs to an unregistered rank')
-                ranks[rank_identity] = max(ranks[rank_identity], op_count)
+                if not (kind in (2, 4, 6) and op_count >> 63 and raw[99] & 0x20):
+                    ranks[rank_identity] = max(ranks[rank_identity], op_count)
+                if kind == 6:
+                    from .decode_ccld_binary import decode_record
+                    loss = decode_record(raw)
+                    print(f"CCLD_SOURCE_DROP {json.dumps(loss, default=str)}", flush=True)
                 buffer.append(raw)
                 if kind == 8:
                     del ranks[rank_identity]
@@ -236,6 +320,7 @@ async def receive_rank(reader, writer, buffer):
                 if not exited and buffer.process_streams.get(process, {}).get(identity, 0) > 1:
                     # The same live process has already registered this rank on a replacement stream.
                     continue
+                print(f"CCLD_STREAM_LOST {identity} {last_op} {exited}", flush=True)
                 buffer.append(rank_stream_lost_record(identity, last_op, exited))
         elif not seen or remainder:
             buffer.failed += 1

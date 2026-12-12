@@ -8,6 +8,7 @@
 
 #include "enqueue.h"
 #include "ccld.h"
+#include "ccld_pp_endpoint.h"
 #include "argcheck.h"
 #include "coll_net.h"
 #include "graph/topo.h"
@@ -66,23 +67,23 @@ ncclResult_t ncclInitKernelsForDevice(int cudaArch, size_t* maxStackSize) {
     lru[0] = fn;
 
     if (maxStackSize) {
-      cudaFuncAttributes attr = {0};
-      if (cudaFuncGetAttributes(&attr, fn) != cudaSuccess)
+      hipFuncAttributes attr = {0};
+      if (hipFuncGetAttributes(&attr, fn) != hipSuccess)
         WARN("Failed to get kernel attributes");
       if (attr.localSizeBytes > *maxStackSize) *maxStackSize = attr.localSizeBytes;
     ignore0:;
     }
 
     if (carveout) {
-      CUDACHECKGOTO(cudaFuncSetAttribute(fn,
-        cudaFuncAttributePreferredSharedMemoryCarveout, carveout),
+      CUDACHECKGOTO(hipFuncSetAttribute(fn,
+        hipFuncAttributePreferredSharedMemoryCarveout, carveout),
         result, ignore1);
     ignore1:;
     }
 
     if (ncclShmemDynamicSize(cudaArch) != 0) {
-      CUDACHECKGOTO(cudaFuncSetAttribute(fn,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, ncclShmemDynamicSize(cudaArch)),
+      CUDACHECKGOTO(hipFuncSetAttribute(fn,
+        hipFuncAttributeMaxDynamicSharedMemorySize, ncclShmemDynamicSize(cudaArch)),
         result, next_kernel);
     }
   next_kernel:;
@@ -274,7 +275,7 @@ struct ncclIpcCleanupCallback {
 };
 static ncclResult_t cleanupIpc(struct ncclComm* comm, struct ncclCommCallback* cb) {
   struct ncclIpcCleanupCallback* me = (struct ncclIpcCleanupCallback*)cb;
-  CUDACHECKIGNORE(cudaIpcCloseMemHandle(me->ptr));
+  CUDACHECKIGNORE(hipIpcCloseMemHandle(me->ptr));
   free(me);
   return ncclSuccess;
 }
@@ -330,28 +331,28 @@ static ncclResult_t registerIntraNodeBuffers(
     comm->planner.persistent && 0) {
     /* Disable CollnetDirect registration since it does not support cuMem* allocated memory. */
     int localRank = comm->localRank;
-    cudaPointerAttributes sattr, rattr;
+    hipPointerAttribute_t sattr, rattr;
 
-    CUDACHECK(cudaPointerGetAttributes(&sattr, info->sendbuff));
-    CUDACHECK(cudaPointerGetAttributes(&rattr, info->recvbuff));
-    if (sattr.type != cudaMemoryTypeDevice || rattr.type != cudaMemoryTypeDevice) return ncclSuccess;
+    CUDACHECK(hipPointerGetAttributes(&sattr, info->sendbuff));
+    CUDACHECK(hipPointerGetAttributes(&rattr, info->recvbuff));
+    if (sattr.type != hipMemoryTypeDevice || rattr.type != hipMemoryTypeDevice) return ncclSuccess;
 
-    if (CUPFN(cuMemGetAddressRange) == nullptr) return ncclSuccess;
+    if (CUPFN(hipMemGetAddressRange) == nullptr) return ncclSuccess;
 
     struct HandlePair {
-      cudaIpcMemHandle_t ipc[2]; // {send, recv}
+      hipIpcMemHandle_t ipc[2]; // {send, recv}
       size_t offset[2]; // {send, recv}
     };
     struct HandlePair handles[NCCL_MAX_LOCAL_RANKS];
 
-    CUDACHECKGOTO(cudaIpcGetMemHandle(&handles[localRank].ipc[0], (void*)info->sendbuff), result, fallback);
-    CUDACHECKGOTO(cudaIpcGetMemHandle(&handles[localRank].ipc[1], (void*)info->recvbuff), result, fallback);
+    CUDACHECKGOTO(hipIpcGetMemHandle(&handles[localRank].ipc[0], (void*)info->sendbuff), result, fallback);
+    CUDACHECKGOTO(hipIpcGetMemHandle(&handles[localRank].ipc[1], (void*)info->recvbuff), result, fallback);
 
     void *baseSend, *baseRecv;
     size_t size;
-    CUCHECK(cuMemGetAddressRange((CUdeviceptr *)&baseSend, &size, (CUdeviceptr)info->sendbuff));
+    CUCHECK(hipMemGetAddressRange((hipDeviceptr_t *)&baseSend, &size, (hipDeviceptr_t)info->sendbuff));
     handles[localRank].offset[0] = (char*)info->sendbuff - (char*)baseSend;
-    CUCHECK(cuMemGetAddressRange((CUdeviceptr *)&baseRecv, &size, (CUdeviceptr)info->recvbuff));
+    CUCHECK(hipMemGetAddressRange((hipDeviceptr_t *)&baseRecv, &size, (hipDeviceptr_t)info->recvbuff));
     handles[localRank].offset[1] = (char*)info->recvbuff - (char*)baseRecv;
 
     NCCLCHECK(bootstrapIntraNodeAllGather(comm->bootstrap, comm->localRankToRank, comm->localRank, comm->localRanks, handles, sizeof(struct HandlePair)));
@@ -365,7 +366,7 @@ static ncclResult_t registerIntraNodeBuffers(
         for (int sr=0; sr < 2; sr++) {
           // Get base address of mapping
           void* base;
-          CUDACHECK(cudaIpcOpenMemHandle(&base, handles[i].ipc[sr], cudaIpcMemLazyEnablePeerAccess));
+          CUDACHECK(hipIpcOpenMemHandle(&base, handles[i].ipc[sr], hipIpcMemLazyEnablePeerAccess));
           // Get real buffer address by adding offset in the mapping
           (sr == 0 ? outRegBufSend : outRegBufRecv)[i] = (char*)base + handles[i].offset[sr];
           // Enqueue reminder to close memory handle
@@ -1173,6 +1174,10 @@ static ncclResult_t scheduleP2pTasksToPlan(
         }
         NCCLCHECK(addP2pToPlan(comm, plan, nChannelsMin, nChannelsMax, round, sendRank, sendBuff, sendBytes, recvRank, recvBuff, recvBytes,
           send ? send->opCount : 0, recv ? recv->opCount : 0, send ? send : nullptr, recv ? recv : nullptr));
+        if (comm->ccldState && ccldPpEnabled(comm)) {
+          if (send) ccldPpToPlan(comm, plan, reinterpret_cast<CcldPpTask*>(send)->endpoint);
+          if (recv) ccldPpToPlan(comm, plan, reinterpret_cast<CcldPpTask*>(recv)->endpoint);
+        }
         if (send != nullptr) {
           ncclIntruQueueDequeue(&peers[sendRank].sendQueue);
           comm->planner.nTasksP2p -= 1;
@@ -1368,6 +1373,7 @@ static void HIPRT_CB hostStreamPlanCallback(void *plan_) {
 
 static ncclResult_t reclaimPlan(struct ncclComm* comm, struct ncclCommCallback* me) {
   struct ncclKernelPlan* plan = (struct ncclKernelPlan*)me; // cast from first member `reclaim`
+  if (plan->ccldReserved) ccldPpAbandon(comm, plan);
   if (plan->persistent) {
     comm->persistentRefs -= 1;
     NCCLCHECK(ncclCudaFree(plan->workBufPersistent));
@@ -1399,6 +1405,10 @@ static void persistentDestructor(void* plans_) {
   }
 }
 
+hipEvent_t ccldGetKernelEndEvent(struct ncclComm*, struct ncclKernelPlan*);
+void ccldCommitKernelEndEvent(struct ncclComm*, struct ncclKernelPlan*, hipEvent_t);
+hipError_t ccldWaitPreviousKernelEnd(struct ncclComm*, hipStream_t);
+
 ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
   ncclResult_t result = ncclSuccess;
   struct ncclKernelPlanner* planner = &comm->planner;
@@ -1416,6 +1426,7 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
 
       struct ncclKernelPlan* plan = ncclMemoryPoolAlloc<struct ncclKernelPlan>(&comm->memPool_ncclKernelPlan, &comm->memPermanent);
       plan->comm = comm;
+      plan->ccldReserved = 0;
       plan->reclaimer.fn = reclaimPlan;
       plan->persistent = persistent;
       // uploadWork() promotes ncclDevWorkStorageType[Fifo|Buf]->Args if the work can fit.
@@ -1466,7 +1477,7 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
     //   7. userStream[1...] each waits on deviceStream
     // The two-level fan-in fan-out is because ncclStrongStreamWaitStream() requires
     // at least one of the two streams to be strong-stream.
-    cudaStream_t launchStream = planner->streams->stream;
+    hipStream_t launchStream = planner->streams->stream;
     NCCLCHECKGOTO(ncclStrongStreamAcquire(planner->capturingGraph, &comm->sharedRes->deviceStream), result, failure);
 
     if (planner->numStreams != 1 || persistent) {
@@ -1478,7 +1489,9 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       NCCLCHECKGOTO(ncclStrongStreamWaitStream(planner->capturingGraph, launchStream, &comm->sharedRes->deviceStream), result, failure);
     } else if (planner->streams->stream != comm->lastStream && comm->lastStream != nullptr && !persistent) {
       // Stream changed from last call, create dependency against last NCCL kernel launch
-      CUDACHECK(hipStreamWaitEvent(planner->streams->stream, comm->doneEvent, 0));
+      CUDACHECK(comm->ccldState
+          ? ccldWaitPreviousKernelEnd(comm, planner->streams->stream)
+          : hipStreamWaitEvent(planner->streams->stream, comm->doneEvent, 0));
     }
 
     if (persistent || comm->persistentRefs != 0 || ncclCudaLaunchBlocking) {
@@ -1532,17 +1545,20 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
   dim3 grid = {(unsigned)nChannels, 1, 1};
   dim3 block = {(unsigned)plan->threadPerBlock, 1, 1};
   int smem = ncclShmemDynamicSize(comm->cudaArch);
-  cudaStream_t launchStream = planner->streams->stream;
+  hipStream_t launchStream = planner->streams->stream;
   void* extra[] = {plan->kernelArgs, &plan->kernelArgsSize};
 
   if (planner->numStreams == 1 && !plan->persistent) {
-    CUDACHECK(hipExtLaunchKernel(plan->kernelFn, grid, block, extra, 0, launchStream, NULL, comm->doneEvent, 0));
-    if (plan->ccldSlotPlus1) ccldCallbackEnqueue(comm, plan, launchStream);
+    const hipEvent_t ending = comm->ccldState ? ccldGetKernelEndEvent(comm, plan) : comm->doneEvent;
+    CUDACHECK(hipExtLaunchKernel(plan->kernelFn, grid, block, extra, 0, launchStream, NULL, ending, 0));
+    if (comm->ccldState) ccldCommitKernelEndEvent(comm, plan, ending);
+    if (plan->ccldReserved) ccldPpCommit(comm, plan, launchStream);
+    if (plan->ccldSlotPlus1 && ending == comm->doneEvent) ccldCallbackEnqueue(comm, plan, launchStream);
     comm->lastStream = planner->streams->stream;
     return ncclSuccess;
   }
 
-  // CUfunction fn;
+  // hipFunction_t fn;
   // CUDACHECK(cudaGetFuncBySymbol(&fn, sym));
 
   #if CUDART_VERSION >= 11080
@@ -1593,13 +1609,15 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
 
     //CUDACHECK(cudaLaunchKernelExC(&launchConfig, fnAddr, args));
     CUCHECK(cuLaunchKernelEx(&launchConfig, fn, nullptr, extra));
+    if (plan->ccldReserved) ccldPpCommit(comm, plan, launchStream);
     if (plan->ccldSlotPlus1) ccldCallbackEnqueue(comm, plan, launchStream);
     return ncclSuccess;
   }
   #endif
   // Standard kernel launch
-  //cuLaunchKernel(sym, grid.x, grid.y, grid.z, block.x, block.y, block.z, smem, launchStream, nullptr, extra);
-  CUDACHECK(cudaLaunchKernel(sym, grid, block, extra, smem, launchStream));
+  //hipModuleLaunchKernel(sym, grid.x, grid.y, grid.z, block.x, block.y, block.z, smem, launchStream, nullptr, extra);
+  CUDACHECK(hipLaunchKernel(sym, grid, block, extra, smem, launchStream));
+  if (plan->ccldReserved) ccldPpCommit(comm, plan, launchStream);
   if (plan->ccldSlotPlus1) ccldCallbackEnqueue(comm, plan, launchStream);
   return ncclSuccess;
 }
@@ -1629,7 +1647,7 @@ ncclResult_t ncclLaunchFinish(struct ncclComm* comm) {
     // Reset queue to empty without destroying plans since those will be sent
     // back to us for reclaiming via callbackQueue.
     ncclIntruQueueConstruct(&planner->planQueue);
-    cudaStream_t launchStream = planner->streams->stream; // First user stream gets launch
+    hipStream_t launchStream = planner->streams->stream; // First user stream gets launch
     if (comm->workFifoProduced - comm->preWorkFifoConsumed > comm->workFifoBytes/8) {
       comm->preWorkFifoConsumed = comm->workFifoProduced;
     }
@@ -2285,6 +2303,7 @@ static int getP2pPerPeerChannels(struct ncclComm* comm, struct ncclInfo* info, n
 static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
   struct ncclKernelPlanner *planner = &comm->planner;
   comm->devComm->nBytes = info->count*ncclTypeSize(info->datatype);
+  CcldPpEndpoint* endpoint = nullptr;
 
   if (info->coll == ncclFuncSend || info->coll == ncclFuncRecv) {
     int peer = info->root;
@@ -2292,7 +2311,15 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
     bool isSendNotRecv = info->coll == ncclFuncSend;
     // Must be in thread local group before tasks can be alloc'd in `comm->memScoped`.
     ncclGroupCommJoin(info->comm);
-    struct ncclTaskP2p* p2p = ncclMemoryStackAlloc<struct ncclTaskP2p>(&comm->memScoped);
+    ncclTaskP2p* p2p;
+    if (comm->ccldState && ccldPpEnabled(comm)) {
+      auto* traced = ncclMemoryStackAlloc<CcldPpTask>(&comm->memScoped);
+      p2p = &traced->task;
+      endpoint = &traced->endpoint;
+      *endpoint = {};
+    } else {
+      p2p = ncclMemoryStackAlloc<ncclTaskP2p>(&comm->memScoped);
+    }
     p2p->buff = (void*)info->recvbuff;
     p2p->bytes = nBytes;
     p2p->opCount = comm->opCount;
@@ -2446,6 +2473,7 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
       l = l->next;
     }
   }
+  if (endpoint) ccldPpEnter(comm, info, endpoint);
   return ncclSuccess;
 }
 
@@ -2459,8 +2487,8 @@ ncclResult_t ncclEnqueueCheck(struct ncclInfo* info) {
   NCCLCHECKGOTO(ncclCommEnsureReady(info->comm), ret, fail);
 
   if (info->comm->checkPointers) {
-    CUDACHECKGOTO(cudaGetDevice(&devOld), ret, fail);
-    CUDACHECKGOTO(cudaSetDevice(info->comm->cudaDev), ret, fail);
+    CUDACHECKGOTO(hipGetDevice(&devOld), ret, fail);
+    CUDACHECKGOTO(hipSetDevice(info->comm->cudaDev), ret, fail);
   }
   NCCLCHECKGOTO(ArgsCheck(info), ret, fail);
 
@@ -2474,7 +2502,7 @@ ncclResult_t ncclEnqueueCheck(struct ncclInfo* info) {
   NCCLCHECKGOTO(taskAppend(info->comm, info), ret, fail);
 
 exit:
-  if (devOld != -1) CUDACHECK(cudaSetDevice(devOld));
+  if (devOld != -1) CUDACHECK(hipSetDevice(devOld));
   ncclGroupErrCheck(ret);
   NCCLCHECK(ncclGroupEndInternal());
   /* if depth is 1, ncclGroupEndInternal() will trigger group ops. The state can change

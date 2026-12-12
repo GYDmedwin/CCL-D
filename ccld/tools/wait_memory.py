@@ -36,18 +36,43 @@ def atomic_word():
     return load, store, exchange, fence_and_load
 
 
+def _create_sealable_page():
+    # Linux UAPI MFD_CLOEXEC | MFD_ALLOW_SEALING. Some CPython builds
+    # omit both os.memfd_create and the constants even with glibc support.
+    flags = getattr(os, 'MFD_CLOEXEC', 1) | getattr(os, 'MFD_ALLOW_SEALING', 2)
+    if hasattr(os, 'memfd_create'):
+        return os.memfd_create('ccld-waits', flags)
+    import sys
+    if sys.platform != 'linux':
+        raise OSError('shared wait snapshots require memfd on Linux')
+    create = getattr(ctypes.CDLL(None, use_errno=True), 'memfd_create', None)
+    if create is None:
+        raise OSError('Linux libc does not provide memfd_create')
+    create.argtypes = ctypes.c_char_p, ctypes.c_uint
+    create.restype = ctypes.c_int
+    fd = create(b'ccld-waits', flags)
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
+
+
 def new_page_fd():
     import fcntl
 
-    if not hasattr(os, 'memfd_create'):
-        raise OSError('shared wait snapshots require memfd on Linux')
-    fd = os.memfd_create('ccld-waits', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    fd = _create_sealable_page()
     try:
         os.ftruncate(fd, PAGE_BYTES)
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
-                    fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
+        # Linux F_LINUX_SPECIFIC_BASE + 9 and + 10. Require the same size
+        # and seal protections on both library paths before sharing the fd.
+        seals = (getattr(fcntl, 'F_SEAL_SHRINK', 2) | getattr(fcntl, 'F_SEAL_GROW', 4)
+                 | getattr(fcntl, 'F_SEAL_SEAL', 1))
+        fcntl.fcntl(fd, getattr(fcntl, 'F_ADD_SEALS', 1033), seals)
+        actual = fcntl.fcntl(fd, getattr(fcntl, 'F_GET_SEALS', 1034))
+        if (actual & seals) != seals or os.get_inheritable(fd):
+            raise OSError('wait page descriptor failed validation')
         return fd
-    except OSError:
+    except BaseException:
         os.close(fd)
         raise
 

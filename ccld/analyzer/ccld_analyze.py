@@ -20,12 +20,12 @@ from typing import Any
 
 if __package__:
     from .admission import RankAdmission
-    from .ring_wait import RankMixedWait, RingWaitAttribution, phase_boundaries
+    from .ring_wait import CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
     from .tree_hang import tree_hang
     from .tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown
 else:
     from admission import RankAdmission
-    from ring_wait import RankMixedWait, RingWaitAttribution, phase_boundaries
+    from ring_wait import CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
     from tree_hang import tree_hang
     from tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown
 
@@ -56,6 +56,20 @@ def load_records(paths: list[Path], allow_partial: bool = False) -> tuple[list[d
     events: list[dict] = []
     problems: list[str] = []
     for path in paths:
+        if path.suffix in ('.ccldt', '.ccldbin') or path.is_dir():
+            if __package__:
+                from ..tools.trace_storage import events as read_events, sources
+            else:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+                from trace_storage import events as read_events, sources
+            start = len(events)
+            try:
+                for line_no, record in enumerate(read_events(sources(path)), 1):
+                    events.append(dict(record, _source=str(path), _line=line_no))
+            except (OSError, ValueError) as exc:
+                del events[start:]
+                problems.append(f'{path}: {exc}')
+            continue
         try:
             data = path.read_bytes()
         except OSError as exc:
@@ -434,6 +448,37 @@ def result_common(comm: str, op_count: int | None, category: str) -> dict:
             'timing_note': 'offline input has no analyzer-side fault/arrival timestamps'}
 
 
+def admission_mismatch(comm, op, states, world):
+    """An API count/type disagreement is observable before a watchdog or first GPU sample."""
+    if len(states) != world or not states or any(
+            e.get('event') not in ('entered', 'snapshot', 'complete') or
+            e.get('_terminal_conflict') or fence_record(e)
+            for e in states.values()):
+        return None
+    first = states.get(0, {})
+    if first.get('op') not in ('AllReduce', 'AllGather', 'ReduceScatter') or any(
+            e.get('op') != first['op'] for e in states.values()):
+        return None
+    fields = signature_fields(states, ENTRY_FIELDS)
+    if all(e is first or all(e.get(k) == first.get(k) for k in fields) for e in states.values()):
+        return None
+    partition = operation_signature_partition(states, world, None, ENTRY_FIELDS)
+    if partition['status'] not in ('minority', 'ambiguous'):
+        return None
+    row = result_common(comm, op, 'collective_mismatch')
+    row.update(kind='H2' if partition['status'] == 'minority' else 'undetermined',
+               roots=partition.get('minority_ranks', []), evidence_scope='api_signature',
+               operation_signatures={r: [e.get(k) for k in fields] for r, e in states.items()},
+               operation_signature_groups=partition['groups'],
+               reason='all ranks accounted for with inconsistent API signatures')
+    if not row['roots']:
+        row['reason'] = 'inconsistent API signatures with no strict majority'
+    if row['roots']:
+        row.update(signature_majority_ranks=partition['majority_ranks'],
+                   signature_heuristic='strict_majority_assumed_correct')
+    return row
+
+
 def completed_mismatch(comm, op, states, world):
     """Check metadata disagreement even when every rank reports completion."""
     first = states[0]
@@ -479,6 +524,17 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
         if entry_gap_ms is None and not uniform_tree_slow:
             return None
     detection_key = f'{label}:uniform' if uniform_tree_slow else label
+    if label == 'ring':
+        # A communication slowdown can leave one skewed round as ranks
+        # recover. It cannot corroborate a new, isolated late entrant.
+        entry = p > cfg.beta and tmin <= base * (1 + cfg.slow_threshold) and len(comp) == 1
+        if not entry or detections.get('ring:entry_rank') != comp[0]:
+            detections.pop('ring:entry', None)
+            detections.pop('ring:entry_rank', None)
+        if entry:
+            detection_key = 'ring:entry'
+            detections['ring:entry_rank'] = comp[0]
+            detections.pop(label, None)
     detections[detection_key] += 1
     item = result_common(comm, op, 'slow')
     item.update(group=label, window=int(window), t_base_ms=base, t_max_ms=tmax, t_min_ms=tmin,
@@ -506,6 +562,23 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
         kind, roots = ('S3', sorted(set(comp+comm_roots))) if comm_roots else ('undetermined', [])
     item.update(kind=kind, roots=roots, p=p, compute_roots=comp,
                 communication_roots=comm_roots, rate_metric=cfg.rate_metric, rate_scores=rates)
+    if label == 'ring' and kind == 'S2' and not all(states[r].get('wait_probe') for r in members):
+        # A low sampled rate can reflect queuing before any visible primitive.
+        # Preserve the candidate when only the entry-to-first-sample interval
+        # exceeds the slow threshold. Directional wait evidence is independent.
+        limit_ns = base * (1 + cfg.slow_threshold) * 1e6
+        unconfirmed = []
+        for rank in comm_roots:
+            state = states[rank]
+            first = state.get('first_progress_observed_mono_ns')
+            if (first is not None and first - state['start_mono_ns'] > limit_ns
+                    and 0 < state['mono_ns'] - first <= limit_ns):
+                unconfirmed.append(rank)
+        if unconfirmed:
+            item.update(kind='undetermined', roots=[], communication_roots=[], compute_roots=[],
+                        candidate_kind='S2', candidate_ranks=comm_roots,
+                        late_first_progress_ranks=unconfirmed,
+                        reason='the observed post-progress interval does not establish a communication delay')
     if entry_gap_ms is not None:
         item.update(method='same_host_tree_entry_gap', entry_gap_ms=entry_gap_ms)
     if p < 0 or p > 1:
@@ -531,6 +604,87 @@ def operation_profile(event):
     return op, count, datatype, algorithm, protocol, channels, reduction
 
 
+def carry_progress_sample(event, sample):
+    """Fold the last observed zero and any contradictory evidence into one rank record."""
+    if sample is None or sample.get('event') != 'snapshot':
+        return event
+    if event.get('event') not in ('snapshot', 'complete'):
+        return event
+    if event.get('start_mono_ns') != sample.get('start_mono_ns'):
+        return event
+    channels = sample.get('channels')
+    if (sample.get('_progress_seen') or sample.get('first_progress_observed_mono_ns') is not None
+            or not channels or len(channels) != sample.get('n_channels')
+            or any(c.get('send_count') != 0 or c.get('recv_count') != 0 for c in channels)):
+        return dict(event, _progress_seen=True)
+    return dict(event, _last_zero_ns=max(event.get('_last_zero_ns', 0), sample['mono_ns']))
+
+
+def quiet_prefix(states):
+    """Require positive completion counters and a late all-zero sample on every rank."""
+    for e in states.values():
+        zero = e.get('_last_zero_ns')
+        if (zero is None or e.get('_progress_seen') or e.get('wait_probe') or e.get('tree_wait_probe')
+                or e.get('first_progress_observed_mono_ns') is not None
+                or not e['start_mono_ns'] + e['duration_ns'] // 2 < zero < e['mono_ns']):
+            return False
+        channels = e.get('channels')
+        if (not channels or len(channels) != e.get('n_channels')
+                or not all(c.get('send_count', 0) > 0 and c.get('recv_count', 0) > 0 for c in channels)):
+            return False
+    return True
+
+
+def shared_prefix(left, right):
+    """Local intervals only. Overlap is not a causal edge or a start timestamp."""
+    if left.keys() != right.keys():
+        return None
+    overlap, finish_gap = [], []
+    for rank, prior in left.items():
+        current = right[rank]
+        start = max(prior['start_mono_ns'], current['start_mono_ns'])
+        stop = min(prior['_last_zero_ns'], current['_last_zero_ns'])
+        if stop - start <= max(prior['duration_ns'], current['duration_ns']) // 2:
+            return None
+        overlap.append(stop - start)
+        finish_gap.append(abs(current['mono_ns'] - prior['mono_ns']))
+    return min(overlap) / 1e6, max(finish_gap) / 1e6
+
+
+def overlapping_wait(comm, op, states, adjacent, base, profile, window, cfg):
+    if not adjacent:
+        return None
+    limit = base * (1 + cfg.slow_threshold)
+    durations = [s['duration_ns'] / 1e6 for s in states.values()]
+    if min(durations) <= limit or max(durations) - min(durations) >= cfg.alpha * (max(durations) - base):
+        return None
+    neighbor, overlap, gap = min(adjacent, key=lambda row: row[2])
+    if overlap <= limit or gap > limit:
+        return None
+    # Keep ambiguous bursts out of rank-local slow counters. Repetition of
+    # the same signature still raises a group-level performance incident.
+    count = profile.detections['overlapping_wait'] + 1
+    profile.detections['overlapping_wait'] = count
+    repeated = count >= cfg.repeats
+    item = result_common(comm, op, 'slow' if repeated else 'observation')
+    item.update(kind='undetermined' if repeated else 'overlapping_wait', roots=[],
+                evidence_scope='overlapping_zero_progress', adjacent_op=neighbor,
+                group='ring', window=int(window), detections=count, baseline='dynamic',
+                t_base_ms=base, t_max_ms=max(durations), t_min_ms=min(durations),
+                common_prefix_ms=overlap, max_finish_gap_ms=gap,
+                reason='adjacent operations overlap before visible progress on all ranks')
+    return item
+
+
+def finalize_ring_roots(item):
+    """Only report confirmed components after directional and mixed-fault voting."""
+    for field, kind in (('compute', 'S1'), ('communication', 'S2')):
+        key = field + '_roots'
+        if item['kind'] not in (kind, 'S3') and item.get(key):
+            item[field + '_candidates'] = item[key]
+            item[key] = []
+
+
 class SlowProfile:
     def __init__(self, cfg):
         self.skip = cfg.baseline_skip
@@ -544,6 +698,8 @@ class SlowProfile:
         self.tree_wait = {}
         self.admission = None
         self.ring_mixed = None
+        self.common_rank = None
+        self.uniform_run = None
 
     def observe(self, when, states, cfg, collect_fastest=False):
         if self.skip:
@@ -577,6 +733,7 @@ class SlowWindows:
         self.warmup_ops = cfg.slow_warmup_ops
         self.profiles = OrderedDict()
         self.previous_tree = None
+        self.previous_quiet = None
 
     def add(self, op, states, world, rank_hosts=None, snapshots=None, clocks=None):
         previous_ends = None
@@ -617,6 +774,16 @@ class SlowWindows:
             if profile.admission is None:
                 profile.admission = RankAdmission()
             admission = profile.admission.observe(op, states, source == 'dynamic')
+        adjacent = []
+        previous, self.previous_quiet = self.previous_quiet, None
+        if (key and key[0] == 'allreduce' and key[3] == 'ring'
+                and states[0].get('_last_zero_ns') is not None and quiet_prefix(states)):
+            if previous is not None and previous[0] == op - 1:
+                shared = shared_prefix(previous[1], states)
+                if shared is not None:
+                    adjacent.append((op - 1, *shared))
+                    previous[2].append((op, *shared))
+            self.previous_quiet = op, states, adjacent
         if key and source == 'initial':
             return
         phased_tree = tree_probe and cross_host and self.cfg.tree_cross_host_phases
@@ -655,6 +822,10 @@ class SlowWindows:
             if len(members) < 2:
                 continue
             durations = [states[r]['duration_ns'] for r in members]
+            if ring_probe and label == 'ring' and source == 'dynamic':
+                if profile.uniform_run is None:
+                    profile.uniform_run = UniformRingRun()
+                profile.uniform_run.add(states, op, self.window, base, self.cfg)
             if label == 'tree-mixed' and cross_host:
                 score = (tree_bounds.limits is not None, tree_bounds.confirmed_admission,
                          tree_bounds.tail_ns, -op)
@@ -668,15 +839,30 @@ class SlowWindows:
                 group_base = tree_base if label in ('tree-wait', 'tree-mixed') else base
                 if label in ('ring-mixed', 'ring-wait'):
                     group_base = ring_base
-                profile.winners[label] = score, op, states, members, channel, group_base, source, bounds, admission
+                vote = None
+                if (ring_probe and snapshots and label in ('ring', 'ring-mixed') and
+                        min(durations) > 4 * group_base * 1e6):
+                    vote = common_rank_vote(states, snapshots, rank_hosts or {}, clocks,
+                                            group_base, self.cfg.ring_wait_gap)
+                    if label == 'ring-mixed' and vote != admission.confirmed_rank:
+                        vote = None
+                profile.winners[label] = (score, op, states, members, channel, group_base,
+                                          source, bounds, admission, adjacent, vote)
 
     def decisions(self):
         for key, profile in sorted(self.profiles.items()):
-            for label, (_, op, states, members, channel, base, source, bounds, admission) in sorted(profile.winners.items()):
-                item = slow_decision(self.comm, op, states, label, self.window, members, channel,
-                                     base, source, profile.detections, self.cfg)
+            for label, data in sorted(profile.winners.items()):
+                _, op, states, members, channel, base, source, bounds, admission, adjacent, vote = data
+                item = None
+                if adjacent and label == 'ring' and source == 'dynamic':
+                    item = overlapping_wait(self.comm, op, states, adjacent, base, profile, self.window, self.cfg)
+                if item is None:
+                    item = slow_decision(self.comm, op, states, label, self.window, members, channel,
+                                         base, source, profile.detections, self.cfg)
                 if label in ('ring', 'ring-wait'):
                     item = profile.ring_wait.refine(item, states, op, self.window, bounds)
+                    if label == 'ring' and profile.uniform_run is not None:
+                        item = profile.uniform_run.refine(item, op, self.window, self.cfg.repeats)
                 elif label == 'ring-mixed' and item:
                     if profile.ring_mixed is None:
                         profile.ring_mixed = RankMixedWait(self.cfg.ring_wait_gap)
@@ -685,7 +871,13 @@ class SlowWindows:
                     if label not in profile.tree_wait:
                         profile.tree_wait[label] = TreeWaitAttribution(self.cfg.tree_wait_gap)
                     item = profile.tree_wait[label].refine(item, states, op, self.window, bounds)
+                if label in ('ring', 'ring-mixed') and (vote is not None or profile.common_rank):
+                    if profile.common_rank is None:
+                        profile.common_rank = CommonRankWait()
+                    item = profile.common_rank.refine(item, vote, op, self.window, self.cfg.repeats)
                 if item:
+                    if label in ('ring', 'ring-wait', 'ring-mixed'):
+                        finalize_ring_roots(item)
                     if key:
                         item['operation_profile'] = dict(zip(PROFILE_FIELDS, key))
                     yield key, label, states, item
@@ -707,6 +899,9 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
     history = defaultdict(list)
     rank_hosts = {}
     for e in events:
+        # Directional PP ordinals cannot advance a collective's rank frontier.
+        if e.get('native_p2p'):
+            continue
         history[e['rank']].append(e)
         if e['event'] == 'comm_init':
             rank_hosts[e['rank']] = e.get('host')
@@ -768,7 +963,12 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
         for r in {e['rank'] for e in records}:
             rr = [e for e in records if e['rank'] == r]
             done = [e for e in rr if e['event'] == 'complete']
-            states[r] = latest_by_rank(done or rr)[r]
+            state = latest_by_rank(done or rr)[r]
+            if done and cfg.baseline_scope == 'signature':
+                for sample in rr:
+                    if sample['event'] == 'snapshot':
+                        state = carry_progress_sample(state, sample)
+            states[r] = state
         measured = [e for e in states.values() if e['event'] in ('snapshot', 'complete')]
         is_barrier = bool(measured) and all(barrier(e) for e in measured)
         all_complete = len(states) == world and all(e['event'] == 'complete' for e in states.values())
@@ -804,6 +1004,11 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
                         reason='all-peer P2P progress is not a validated Ring or Tree diagnosis')
             output.append(item)
             continue
+        if blocked_by is None and not all_complete and not is_barrier:
+            disagreement = admission_mismatch(comm, op, states, world)
+            if disagreement:
+                output.append(disagreement)
+                continue
         if not measured or is_barrier:
             continue
         if all_complete and blocked_by is None:
@@ -835,8 +1040,15 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
         if unknown or advanced:
             hang.update(kind='undetermined', roots=[], unknown_ranks=unknown,
                         missing_trace_ranks=advanced, reason='missing telemetry cannot establish entry state')
+        elif len(missing) > 1:
+            # Absence in this domain alone cannot distinguish upstream waiters,
+            # lost telemetry and several independent failures. Keep all candidates.
+            hang.update(kind='undetermined', roots=[], candidate_kind='H1',
+                        candidate_ranks=missing, missing_ranks=missing, evidence_scope='local_absence',
+                        reason='multiple ranks lack entry evidence, upstream dependency unresolved')
         elif missing:
-            hang.update(kind='H1', roots=missing,
+            hang.update(kind='H1', roots=missing, missing_ranks=missing, evidence_scope='local_absence',
+                        provisional=True,
                         reason='last observed operation count is behind; stale logs/process death can look identical')
         elif len(states) != world:
             hang.update(kind='undetermined', roots=[], reason='incomplete rank evidence')
@@ -896,6 +1108,18 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
                             comparisons=comparisons, warnings=errors,
                             reason=('minimum send+recv counts; tied ranks are all candidates' if comparable
                                     else 'no comparable per-rank channel counts'))
+                if comparable:
+                    # A two-member Ring provides only one peer witness. A zero
+                    # counter cannot distinguish waiting for input from a stalled
+                    # primitive. A tie across the entire group is also uninformative.
+                    candidates = hang['roots']
+                    zero_pair = (world == 2 and any(
+                        c['scores'].get(rank) == 0 for c in comparisons for rank in candidates))
+                    if zero_pair or len(candidates) == world:
+                        hang.update(kind='undetermined', roots=[], candidate_kind='H3',
+                                    candidate_ranks=candidates, evidence_scope='progress_only',
+                                    reason=('two-rank zero progress has no independent witness of kernel start'
+                                            if zero_pair else 'identical progress does not isolate a rank'))
         hang['location_latency_ms'] = (time.perf_counter_ns() - locate_start) / 1e6
         output.append(hang)
 
@@ -1011,7 +1235,7 @@ def decision_config(p, args, flush_last_window=False):
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('paths', nargs='+', type=Path, help='JSONL files or directories (searched recursively)')
+    p.add_argument('paths', nargs='+', type=Path, help='JSONL, native .ccldbin or archived .ccldt files or directories')
     add_decision_arguments(p)
     p.add_argument('--flush-last-window', action='store_true', help='analyze incomplete last window (offline experiments)')
     p.add_argument('--follow', action='store_true', help='poll for complete new JSONL lines')
@@ -1024,12 +1248,20 @@ def main() -> int:
     emitted = set()
     reported_problems = set()
     while True:
-        files = sorted({f for path in args.paths for f in (path.rglob('*.jsonl') if path.is_dir() else [path])})
+        files = []
+        for path in args.paths:
+            if path.is_dir() and not (any(path.rglob('*.ccldt')) or any(path.rglob('*.ccldbin'))):
+                files.extend(path.rglob('*.jsonl'))
+            else:
+                files.append(path)
+        files = sorted(set(files))
         events, problems = load_records(files, allow_partial=args.follow)
         for problem in problems:
             if not args.follow or problem not in reported_problems:
                 print(problem, file=sys.stderr)
                 reported_problems.add(problem)
+        if problems and any(p.suffix in ('.ccldt', '.ccldbin') or p.is_dir() for p in files):
+            return 1  # never diagnose a subset after a corrupt archive
         markers = load_fault_markers(args.fault_events) if args.follow else []
         for item in analyze(events, cfg):
             if args.follow and sys.platform.startswith('linux') and item.get('category') in ('hang', 'slow'):

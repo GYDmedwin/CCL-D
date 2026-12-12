@@ -8,6 +8,7 @@ import multiprocessing
 import struct
 
 from .live import LiveAnalysis
+from .ccld_analyze import carry_progress_sample
 from ..tools.decode_async_wait import Event, RECORD_BYTES, WaitDecoder
 
 _stream_fields = struct.Struct('<Q48xI')
@@ -44,8 +45,13 @@ def _decode_coalesced(records, indices, keep_wait_snapshots=False):
             continue
         if kind == 'complete':
             earlier = pending.get(stream, {}).pop(key, ())
-            if earlier and keep_wait_snapshots and any(
-                    prev['event'] == 'snapshot' and (prev.get('wait_probe') is True or prev.get('tree_wait_probe') is True) for _, prev in earlier):
+            # PP pairing and plan-completion fences require both endpoints
+            # of the lifecycle, even when one pull contains an entire operation.
+            keep_entry = (event.get('native_p2p') or
+                          event.get('coverage') in ('completion_only', 'plan_completion_only'))
+            if earlier and (keep_entry or (keep_wait_snapshots and any(
+                    prev['event'] == 'snapshot' and (prev.get('wait_probe') is True or
+                    prev.get('tree_wait_probe') is True) for _, prev in earlier))):
                 updates.extend(earlier)
             elif earlier:
                 # The coordinator evaluates only after the whole batch. Keep
@@ -53,6 +59,8 @@ def _decode_coalesced(records, indices, keep_wait_snapshots=False):
                 # same operation creation order.
                 index = earlier[0][0]
                 for _, previous in earlier:
+                    if previous['event'] == 'snapshot':
+                        event = carry_progress_sample(event, previous)
                     folded[previous['event']] += 1
         elif kind != 'heartbeat':
             # Apply progress on its original side of any stream boundary.

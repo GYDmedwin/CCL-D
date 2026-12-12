@@ -1,7 +1,14 @@
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <sched.h>
+#include <pthread.h>
 #include "ccld.h"
 #include "ccld_alloc.h"
 #include "ccld_frame_pool.h"
 #include "ccld_log.h"
+#include "ccld_launch_fence.h"
+#include "ccld_pp_endpoint.h"
 #include "ccld_pending.h"
 #include "ccld_plan.h"
 #include "ccld_queue.h"
@@ -9,6 +16,7 @@
 #include "comm.h"
 #include "collectives.h"
 #include "debug.h"
+#include "msccl/msccl_lifecycle.h"
 #include "param.h"
 #include "rocmwrap.h"
 #include "utils.h"
@@ -17,6 +25,38 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#ifndef CCLD_WAKE_GATE_H
+#define CCLD_WAKE_GATE_H
+
+#include <atomic>
+#include <cstdint>
+
+// A live bit is a promise by the probe to rescan this communicator by its
+// existing nextPollNs, even if the previous poll retired every active slot.
+// The lower bits count avoided notifications for independent run receipts.
+class CcldWakeGate {
+  static constexpr uint64_t Armed = uint64_t{1} << 63;
+  std::atomic<uint64_t> state{0};
+
+ public:
+  void arm() { state.fetch_or(Armed, std::memory_order_release); }
+
+  // Only the probe disarms. Acquire pairs with every successful deferral
+  // before the following activeFrames load. A concurrent producer that loses
+  // the CAS follows the original wakeProbe path, including its generation.
+  void disarm() { state.fetch_and(~Armed, std::memory_order_acq_rel); }
+
+  bool defer() {
+    uint64_t old = state.load(std::memory_order_relaxed);
+    if (!(old & Armed) || old == UINT64_MAX) return false;
+    return state.compare_exchange_strong(old, old + 1, std::memory_order_acq_rel,
+                                         std::memory_order_relaxed);
+  }
+
+  uint64_t deferred() const { return state.load(std::memory_order_relaxed) & ~Armed; }
+};
+
+#endif
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -52,7 +92,49 @@ static_assert(CcldMaxFrames < UINT16_MAX, "plan slot handles must fit");
 
 using CcldWriteValue32 = hipError_t (*)(hipStream_t, void*, uint32_t, unsigned int);
 
+
+// The experiment launcher passes a CPU from this rank's original Slurm mask.
+// Only the calling diagnostic thread changes its affinity.
+static void ccldPlaceWorker(const char* role) {
+  const char* text = std::getenv("CCLD_PERCENT_WORKER_CPU");
+  if (!text || !*text) return;
+  char* end = nullptr;
+  errno = 0;
+  const long requested = std::strtol(text, &end, 10);
+  if (errno || *end || requested < 0 || requested >= CPU_SETSIZE) {
+    std::fprintf(stderr, "CCLD worker placement role=%s invalid_cpu\n", role);
+    return;
+  }
+  cpu_set_t wanted, actual;
+  CPU_ZERO(&wanted);
+  CPU_SET(requested, &wanted);
+  const int set_result = pthread_setaffinity_np(pthread_self(), sizeof(wanted), &wanted);
+  CPU_ZERO(&actual);
+  const int read_result = pthread_getaffinity_np(pthread_self(), sizeof(actual), &actual);
+  const bool verified = !set_result && !read_result && CPU_COUNT(&actual) == 1 && CPU_ISSET(requested, &actual);
+  std::fprintf(stderr, "CCLD worker placement role=%s cpu=%ld verified=%d\n", role, requested, int(verified));
+}
+
+struct CcldPpJournal {
+  explicit CcldPpJournal(int peers) : ordinals(peers) {}
+  ~CcldPpJournal() {
+    for (auto& batch : batches) if (batch.event) (void)hipEventDestroy(batch.event);
+  }
+  struct Batch {
+    std::array<CcldPpEndpoint, 32> endpoints{};
+    hipEvent_t event = nullptr;
+    unsigned count = 0;
+    bool submitted = false;
+  };
+  std::array<Batch, 32> batches{};
+  std::vector<std::array<uint64_t, 2>> ordinals;
+  uint64_t sequence = 0;
+  std::atomic<unsigned> inFlight{0};
+  std::mutex mutex;
+};
+
 struct CcldState : public CcldCacheAligned {
+  std::unique_ptr<CcldPpJournal> pp;
   explicit CcldState(size_t pendingSlots) : pending(pendingSlots) {}
 
   CcldWriteValue32 writeValue32 = nullptr;
@@ -143,17 +225,26 @@ struct CcldState : public CcldCacheAligned {
   };
   using FramePool = CcldFramePool<Segment, CcldMaxSegments>;
   FramePool pool;
+  bool fuseLaunchEvent = false;
+  CcldLaunchFence<hipEvent_t> launchFence;
+  hipEvent_t spareLaunchEvent = nullptr;
+  std::atomic<uint64_t> fusedLaunchEvents{0}, extraCompletionEvents{0};
+  ~CcldState() {
+    if (spareLaunchEvent) hipEventDestroy(spareLaunchEvent);
+  }
   // Unpublished segment metadata and whichever resources are prepared at
   // communicator initialization. Growth completes the remaining resources.
   std::array<std::unique_ptr<Segment>, CcldMaxSegments> prepared;
   size_t preparedFrameBytes = 0, preparedWaitBytes = 0;
-  std::atomic<unsigned> activeFrames{0};
+  // Group writes by the submitting thread, away from per-poll scheduling.
+  alignas(64) std::atomic<unsigned> activeFrames{0};
+  std::atomic<uint64_t> clockedFirst{0};
   std::atomic<unsigned> peakFrames{0}, growthRequest{0};
   std::atomic<unsigned> asyncGrowths{0}, syncGrowths{0};
   std::atomic<bool> growthFailed{false};
   std::mutex segmentMu;
   bool expandable() const { return maxFrames > initialFrames; }
-  std::atomic<uint64_t> logDrops{0}, lastDroppedSeq{0};
+  alignas(64) std::atomic<uint64_t> logDrops{0}, lastDroppedSeq{0};
   std::atomic<int> callbacksOutstanding{0};
   // Registry flags are guarded by their respective worker mutex.
   bool probeStop = false, probeDone = false, deviceFailed = false;
@@ -161,7 +252,10 @@ struct CcldState : public CcldCacheAligned {
   bool writerStop = false, writerDone = false, ioFailed = false;
   uint64_t writerGeneration = 0, lostThrough = 0;
   CcldLogEvent registration{};
-  uint64_t nextPollNs = 0, lastHeartbeatNs = 0;
+  alignas(64) uint64_t nextPollNs = 0, lastHeartbeatNs = 0;
+  bool coalesceProbeWake = false;
+  bool clockedProbe = false;
+  CcldWakeGate wakeGate;
   std::unique_ptr<CcldQueue<CcldLogEvent>> logQueue;
   std::unique_ptr<CcldQueue<CcldEnteredSlim>> enteredQueue;
   size_t queueSlots = 0;
@@ -334,9 +428,16 @@ static bool ccldGrowFramePool(CcldState* state, unsigned expected, bool synchron
 
 static uint64_t ccldNow() { return clockNano(); }
 
-static CcldLogEvent ccldLogBase(CcldState* state, CcldLogType type,
-                                uint64_t seq, uint64_t now) {
-  CcldLogEvent event{};
+// Only use on a just-cleared wire record. The untouched suffix stays zero.
+template<size_t N>
+static inline void ccldWireText(char (&dst)[N], const char* src) {
+  static_assert(N > 0, "wire field must fit a terminator");
+  if (src) for (size_t i = 0; i < N - 1 && src[i]; ++i) dst[i] = src[i];
+}
+
+static inline void ccldInitRecord(CcldLogEvent& event, CcldState* state,
+                                  CcldLogType type, uint64_t seq, uint64_t now) {
+  event = CcldLogEvent{};
   event.magic = 0x444c4343u;
   event.version = 1;
   event.type = type;
@@ -345,7 +446,13 @@ static CcldLogEvent ccldLogBase(CcldState* state, CcldLogType type,
   event.nowNs = now;
   event.rank = state->rank;
   event.nranks = state->nranks;
-  snprintf(event.host, sizeof(event.host), "%s", state->host);
+  ccldWireText(event.host, state->host);
+}
+
+static CcldLogEvent ccldLogBase(CcldState* state, CcldLogType type,
+                                uint64_t seq, uint64_t now) {
+  CcldLogEvent event;
+  ccldInitRecord(event, state, type, seq, now);
   return event;
 }
 
@@ -385,20 +492,21 @@ static void ccldWriteEntered(CcldState* state, const CcldEnteredSlim& slim) {
   state->logDrops.fetch_add(1, std::memory_order_release);
 }
 
-static CcldLogEvent ccldExpandEntered(CcldState* state, const CcldEnteredSlim& slim) {
-  CcldLogEvent event = ccldLogBase(state, CcldLogEntered, slim.seq, slim.nowNs);
+static void ccldExpandEntered(CcldState* state, const CcldEnteredSlim& slim, CcldLogEvent& event) {
+  ccldInitRecord(event, state, CcldLogEntered, slim.seq, slim.nowNs);
   event.count = slim.count;
   event.bytes = slim.bytes;
   ccldLogReduction(event, slim.reduction);
   if (slim.root >= 0) ccldLogCompletionOnly(event, slim.root);
-  snprintf(event.op, sizeof(event.op), "%s", ncclFuncToString(static_cast<ncclFunc_t>(slim.op)));
-  snprintf(event.datatype, sizeof(event.datatype), "%s", ncclDatatypeToString(static_cast<ncclDataType_t>(slim.datatype)));
-  return event;
+  ccldWireText(event.op, ncclFuncToString(static_cast<ncclFunc_t>(slim.op)));
+  ccldWireText(event.datatype, ncclDatatypeToString(static_cast<ncclDataType_t>(slim.datatype)));
 }
 
 static size_t ccldReadBatch(CcldState* state, CcldLogEvent* batch, size_t capacity) {
   size_t count = 0;
-  const uint64_t drops = state->logDrops.exchange(0, std::memory_order_acq_rel);
+  const uint64_t drops = (!state->writerStop &&
+                          state->logDrops.load(std::memory_order_acquire) == 0)
+      ? 0 : state->logDrops.exchange(0, std::memory_order_acq_rel);
   if (drops != 0) {
     batch[count] = ccldLogBase(state, CcldLogDropped,
                                state->lastDroppedSeq.load(std::memory_order_relaxed), ccldNow());
@@ -411,7 +519,7 @@ static size_t ccldReadBatch(CcldState* state, CcldLogEvent* batch, size_t capaci
     const CcldEnteredSlim* entered = state->enteredQueue->peek();
     if (entered && (!event || entered->seq <= event->seq)) {
       CcldEnteredSlim slim{};
-      if (state->enteredQueue->pop(slim)) batch[count++] = ccldExpandEntered(state, slim);
+      if (state->enteredQueue->pop(slim)) ccldExpandEntered(state, slim, batch[count++]);
     } else {
       size_t ready = state->logQueue->popBatch(batch + count, capacity - count);
       if (!ready) break;
@@ -459,7 +567,7 @@ static size_t ccldEmitPart(CcldState* state, CcldState::Slot& slot, CcldLogType 
   const CcldWaitChannel* ring = slot.ringWait;
   CcldLogEvent* wait = (tree || ring) ? records : nullptr;
   CcldLogEvent& event = records[wait != nullptr];
-  event = ccldLogBase(state, type, slot.seq, now);
+  ccldInitRecord(event, state, type, slot.seq, now);
   if (parts > 1) {
     event.version = CCLD_FRAGMENT_VERSION;
     event.reserved = (parts << 16) | (part << 8) | type;
@@ -474,16 +582,16 @@ static size_t ccldEmitPart(CcldState* state, CcldState::Slot& slot, CcldLogType 
   const unsigned offset = part * CCLD_RECORD_CHANNELS;
   const unsigned channels = slot.channelHi - slot.channelLo + 1;
   event.nChannels = std::min(CCLD_RECORD_CHANNELS, channels - offset);
-  snprintf(event.op, sizeof(event.op), "%s", slot.op ? slot.op : "");
-  snprintf(event.algorithm, sizeof(event.algorithm), "%s", slot.algorithm ? slot.algorithm : "");
-  snprintf(event.protocol, sizeof(event.protocol), "%s", slot.protocol ? slot.protocol : "");
-  snprintf(event.datatype, sizeof(event.datatype), "%s", slot.datatype ? slot.datatype : "");
+  ccldWireText(event.op, slot.op);
+  ccldWireText(event.algorithm, slot.algorithm);
+  ccldWireText(event.protocol, slot.protocol);
+  ccldWireText(event.datatype, slot.datatype);
   if (wait != nullptr) {
-    *wait = ccldLogBase(state, tree ? CcldLogTreeWait : CcldLogRingWait, slot.seq, now);
+    ccldInitRecord(*wait, state, tree ? CcldLogTreeWait : CcldLogRingWait, slot.seq, now);
     wait->version = event.version;
     wait->reserved = parts > 1 ? event.reserved : type;
     wait->nChannels = event.nChannels;
-    snprintf(event.reason, sizeof(event.reason), "%s", tree ? "tree_wait_v1" : "ring_wait_v1");
+    ccldWireText(event.reason, tree ? "tree_wait_v1" : "ring_wait_v1");
   }
   for (unsigned i = 0; i < event.nChannels; ++i) {
     const unsigned channel = slot.channelLo + offset + i;
@@ -527,7 +635,10 @@ static void ccldEmitWide(CcldState* state, CcldState::Slot& slot, CcldLogType ty
   ccldWrite(state, records, count);
 }
 
+extern "C" __attribute__((weak, visibility("default"))) void ccldPassiveDiscard(uint64_t, uint64_t);
+extern "C" __attribute__((weak, visibility("default"))) void ccldPassiveComplete(uint64_t, uint64_t);
 static void ccldEmit(CcldState* state, CcldState::Slot& slot, bool complete, uint64_t now) {
+  if (complete && ccldPassiveComplete) ccldPassiveComplete(state->commHash, slot.seq);
   const auto type = complete ? CcldLogComplete : CcldLogSnapshot;
   const unsigned channels = slot.channelHi - slot.channelLo + 1;
   const unsigned parts = (channels + CCLD_RECORD_CHANNELS - 1) / CCLD_RECORD_CHANNELS;
@@ -607,8 +718,10 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
     if (!completionOnly) {
       ccldEmit(state, slot, true, endNs);
     } else if (state->abortFlag && __atomic_load_n(state->abortFlag, __ATOMIC_ACQUIRE)) {
+      if (ccldPassiveDiscard) ccldPassiveDiscard(state->commHash, slot.seq);
       ccldDropped(state, slot.seq, "completion_only_aborted");
     } else {
+      if (ccldPassiveComplete) ccldPassiveComplete(state->commHash, slot.seq);
       CcldLogEvent event = ccldLogBase(state, CcldLogComplete, slot.seq, endNs);
       event.startNs = slot.startNs;
       event.count = slot.count;
@@ -621,6 +734,8 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
     }
     ccldResetCompletedSlot(segment, local, slot);
     state->activeFrames.fetch_sub(1, std::memory_order_release);
+    if (state->fuseLaunchEvent)
+      state->launchFence.complete(slot.completionEvent, state->spareLaunchEvent);
     slot.phase.store(0, std::memory_order_release);
     segment.available.retire(local);
   } else if (!completionOnly && (finishing || (now >= slot.lastDumpNs &&
@@ -629,7 +744,10 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
   }
 }
 
+#include "ccld_pp_endpoint.inc"
+
 static void ccldPoll(CcldState* state, int& currentDevice, uint64_t now, bool finishing) {
+  ccldPpPoll(state, currentDevice, now, finishing);
   const unsigned visible = state->pool.segments();
   for (unsigned i = 0; i < visible; ++i) {
     auto& segment = state->pool.at(i);
@@ -706,7 +824,9 @@ class CcldProcessWorkers {
 
   void probeLoop() {
     (void)pthread_setname_np(pthread_self(), "ccld-probe");
+    ccldPlaceWorker("probe");
     int currentDevice = -1;
+    uint64_t commonNext = 0;
     while (true) {
       std::unique_lock<std::mutex> wakeLock(probeWakeMu);
       const uint64_t generation = probeGeneration;
@@ -716,6 +836,10 @@ class CcldProcessWorkers {
       {
         std::lock_guard<std::mutex> lock(probeMu);
         if (stopProbe) return;
+        // Registry lock covers attach/detach. Timer survives a drained pool.
+        const uint64_t scan = ccldNow();
+        const bool due = scan >= commonNext;
+        uint64_t commonPeriod = UINT64_MAX;
         for (auto it = probes.begin(); it != probes.end();) {
           CcldState* state = *it;
           uint64_t now = ccldNow();
@@ -730,16 +854,25 @@ class CcldProcessWorkers {
             probeRetiredCv.notify_all();
             continue;
           }
-          if (now >= state->nextPollNs && state->activeFrames.load(std::memory_order_acquire) != 0) {
+          if (state->coalesceProbeWake && state->nextPollNs && now >= state->nextPollNs)
+            state->wakeGate.disarm();
+          if (state->clockedProbe)
+            commonPeriod = std::min(commonPeriod, state->pollUs * uint64_t{1000});
+          if ((state->clockedProbe ? due : now >= state->nextPollNs) &&
+              (state->activeFrames.load(std::memory_order_acquire) != 0 || ccldPpBusy(state))) {
             if (state->expandable()) requestGrowth(state);
             ccldPoll(state, currentDevice, now, false);
             if (state->probeRuntimeUnloaded) {
               retireProbe();
               return;
             }
-            state->nextPollNs = ccldNow() + state->pollUs * 1000;
+            if (!state->clockedProbe) state->nextPollNs = ccldNow() + state->pollUs * 1000;
+            if (state->coalesceProbeWake) state->wakeGate.arm();
           }
-          if (state->activeFrames.load(std::memory_order_acquire) != 0) {
+          // Honor the original earliest possible poll time after an idle
+          // transition. At most one timer fires after an isolated final poll.
+          if (!state->clockedProbe && ((state->coalesceProbeWake && now < state->nextPollNs) ||
+              (state->activeFrames.load(std::memory_order_acquire) != 0 || ccldPpBusy(state)))) {
             deadline = std::min(deadline, state->nextPollNs);
           }
           // RCCL also uses the dump period for fine Tree snapshots.
@@ -754,6 +887,17 @@ class CcldProcessWorkers {
           deadline = std::min(deadline, state->lastHeartbeatNs + heartbeatNs);
           ++it;
         }
+        if (commonPeriod != UINT64_MAX) {
+          // Registry changes may shorten deadlines. Skip missed ticks.
+          if (due) {
+            commonNext = scan + commonPeriod;
+            const uint64_t end = ccldNow();
+            if (commonNext <= end) commonNext = end + commonPeriod;
+          } else {
+            commonNext = std::min(commonNext, scan + commonPeriod);
+          }
+          deadline = std::min(deadline, commonNext);
+        } else commonNext = 0;
       }
 
       // A transition during the scan changes the generation. A transition
@@ -804,6 +948,7 @@ class CcldProcessWorkers {
 
   void writerLoop() {
     (void)pthread_setname_np(pthread_self(), "ccld-writer");
+    ccldPlaceWorker("writer");
     constexpr size_t perComm = 16, maxBatch = 64;
     CcldLogEvent mixed[maxBatch], file[perComm];
     while (true) {
@@ -1028,14 +1173,37 @@ void ccldInit(struct ncclComm* comm) {
   state->nranks = comm->nRanks;
   state->device = comm->cudaDev;
   state->abortFlag = comm->abortFlag;
+  if (ccldEnvNumber("NCCL_CCLD_P2P_ENABLE", 0, 0, 1) == 1) {
+    try {
+      state->pp.reset(new CcldPpJournal(comm->nRanks));
+    } catch (const std::bad_alloc&) {
+      WARN("CCL-D rank %d could not allocate the P2P journal", state->rank);
+    }
+  }
   gethostname(state->host, sizeof(state->host) - 1);
   state->pollUs = ccldEnvNumber("NCCL_CCLD_POLL_US", 200, 20, 1000000);
+  state->clockedProbe = ccldEnvNumber("NCCL_CCLD_COMMON_PROBE", 0, 0, 1) == 1;
+  state->coalesceProbeWake = !state->clockedProbe && ccldEnvNumber("NCCL_CCLD_COALESCE_WAKE", 0, 0, 1) == 1;
   state->dumpNs = ccldEnvNumber("NCCL_CCLD_DUMP_MS", 1000, 1, 60000) * 1000000ull;
   state->treeDumpNs = ccldEnvNumber("NCCL_CCLD_TREE_SNAPSHOT_MS", state->dumpNs / 1000000ull, 1, 60000) * 1000000ull;
   const char* completion = ncclGetEnv("NCCL_CCLD_COMPLETION");
   state->useEvent = completion == nullptr || strcmp(completion, "hostfunc") != 0;
-  if (state->useEvent && ((completion && !strcmp(completion, "stream_memop")) ||
-                         ccldEnvNumber("NCCL_CCLD_STREAM_MEMOP", 0, 0, 1) == 1)) {
+  const bool markerRequested =
+      state->useEvent && ((completion && !strcmp(completion, "stream_memop")) ||
+                          ccldEnvNumber("NCCL_CCLD_STREAM_MEMOP", 0, 0, 1) == 1);
+  const bool fuseRequested = ccldEnvNumber("NCCL_CCLD_FUSED_END_EVENT", 0, 0, 1) == 1;
+  // MSCCL also waits on and records comm->doneEvent outside these launch paths.
+  state->fuseLaunchEvent = fuseRequested && state->useEvent && !markerRequested && !mscclEnabled();
+  if (state->fuseLaunchEvent) {
+    hipEvent_t spare = nullptr;
+    if (hipEventCreateWithFlags(&spare, hipEventDisableTiming) == hipSuccess)
+      state->spareLaunchEvent = spare;
+    else
+      state->fuseLaunchEvent = false;
+  }
+  if (fuseRequested && !state->fuseLaunchEvent)
+    INFO(NCCL_INIT, "CCL-D rank %d retains original completion mode (fusion unavailable)", state->rank);
+  if (markerRequested) {
     state->writeValue32 = reinterpret_cast<CcldWriteValue32>(dlsym(RTLD_DEFAULT, "hipStreamWriteValue32"));
     if (!state->writeValue32)
       INFO(NCCL_INIT, "CCL-D rank %d stream memop unavailable, using event completion", state->rank);
@@ -1171,10 +1339,20 @@ void ccldFree(struct ncclComm* comm) {
   CcldState* state = ccldState(comm);
   if (state == nullptr) return;
   ccldProcessWorkers().detach(state);
+  if (state->fuseLaunchEvent) {
+    INFO(NCCL_INIT, "CCL-D fused launch comm=%016" PRIx64 " rank=%d fused=%" PRIu64 " extra=%" PRIu64,
+         state->commHash, state->rank, state->fusedLaunchEvents.load(), state->extraCompletionEvents.load());
+  }
   bool active = state->callbacksOutstanding.load(std::memory_order_acquire) != 0;
   const unsigned visible = state->pool.segments();
   for (unsigned i = 0; i < visible; ++i)
     state->pool.at(i).available.forEachClaimed([&](unsigned) { active = true; });
+  if (state->clockedProbe)
+    INFO(NCCL_INIT, "CCL-D probe clock comm=%016" PRIx64 " rank=%d deferred=%" PRIu64,
+         state->commHash, state->rank, state->clockedFirst.load());
+  if (state->coalesceProbeWake)
+    INFO(NCCL_INIT, "CCL-D probe rearm comm=%016" PRIx64 " rank=%d deferred=%" PRIu64,
+         state->commHash, state->rank, state->wakeGate.deferred());
   comm->ccldState = nullptr;
   if (state->output != nullptr) {
     fclose(state->output);
@@ -1187,12 +1365,18 @@ void ccldFree(struct ncclComm* comm) {
   delete state;
 }
 
+
+#include "ccld_pp_submit.inc"
+
+// Optional passive observer, provided only by the explicitly preloaded training sidecar.
+extern "C" __attribute__((weak, visibility("default"))) void
+ccldPassiveEnter(uint64_t, uint64_t, int, int, uintptr_t, int);
 uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info) {
   CcldState* state = ccldState(comm);
   if (state == nullptr || info == nullptr) return 0;
   bool valid = false;
   const uint64_t seq = state->sequence.next(&valid);
-  if (!valid) return seq;
+  if (!valid) { if (ccldPassiveEnter) ccldPassiveEnter(comm->commHash, seq, comm->rank, comm->cudaDev, reinterpret_cast<uintptr_t>(info->stream), 0); return seq; }
   uint64_t bytes = static_cast<uint64_t>(info->count) * static_cast<uint64_t>(ncclTypeSize(info->datatype));
   if (info->coll == ncclFuncAllGather || info->coll == ncclFuncReduceScatter) {
     bytes *= static_cast<uint64_t>(comm->nRanks);
@@ -1204,15 +1388,18 @@ uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info) {
        info->coll == ncclFuncReduce) && info->op >= ncclSum && info->op < ncclNumOps)
     start.builtinReduction = static_cast<uint32_t>(info->op) + 1;
   if (!state->pending.publish(seq, start)) {
+    if (ccldPassiveEnter) ccldPassiveEnter(comm->commHash, seq, comm->rank, comm->cudaDev, reinterpret_cast<uintptr_t>(info->stream), 0);
     ccldDropped(state, seq, "pending_ring_full_or_counter_wrap");
     return seq;
   }
+  if (ccldPassiveEnter) ccldPassiveEnter(comm->commHash, seq, comm->rank, comm->cudaDev, reinterpret_cast<uintptr_t>(info->stream), 1);
   ccldWriteEntered(state, CcldEnteredSlim{seq, start.ns, start.count, start.bytes,
       static_cast<uint32_t>(info->coll), static_cast<uint32_t>(info->datatype), start.builtinReduction, start.root});
   return seq;
 }
 
 void ccldDiscardGroupedTask(struct ncclComm* comm, uint64_t seq) {
+  if (ccldPassiveDiscard) ccldPassiveDiscard(comm->commHash, seq);
   CcldState* state = ccldState(comm);
   if (state != nullptr && state->pending.forget(seq)) {
     ccldDropped(state, seq, "multiple_collectives");
@@ -1374,13 +1561,50 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
         ? state->countMode : static_cast<uint8_t>(CcldCountLegacy);
   }
   plan->ccldSlotPlus1 = static_cast<uint16_t>(claim.slot() + 1);
-  if (previous == 0) ccldProcessWorkers().wakeProbe();
+  if (previous == 0) {
+    if (state->clockedProbe) state->clockedFirst.fetch_add(1, std::memory_order_relaxed);
+    else if (!(state->coalesceProbeWake && state->wakeGate.defer())) ccldProcessWorkers().wakeProbe();
+  }
+}
+
+extern "C" __attribute__((weak, visibility("default"))) hipError_t
+ccldPassiveRecordPrivateCompletionEvent(hipEvent_t, hipStream_t);
+
+hipEvent_t ccldGetKernelEndEvent(struct ncclComm* comm, struct ncclKernelPlan* plan) {
+  CcldState* state = ccldState(comm);
+  if (!state->fuseLaunchEvent || plan->ccldSlotPlus1 == 0) return comm->doneEvent;
+  const auto claim = state->pool.locate(plan->ccldSlotPlus1 - 1, state->pool.segments());
+  return claim.segment->slots[claim.local].completionEvent;
+}
+
+void ccldCommitKernelEndEvent(struct ncclComm* comm, struct ncclKernelPlan* plan, hipEvent_t ending) {
+  CcldState* state = ccldState(comm);
+  if (!state->fuseLaunchEvent) return;
+  if (ending == comm->doneEvent) {
+    state->launchFence.set(nullptr);
+    return;
+  }
+  const auto claim = state->pool.locate(plan->ccldSlotPlus1 - 1, state->pool.segments());
+  // Publish the fence before making this event eligible for polling.
+  state->launchFence.set(ending);
+  state->fusedLaunchEvents.fetch_add(1, std::memory_order_relaxed);
+  claim.segment->slots[claim.local].eventRecorded.store(true, std::memory_order_release);
+}
+
+hipError_t ccldWaitPreviousKernelEnd(struct ncclComm* comm, hipStream_t stream) {
+  CcldState* state = ccldState(comm);
+  if (!state->fuseLaunchEvent) return hipStreamWaitEvent(stream, comm->doneEvent, 0);
+  return state->launchFence.wait([&](hipEvent_t previous) {
+    const hipEvent_t ending = previous ? previous : comm->doneEvent;
+    return hipStreamWaitEvent(stream, ending, 0);
+  });
 }
 
 void ccldCallbackEnqueue(struct ncclComm* comm, struct ncclKernelPlan* plan,
-                         cudaStream_t stream) {
+                         hipStream_t stream) {
   CcldState* state = ccldState(comm);
   if (state == nullptr || plan == nullptr || plan->ccldSlotPlus1 == 0) return;
+  if (state->fuseLaunchEvent) state->extraCompletionEvents.fetch_add(1, std::memory_order_relaxed);
   const auto claim = state->pool.locate(plan->ccldSlotPlus1 - 1, state->pool.segments());
   CcldState::Slot& slot = claim.segment->slots[claim.local];
   if (state->useEvent) {
@@ -1395,7 +1619,9 @@ void ccldCallbackEnqueue(struct ncclComm* comm, struct ncclKernelPlan* plan,
         INFO(NCCL_INIT, "CCL-D rank %d stream memop rejected (%s), using event completion",
              state->rank, hipGetErrorString(result));
     }
-    hipError_t error = hipEventRecord(slot.completionEvent, stream);
+    hipError_t error = ccldPassiveRecordPrivateCompletionEvent
+        ? ccldPassiveRecordPrivateCompletionEvent(slot.completionEvent, stream)
+        : hipEventRecord(slot.completionEvent, stream);
     if (error == hipSuccess) {
       slot.eventRecorded.store(true, std::memory_order_release);
     } else {
