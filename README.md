@@ -122,6 +122,88 @@ to one AllReduce. The shared scorer checks the first reported root, telemetry
 coverage, and primary alerts during the healthy steps. See
 `smoke-report.json`, `score.json`, and the per-process logs in the run directory.
 
+## Offline traces on the node agent
+
+Set `CCLD_TRACE_DIR` **on each agent** to a new, private directory for this run
+and node. With this variable unset the existing live-only path is unchanged.
+Use one Linux trainer process per rank. The agent groups all communicators of
+the same peer PID and process start time into one local slot. Slot numbers are
+local file indices. Use the communicator mapping to resolve a world rank.
+
+| `CCLD_TRACE_STORAGE_MODE` | What survives | Disk budget |
+| --- | --- | --- |
+| `ring` (default when tracing) | Native records in four rotating segments, plus separate frozen snapshots | At most `CCLD_TRACE_RING_MB` MiB per active trainer, default 64. Snapshots require additional space. |
+| `compact` | A 52-byte admission and a 12-byte completion for eligible short operations, preserving order and nanosecond times. PP, waits, snapshots, losses, unsupported formats, unmatched and slow work retain the native payload. | Grows with training length. Compressed by default. |
+| `full` | Every 2,088-byte native record in order, including all channel counters | Grows with training length. Compressed by default. |
+
+Use the node socket in the training instructions below. **Unset
+`NCCL_CCLD_OUT_DIR` on trainers** to avoid a second, unbounded native file.
+Before starting the agents and observer, choose a fresh marker path in the
+private shared run directory. Keep the agent running until the launcher exits.
+
+```sh
+# On all participants, in addition to the socket and job settings below
+unset NCCL_CCLD_OUT_DIR
+export CCLD_TRACE_TRIGGER="$RUN/trace.trigger"
+
+# On each node agent, before starting ccld.tools.live_transport
+export CCLD_TRACE_DIR="$RUN/traces/node-${NODE_INDEX:?}"
+export CCLD_TRACE_STORAGE_MODE=ring
+export CCLD_TRACE_RING_MB=64
+export CCLD_TRACE_TIMEOUT_MS=10000
+export CCLD_TRACE_SLOW_MS=160
+export CCLD_TRACE_COMPRESSION=auto
+
+# On the launch host, wrap the actual launcher command
+python3 -m ccld.tools.trace_agent run -- torchrun --nproc-per-node=8 train.py
+```
+
+Live analyzer diagnoses and Path-Vector notices signal the shared marker.
+The wrapper signals a nonzero launcher exit and preserves the exit code.
+An agent also reacts locally to dropped telemetry, stream loss, outstanding
+work at shutdown and an operation crossing the configured timeout, including
+when no further messages arrive. The storage timeout is independent of the
+online classifier. Nearby timeout notices can share a snapshot. On normal
+shutdown send SIGTERM to the agent after all rank streams drain. A killed
+agent cannot seal a snapshot. Only consume a snapshot with a `SEALED` marker.
+Choose a snapshot retention policy for the deployment. A full archive requires
+no extra snapshot copy.
+
+The compact writer examines bounded batches. It retains the pending records
+(up to 1,024 per process) and 250 ms of subsequent raw events on a trigger.
+A pair that crosses a batch boundary stays raw. Already summarized events
+have `trace_detail=summary` and no channel samples. Use `full` for arbitrary
+retrospective channel queries. The duration threshold controls eligibility,
+independently of timeout detection. For compact and full, `auto` uses the
+Python `zstandard` package when available and otherwise uses zlib. Select
+`zstd`, `zlib` or `none` explicitly for a fixed profile. Reading zstd blocks
+requires a compatible zstandard package. Each block carries a size and CRC.
+The bounded writer queue applies backpressure if storage cannot keep up.
+
+### Read a closed trace
+
+```sh
+# Stream JSONL into a separate directory, or analyze the archive directly
+python3 -m ccld.tools.decode_ccld_binary "$RUN/traces" "$RUN/decoded"
+python3 -m ccld.analyzer.ccld_analyze "$RUN/traces"
+
+# Optional conversion of an existing native stream from a single trainer
+CCLD_TRACE_STORAGE_MODE=full python3 -m ccld.tools.trace_agent pack input.ccldbin new-trace
+```
+
+The readers select active segments by default. To inspect a frozen window,
+point to one sealed snapshot directory per node. Keep the originals separate
+from converted files. Use closed archives for these commands. Live follow
+continues to use the original growing streams. A rolled window may be missing
+registration, earlier admissions or the beginning of a fragmented event.
+A partial window cannot establish whole-run coverage.
+
+The collective analyzer excludes directional PP ordinals from its collective
+frontier. The [R3 replay and storage report](experiments/dense-r3-20261212/STORAGE.md)
+explains the independent PP pairing, DP phase samples and additional inputs
+for the 96-rank diagnostic regression. The historical step-time measurements
+precede this optional storage sink.
+
 ## Connect a training job
 
 Run an agent on each training node and place the observer on a CPU host that

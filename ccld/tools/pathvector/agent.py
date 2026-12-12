@@ -671,6 +671,9 @@ class Agent:
                 self.alerts.append(row)
             else:
                 self.counters["alert_queue_overflow"] += 1
+            if os.getenv('CCLD_TRACE_TRIGGER'):
+                from ccld.tools.trace_agent import notify
+                notify('observer')
             notice = self.notice_journal.publish(row)
             scope = notice["scope"]
             watch = scope in {"collective_stall", "wait_edge", "observed_wait_cycle"}

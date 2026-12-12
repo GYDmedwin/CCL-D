@@ -58,6 +58,7 @@ class NodeBuffer:
         self.end = 0
         self.failed = 0
         self.active = 0
+        self.trace = None
         self.heartbeat = None
         self.compact_encoder = None
         self.pathvector = None
@@ -76,6 +77,8 @@ class NodeBuffer:
         self.native_active = 0
 
     def append(self, raw):
+        if self.trace is not None:
+            self.trace.append(raw)
         if self.pathvector is not None and not self.pathvector.offer(raw):
             return
         self.records[self.end % len(self.records)] = raw
@@ -116,6 +119,8 @@ class NodeBuffer:
         return True
 
     def bind_rank(self, process, identity):
+        if self.trace is not None:
+            self.trace.bind(process, identity)
         self.process_streams[process][identity] += 1
         self.binding_since[process][identity[:2]] = time.monotonic_ns()
 
@@ -528,8 +533,13 @@ async def serve(path, bind, port, capacity, token, compress=True, *, scope=False
             timeout_ms=int(os.environ.get('CCLD_PV_TIMEOUT_MS', 150)))
     for signum in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(signum, stop.set)
-    local = await asyncio.start_unix_server(lambda r, w: receive_rank(r, w, node), str(path), backlog=256)
+    local = await asyncio.start_unix_server(lambda r, w: receive_rank(r, w, node), str(path), backlog=256,
+                                            start_serving=False)
     try:
+        if directory := os.environ.get('CCLD_TRACE_DIR'):
+            from .trace_agent import TraceSink
+            node.trace = TraceSink(directory, trigger=os.environ.get('CCLD_TRACE_TRIGGER'))
+        await local.start_serving()
         waits = await asyncio.start_unix_server(lambda r, w: receive_wait(r, w, node), str(control),
                                                 limit=LIMIT, backlog=256)
         try:
@@ -563,6 +573,10 @@ async def serve(path, bind, port, capacity, token, compress=True, *, scope=False
             except OSError as error:
                 print(f'CCL-D Path-Vector socket receipt failed: {error}',
                       file=sys.stderr, flush=True)
+        if node.trace is not None:
+            await asyncio.to_thread(node.trace.close)
+            print(json.dumps(dict(trace_records=node.trace.written, snapshots=node.trace.snapshots,
+                                  storage=node.trace.settings.mode)), flush=True)
         usage = resource.getrusage(resource.RUSAGE_SELF)
         print(json.dumps(dict(records=node.end, stream_failures=node.failed,
                               connections_at_shutdown=node.active,

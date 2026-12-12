@@ -422,6 +422,8 @@ def address(value):
 def emit(item):
     now = time.monotonic_ns()
     if item.get('category') in ('rank_liveness', 'hang', 'slow', 'cross_domain', 'collective_mismatch'):
+        from ..tools.trace_agent import notify
+        notify('observer')
         item = dict(item, observer_mono_ns=now, timing_note='analyzer local observation time')
     print(json.dumps(item, sort_keys=True), flush=True)
 

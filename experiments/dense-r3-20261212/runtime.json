@@ -1,0 +1,18 @@
+{
+  "base_hpdc": "9514dd1",
+  "candidate_source": "f5d59ba",
+  "candidate_sha256": {
+    "lib/librccl.so.1.0": "b9e68f95ec96ff1834f541cf9428d77bc619a3f1f4fd661935aa10b0d6c27dc3",
+    "lib/libccld_passive_hip.so": "16f818413b8655d135879ee149af6d14ce6475170f9ad963ec8c5ba23c9712ab"
+  },
+  "rccl": "2.22.3",
+  "pytorch": "2.9.0",
+  "dtk": "26.04",
+  "megatron_core": "0.15.0",
+  "transport": "IBext_v8",
+  "relay_sha256": {
+    "tp_feed.py": "97886721b7c8772f8b0a70ed0e1dc100c603fc82004bad5bcea5c0e7d94b0c2c",
+    "fault_feed.py": "cf224271af18ca233dc15e73abea802fe336bf119cff01b1024f3c68781be520",
+    "fault_observer.py": "06ed9ec830bee6e88e6ae915006db71f3fac2c4492ce9ad1abd1d41a75cd92de"
+  }
+}

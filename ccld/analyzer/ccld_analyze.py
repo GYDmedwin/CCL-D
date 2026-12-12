@@ -56,6 +56,20 @@ def load_records(paths: list[Path], allow_partial: bool = False) -> tuple[list[d
     events: list[dict] = []
     problems: list[str] = []
     for path in paths:
+        if path.suffix in ('.ccldt', '.ccldbin') or path.is_dir():
+            if __package__:
+                from ..tools.trace_storage import events as read_events, sources
+            else:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+                from trace_storage import events as read_events, sources
+            start = len(events)
+            try:
+                for line_no, record in enumerate(read_events(sources(path)), 1):
+                    events.append(dict(record, _source=str(path), _line=line_no))
+            except (OSError, ValueError) as exc:
+                del events[start:]
+                problems.append(f'{path}: {exc}')
+            continue
         try:
             data = path.read_bytes()
         except OSError as exc:
@@ -634,6 +648,9 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
     history = defaultdict(list)
     rank_hosts = {}
     for e in events:
+        # Directional PP ordinals cannot advance a collective's rank frontier.
+        if e.get('native_p2p'):
+            continue
         history[e['rank']].append(e)
         if e['event'] == 'comm_init':
             rank_hosts[e['rank']] = e.get('host')
@@ -905,7 +922,7 @@ def decision_config(p, args, flush_last_window=False):
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('paths', nargs='+', type=Path, help='JSONL files or directories (searched recursively)')
+    p.add_argument('paths', nargs='+', type=Path, help='JSONL, native .ccldbin or archived .ccldt files or directories')
     add_decision_arguments(p)
     p.add_argument('--flush-last-window', action='store_true', help='analyze incomplete last window (offline experiments)')
     p.add_argument('--follow', action='store_true', help='poll for complete new JSONL lines')
@@ -918,12 +935,20 @@ def main() -> int:
     emitted = set()
     reported_problems = set()
     while True:
-        files = sorted({f for path in args.paths for f in (path.rglob('*.jsonl') if path.is_dir() else [path])})
+        files = []
+        for path in args.paths:
+            if path.is_dir() and not (any(path.rglob('*.ccldt')) or any(path.rglob('*.ccldbin'))):
+                files.extend(path.rglob('*.jsonl'))
+            else:
+                files.append(path)
+        files = sorted(set(files))
         events, problems = load_records(files, allow_partial=args.follow)
         for problem in problems:
             if not args.follow or problem not in reported_problems:
                 print(problem, file=sys.stderr)
                 reported_problems.add(problem)
+        if problems and any(p.suffix in ('.ccldt', '.ccldbin') or p.is_dir() for p in files):
+            return 1  # never diagnose a subset after a corrupt archive
         markers = load_fault_markers(args.fault_events) if args.follow else []
         for item in analyze(events, cfg):
             if args.follow and sys.platform.startswith('linux') and item.get('category') in ('hang', 'slow'):

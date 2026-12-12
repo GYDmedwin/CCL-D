@@ -51,6 +51,9 @@ class WaitDecoder:
         part = fragment_info(e) if e.version == FRAGMENT_VERSION else None
         if e.type == 1 and e.startNs:
             raise ValueError('new device-frame format requires decode_frame_wait.py')
+        # Legacy coverage gaps and directional Ring probes share kind 7.
+        if e.type == RING_WAIT and e.version == 1 and not e.nChannels and e.reserved not in (3, 4):
+            return decode_event(e, raw)
         if e.type in (RING_WAIT, TREE_WAIT):
             if (e.magic != 0x444c4343 or e.nranks < 1 or e.rank >= e.nranks or
                     not 1 <= e.nChannels <= RECORD_CHANNELS or
@@ -150,14 +153,17 @@ class WaitDecoder:
             raise ValueError('incomplete final progress fragments')
 
 
-def decode_file(source, target, decoder_factory=WaitDecoder):
-    decoder = decoder_factory()
-    with Path(source).open('rb') as src, Path(target).open('x') as out:
-        while raw := src.read(RECORD_BYTES):
-            record = decoder.consume(raw)
-            if record is not None:
-                out.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n')
-        decoder.finish()
+def decode_file(source, target, decoder_factory=None):
+    if __package__:
+        from .trace_storage import events, sources
+    else:
+        from trace_storage import events, sources
+    count = 0
+    with Path(target).open('x') as stream:
+        for record in events(sources(source), decoder_factory() if decoder_factory else None):
+            stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n')
+            count += 1
+    return count
 
 
 def follow(source_dir, target_dir, interval, decoder_factory=WaitDecoder):
@@ -214,6 +220,9 @@ def main():
         p.error('interval must be positive')
     if a.follow:
         follow(a.source, a.target, a.interval_s)
+    elif a.source.is_dir() and any(a.source.rglob('*.ccldt')):
+        a.target.mkdir(parents=True, exist_ok=True)
+        decode_file(a.source, a.target / 'ccld-archive.jsonl')
     elif a.source.is_dir():
         a.target.mkdir(parents=True, exist_ok=True)
         for source in sorted(a.source.glob('ccld-*.ccldbin')):

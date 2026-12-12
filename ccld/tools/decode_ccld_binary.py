@@ -205,15 +205,17 @@ def decode_record(raw):
     return record
 
 
-def decode_file(source, target):
-    data = Path(source).read_bytes()
-    if len(data) % RECORD_BYTES:
-        raise ValueError(f'{source}: incomplete CCL-D binary record')
-    records = [decode_record(data[i:i + RECORD_BYTES]) for i in range(0, len(data), RECORD_BYTES)]
+def decode_file(source, target, decoder_factory=None):
+    if __package__:
+        from .trace_storage import events, sources
+    else:
+        from trace_storage import events, sources
+    count = 0
     with Path(target).open('x') as stream:
-        for record in records:
+        for record in events(sources(source), decoder_factory() if decoder_factory else None):
             stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n')
-    return len(records)
+            count += 1
+    return count
 
 
 def follow(source_dir, target_dir, interval):
@@ -264,6 +266,9 @@ def main():
         p.error('interval must be positive')
     if a.follow:
         follow(a.source, a.target, a.interval_s)
+    elif a.source.is_dir() and any(a.source.rglob('*.ccldt')):
+        a.target.mkdir(parents=True, exist_ok=True)
+        decode_file(a.source, a.target / 'ccld-archive.jsonl')
     elif a.source.is_dir():
         a.target.mkdir(parents=True, exist_ok=True)
         for source in sorted(a.source.glob('ccld-*.ccldbin')):
