@@ -293,7 +293,8 @@ async def receive_rank(reader, writer, buffer):
                         buffer.bind_rank(process, rank_identity)
                 elif rank_identity not in ranks:
                     raise ValueError('event belongs to an unregistered rank')
-                ranks[rank_identity] = max(ranks[rank_identity], op_count)
+                if not (kind in (2, 4, 6) and op_count >> 63 and raw[99] & 0x20):
+                    ranks[rank_identity] = max(ranks[rank_identity], op_count)
                 if kind == 6:
                     from .decode_ccld_binary import decode_record
                     loss = decode_record(raw)

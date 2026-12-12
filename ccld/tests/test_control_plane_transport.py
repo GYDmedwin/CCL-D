@@ -42,7 +42,8 @@ class Transport(unittest.IsolatedAsyncioTestCase):
                 def operation(site, stamp):
                     return ("not_entered", False) if site.rank == 9 else ("active", site.rank % 2 == 0)
 
-                agent = types.SimpleNamespace(host=host, board=types.SimpleNamespace(registry=registry),
+                board = types.SimpleNamespace(registry=registry, primitive_plateau=lambda site, _: site.rank in (0, 8))
+                agent = types.SimpleNamespace(host=host, board=board,
                                               local_operation=operation, counters=Counter())
 
                 async def serve(reader, writer):
@@ -76,10 +77,14 @@ class Transport(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(results[10], ("active", True))
                     self.assertEqual(results[11], ("active", False))
                     self.assertEqual(counts, {"node-0": 1, "node-1": 1})
+                    self.assertTrue(await client.progress_stalled(0xA1, 32, (0, 8)))
+                    self.assertFalse(await client.progress_stalled(0xA1, 32, (0, 9)))
+                    self.assertEqual(counts, {"node-0": 3, "node-1": 3})
                     client.token = b"X" * 32
                     self.assertEqual(set((await client.evidence_many(0xA1, 32, tuple(range(16)))).values()),
                                      {("unknown", False)})
-                    self.assertEqual(counts, {"node-0": 1, "node-1": 1})
+                    self.assertFalse(await client.progress_stalled(0xA1, 32, (0, 8)))
+                    self.assertEqual(counts, {"node-0": 3, "node-1": 3})
 
     async def test_temporary_route_failure_retries_same_cursor(self):
         buffer = NodeBuffer(8, compress=False)

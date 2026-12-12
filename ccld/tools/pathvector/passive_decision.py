@@ -1,6 +1,7 @@
 """Identify an execution boundary using existing handoff events and communicator telemetry."""
 import asyncio
 from collections import Counter, OrderedDict
+from inspect import isawaitable
 import time
 
 
@@ -10,7 +11,7 @@ GROUP_SCOPE = "in_collective_stall"
 UNRESOLVED = "inputs_ready_execution_unresolved"
 
 
-async def decide(comm, op, members, query, inspect, inspect_many=None):
+async def decide(comm, op, members, query, inspect, inspect_many=None, *, progress_stalled=None):
     """query returns (state, native event generation). inspect returns (admission, positive kernel evidence)."""
     ranks = tuple(members)
     evidence = dict(comm=comm, op=op, members=list(ranks), started_ns=time.monotonic_ns())
@@ -23,6 +24,15 @@ async def decide(comm, op, members, query, inspect, inspect_many=None):
             return await inspect_many(comm, op, ranks)
         replies = await asyncio.gather(*(inspect(comm, op, r) for r in ranks))
         return dict(zip(ranks, replies))
+
+    async def confirm_progress():
+        stationary = progress_stalled(ranks) if progress_stalled is not None else False
+        if isawaitable(stationary):
+            stationary = await stationary
+        if stationary:
+            evidence["basis"] = "all_native_counters_stationary_within_dwell"
+            return answer(GROUP_SCOPE)
+        return answer(reason="progress_plateau_unconfirmed")
 
     if len(ranks) < 2 or len(ranks) != len(set(ranks)):
         return answer(reason="unregistered_membership")
@@ -44,8 +54,7 @@ async def decide(comm, op, members, query, inspect, inspect_many=None):
     if all(progress for _, progress in first.values()):
         final = evidence["last_admission"] = await admissions()
         if all(state == "active" and progress for state, progress in final.values()):
-            evidence["basis"] = "all_members_executed_primitive"
-            return answer(GROUP_SCOPE)
+            return await confirm_progress()
         return answer(reason="operation_advanced_or_unobserved")
 
     async def primitive_fallback(reason):
@@ -85,7 +94,7 @@ async def decide(comm, op, members, query, inspect, inspect_many=None):
             return answer(reason="pending_conflicts_with_observed_kernel_progress")
         return answer("compute_input_pending", pending)
     if all(progress for _, progress in final.values()):
-        return answer(GROUP_SCOPE)
+        return await confirm_progress()
     # A ready input and a blocked private communication stream can look identical to a quiet kernel.
     return answer(UNRESOLVED)
 
@@ -142,8 +151,10 @@ class PassiveObserver:
     async def collect(self, key, row):
         comm, op = key
         try:
+            progress = getattr(self.relay, "progress_stalled", None)
             result = await decide(comm, op, self.relay.members(comm), self.relay.query,
-                                  self.relay.evidence, getattr(self.relay, "evidence_many", None))
+                                  self.relay.evidence, getattr(self.relay, "evidence_many", None),
+                                  progress_stalled=None if progress is None else lambda ranks: progress(comm, op, ranks))
         except (OSError, asyncio.TimeoutError) as exc:
             result = dict(scope=None, ranks=[], reason=type(exc).__name__, evidence=dict(comm=comm, op=op))
         scope = result["scope"]

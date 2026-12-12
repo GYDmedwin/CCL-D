@@ -8,6 +8,7 @@
 #include "ccld_frame_pool.h"
 #include "ccld_log.h"
 #include "ccld_launch_fence.h"
+#include "ccld_pp_endpoint.h"
 #include "ccld_pending.h"
 #include "ccld_plan.h"
 #include "ccld_queue.h"
@@ -114,7 +115,26 @@ static void ccldPlaceWorker(const char* role) {
   std::fprintf(stderr, "CCLD worker placement role=%s cpu=%ld verified=%d\n", role, requested, int(verified));
 }
 
+struct CcldPpJournal {
+  explicit CcldPpJournal(int peers) : ordinals(peers) {}
+  ~CcldPpJournal() {
+    for (auto& batch : batches) if (batch.event) (void)hipEventDestroy(batch.event);
+  }
+  struct Batch {
+    std::array<CcldPpEndpoint, 32> endpoints{};
+    hipEvent_t event = nullptr;
+    unsigned count = 0;
+    bool submitted = false;
+  };
+  std::array<Batch, 32> batches{};
+  std::vector<std::array<uint64_t, 2>> ordinals;
+  uint64_t sequence = 0;
+  std::atomic<unsigned> inFlight{0};
+  std::mutex mutex;
+};
+
 struct CcldState : public CcldCacheAligned {
+  std::unique_ptr<CcldPpJournal> pp;
   explicit CcldState(size_t pendingSlots) : pending(pendingSlots) {}
 
   CcldWriteValue32 writeValue32 = nullptr;
@@ -699,7 +719,10 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
   }
 }
 
+#include "ccld_pp_endpoint.inc"
+
 static void ccldPoll(CcldState* state, int& currentDevice, uint64_t now, bool finishing) {
+  ccldPpPoll(state, currentDevice, now, finishing);
   const unsigned visible = state->pool.segments();
   for (unsigned i = 0; i < visible; ++i) {
     auto& segment = state->pool.at(i);
@@ -811,7 +834,7 @@ class CcldProcessWorkers {
           if (state->clockedProbe)
             commonPeriod = std::min(commonPeriod, state->pollUs * uint64_t{1000});
           if ((state->clockedProbe ? due : now >= state->nextPollNs) &&
-              state->activeFrames.load(std::memory_order_acquire) != 0) {
+              (state->activeFrames.load(std::memory_order_acquire) != 0 || ccldPpBusy(state))) {
             if (state->expandable()) requestGrowth(state);
             ccldPoll(state, currentDevice, now, false);
             if (state->probeRuntimeUnloaded) {
@@ -824,7 +847,7 @@ class CcldProcessWorkers {
           // Honor the original earliest possible poll time after an idle
           // transition. At most one timer fires after an isolated final poll.
           if (!state->clockedProbe && ((state->coalesceProbeWake && now < state->nextPollNs) ||
-              state->activeFrames.load(std::memory_order_acquire) != 0)) {
+              (state->activeFrames.load(std::memory_order_acquire) != 0 || ccldPpBusy(state)))) {
             deadline = std::min(deadline, state->nextPollNs);
           }
           // RCCL also uses the dump period for fine Tree snapshots.
@@ -1124,6 +1147,13 @@ void ccldInit(struct ncclComm* comm) {
   state->rank = comm->rank;
   state->nranks = comm->nRanks;
   state->device = comm->cudaDev;
+  if (ccldEnvNumber("NCCL_CCLD_P2P_ENABLE", 0, 0, 1) == 1) {
+    try {
+      state->pp.reset(new CcldPpJournal(comm->nRanks));
+    } catch (const std::bad_alloc&) {
+      WARN("CCL-D rank %d could not allocate the P2P journal", state->rank);
+    }
+  }
   gethostname(state->host, sizeof(state->host) - 1);
   state->pollUs = ccldEnvNumber("NCCL_CCLD_POLL_US", 200, 20, 1000000);
   state->clockedProbe = ccldEnvNumber("NCCL_CCLD_COMMON_PROBE", 0, 0, 1) == 1;
@@ -1309,6 +1339,8 @@ void ccldFree(struct ncclComm* comm) {
   delete state;
 }
 
+
+#include "ccld_pp_submit.inc"
 
 // Optional passive observer, provided only by the explicitly preloaded training sidecar.
 extern "C" __attribute__((weak, visibility("default"))) void

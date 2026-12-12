@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import heapq
 import json
 import math
+from pathlib import Path
 import signal
 import sys
 import time
@@ -18,6 +19,7 @@ from .cross_domain import CrossDomainWaits
 from .tree_s1_vote import CLASSIFIED, vote
 from ..tools.decode_async_wait import RECORD_BYTES, WaitDecoder
 from ..tools.live_transport import connections, job_token, pull, sample_clock
+from ..tools.pathvector.pp_attribution import PipelineLive
 
 
 class SlowWindow(SlowWindows):
@@ -272,8 +274,10 @@ class Communicator:
 
 
 class LiveAnalysis:
-    def __init__(self, cfg, emit):
-        self.cfg, self.emit = cfg, emit
+    def __init__(self, cfg, emit, pipeline_layout=None, pipeline_warmup_pairs=0):
+        self.pipeline = (PipelineLive(pipeline_layout, emit, pipeline_warmup_pairs)
+                         if pipeline_layout is not None else None)
+        self.cfg, self.emit = cfg, self.pipeline.annotate if self.pipeline is not None else emit
         self.comms = {}
         self.cross_domain = CrossDomainWaits()
         self.clocks = ClockBounds() if cfg.tree_cross_host_phases else None
@@ -284,6 +288,12 @@ class LiveAnalysis:
 
     def add(self, event):
         self.events[event['event']] += 1
+        if self.pipeline is not None:
+            self.pipeline.add(event)
+        if event.get('native_p2p'):
+            if event['event'] == 'complete':
+                self.completed[event['op']] += 1
+            return
         if event['event'] == 'wait_observation':
             self.cross_domain.add(event)
             return
@@ -303,6 +313,8 @@ class LiveAnalysis:
                 self.add(event)
 
     def evaluate(self, allow_partial_hang=True):
+        if allow_partial_hang and self.pipeline is not None:
+            self.pipeline.evaluate()
         for comm, state in list(self.comms.items()):
             state.evaluate(allow_partial_hang)
             if len(state.ended) == state.world:
@@ -435,7 +447,8 @@ async def run(args, cfg):
     stop = asyncio.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(signum, stop.set)
-    analysis = make_analysis(cfg, emit, args.decode_workers, args.coalesce_completed)
+    analysis = make_analysis(cfg, emit, args.decode_workers, args.coalesce_completed,
+                             args.pipeline_layout, args.pipeline_warmup_pairs)
     token = job_token()
     sampler = None
     if analysis.clocks is not None and len(args.node) > 1:
@@ -454,9 +467,9 @@ async def run(args, cfg):
           'communicators_with_gaps': analysis.gaps + sum(comm.gap for comm in analysis.comms.values())})
 
 
-def make_analysis(cfg, emit, workers, coalesce_completed=False):
+def make_analysis(cfg, emit, workers, coalesce_completed=False, pipeline_layout=None, pipeline_warmup_pairs=0):
     if workers == 1:
-        return LiveAnalysis(cfg, emit)
+        return LiveAnalysis(cfg, emit, pipeline_layout, pipeline_warmup_pairs)
     from .parallel import ParallelAnalysis
     return ParallelAnalysis(cfg, emit, workers, coalesce_completed)
 
@@ -468,6 +481,10 @@ def main():
     p.add_argument('--timeout-s', type=float, default=2.)
     p.add_argument('--decode-workers', type=int, default=1,
                    help='decode in this process (1) or use multiple rank-sharded CPU workers')
+    p.add_argument('--pipeline-layout', type=Path,
+                   help='registered communicator membership for native point-to-point pairing')
+    p.add_argument('--pipeline-warmup-pairs', type=int, default=0,
+                   help='exclude this many startup PP pairs per direction from alerts')
     p.add_argument('--coalesce-completed', action='store_true',
                    help='fold progress superseded by completion within a decoder batch')
     add_decision_arguments(p)
@@ -478,6 +495,10 @@ def main():
         p.error('poll and timeout intervals must be positive')
     if len({(e.host, e.port) for e in args.node}) != len(args.node):
         p.error('node endpoints must be distinct')
+    if args.pipeline_layout is not None and args.decode_workers != 1:
+        p.error('pipeline endpoint pairing uses a single shared decoder')
+    if args.pipeline_warmup_pairs < 0 or (args.pipeline_warmup_pairs and args.pipeline_layout is None):
+        p.error('--pipeline-warmup-pairs requires --pipeline-layout and a nonnegative pair count')
     if args.decode_workers < 1:
         p.error('--decode-workers must be positive')
     if args.coalesce_completed and args.decode_workers == 1:

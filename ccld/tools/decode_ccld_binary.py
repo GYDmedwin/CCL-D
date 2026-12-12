@@ -134,6 +134,21 @@ def decode_event(e, raw, allow_fragment=False):
         raise ValueError('invalid CCL-D binary header')
     result = {'event': KINDS[e.type], 'comm_hash': f'{e.hash:016x}', 'rank': e.rank,
               'world_size': e.nranks, 'mono_ns': e.nowNs, 'op_count': e.seq}
+    if e.mode & (1 << 29):
+        op = text(e.op)
+        ordinal = (e.frameGroups << 32) | e.frameChannels
+        if (e.type not in (2, 4, 6) or op not in ("Send", "Recv") or not (e.seq >> 63)
+                or not ordinal or e.frameBytes >= e.nranks or e.frameBytes == e.rank
+                or not 0 < e.startNs <= e.nowNs or e.nChannels):
+            raise ValueError("invalid native point-to-point record")
+        result.update(op=op, count=e.count, bytes=e.bytes, datatype=text(e.datatype),
+                      peer=e.frameBytes, peer_ordinal=ordinal, native_p2p=True)
+        if e.type == 4:
+            result.update(start_mono_ns=e.startNs, duration_ns=e.nowNs-e.startNs,
+                          completion_scope="plan_event")
+        if e.type == 6:
+            result["reason"] = text(e.reason)
+        return result
     if e.type == 1:
         # Original v1 init records have reserved=0 and always used eight blocks.
         result.update(host=text(e.host), frame_bytes=e.frameBytes, frame_channels=e.frameChannels,

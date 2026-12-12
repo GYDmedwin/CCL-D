@@ -1,3 +1,5 @@
+#include <new>
+#include <vector>
 #include "service.hpp"
 #include <dlfcn.h>
 #ifdef HANDOFF_HIP
@@ -435,6 +437,101 @@ ccldPassiveRecordPrivateCompletionEvent(Event event,Stream stream) {
   const auto rc=hip_record(event,stream,bypass);
   ++(bypass ? private_bypassed : private_tracked);
   if (rc!=hipSuccess) ++private_failed;
+  return rc;
+}
+namespace {
+struct PpEventSlot {
+  handoff::OpKey key;
+  int device;
+  hipEvent_t event;
+};
+struct PpEventJournal {
+  std::mutex mutex;
+  std::vector<PpEventSlot> pending;
+};
+
+PpEventJournal& pp_journal() {
+  static auto* value = new PpEventJournal;
+  return *value;
+}
+
+struct ObservedPpBarrier {
+  uint64_t start{};
+  int device{-1};
+  std::array<handoff::OpKey, 32> waiting{};
+  std::array<uint64_t, 8> consumers{};
+  size_t count{}, used{};
+};
+thread_local ObservedPpBarrier pp_barrier;
+
+bool pp_barrier_enabled() {
+  static const bool enabled=[] {
+    const auto* env=std::getenv("NCCL_CCLD_P2P_ENABLE");
+    return env && env[0]=='1' && env[1]=='\0';
+  }();
+  return enabled;
+}
+}
+extern "C" void ccldPassivePpLaunched(uint64_t comm,uint64_t op,int rank,int device,hipEvent_t event) {
+  try {
+    auto& journal = pp_journal();
+    std::lock_guard<std::mutex> guard(journal.mutex);
+    journal.pending.push_back({{comm,op,rank},device,event});
+  } catch (const std::bad_alloc&) {
+    // Native endpoint records and RCCL launch are independent of the optional wait witness.
+  }
+}
+
+namespace handoff {
+void retire_pp_event(OpKey key) {
+  auto& journal = pp_journal();
+  std::lock_guard<std::mutex> guard(journal.mutex);
+  for (auto it=journal.pending.begin(); it!=journal.pending.end(); ++it) {
+    if (it->key.comm==key.comm && it->key.op==key.op) {
+      *it=journal.pending.back();
+      journal.pending.pop_back();
+      return;
+    }
+  }
+}
+
+void collect_pp_device_barrier(OpKey consumer, int device) {
+  if (!pp_barrier_enabled()) return;
+  auto& proof = pp_barrier;
+  if (!proof.count || proof.device!=device || pp_sequence(consumer.op)) return;
+  if (monotonic_ns()-proof.start > 2000000000ull) {
+    proof = {};
+    return;
+  }
+  for (size_t i=0; i<proof.used; ++i) if (proof.consumers[i]==consumer.comm) return;
+  if (proof.used==proof.consumers.size()) return;
+  proof.consumers[proof.used++]=consumer.comm;
+  for (size_t i=0; i<proof.count; ++i)
+    tracker().observe_pp_device_barrier(proof.waiting[i], consumer, proof.start);
+}
+}
+
+extern "C" hipError_t hipDeviceSynchronize() {
+  static auto original=next<decltype(&hipDeviceSynchronize)>("hipDeviceSynchronize");
+  if (!original) return static_cast<hipError_t>(801);
+  if (nesting || !pp_barrier_enabled()) return original();
+  Guard guard;
+  ObservedPpBarrier sample{};
+  sample.start=handoff::monotonic_ns();
+  if (hipGetDevice(&sample.device)==hipSuccess) {
+    auto& journal=pp_journal();
+    std::lock_guard<std::mutex> lock(journal.mutex);
+    for (const auto& item : journal.pending) {
+      if (item.device!=sample.device || hipEventQuery(item.event)!=hipErrorNotReady) continue;
+      if (sample.count==sample.waiting.size()) {
+        sample.count=0;
+        break;
+      }
+      sample.waiting[sample.count++]=item.key;
+    }
+  }
+  auto rc=original();
+  pp_barrier=rc==hipSuccess ? sample : ObservedPpBarrier{};
   return rc;
 }
 extern "C" hipError_t hipSetDevice(int device) { return set_hip_device(device); }

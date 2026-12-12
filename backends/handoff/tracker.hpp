@@ -124,16 +124,23 @@ inline uint64_t monotonic_ns() {
       std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+inline bool pp_sequence(uint64_t op) { return (op >> 63) != 0; }
+
 struct WaitSource {
   OpKey key{};
   uint64_t started{};
   bool ambiguous{};
   const std::atomic<uint64_t>* live{};
   uint64_t generation{};
+  bool pp_wait_observed{};
   bool active() const { return key && (!live || live->load(std::memory_order_acquire)==generation); }
+  bool usable() const {
+    if (active()) return true;
+    return key && pp_wait_observed && started && monotonic_ns()-started <= 2000000000ull;
+  }
   void merge(WaitSource next) {
-    if (key && !active()) *this={};
-    if (next.key && !next.active()) return;
+    if (key && !usable()) *this={};
+    if (next.key && !next.usable()) return;
     if (!next.key && !next.ambiguous) return;
     if (ambiguous || next.ambiguous || (key && !(key==next.key))) {
       *this={};
@@ -355,7 +362,8 @@ class Tracker {
   }
   void report(WaitSource source,OpKey consumer,bool host) {
     if (unsupported.load(std::memory_order_relaxed) || !source.key || source.ambiguous ||
-        source.key.comm==consumer.comm || (!host && (!source.active() || !active(source.key)))) return;
+        source.key.comm==consumer.comm || (!host && !(source.pp_wait_observed && source.usable()) &&
+                                             (!source.active() || !active(source.key)))) return;
     {
       std::lock_guard<std::mutex> g(edge_lock);
       if (edge_relay_closed) return;
@@ -580,6 +588,9 @@ public:
         || (!e.source.key && !e.source.ambiguous) || e.producer==consumer) return;
     auto source=e.source;
     if (!source.started) source.started=monotonic_ns();
+    // Keep only a concrete HIP wait captured while the point-to-point source
+    // was pending. Subsequent compute can submit its consumer after completion.
+    if (pp_sequence(source.key.op) && source.active()) source.pp_wait_observed=true;
     if (consumer<=2) {
       auto& caller=thread_state();
       if (!(caller.implicit_scope==e.scope) || caller.implicit_stream!=consumer) {
@@ -773,6 +784,11 @@ public:
     if (s.handle!=h || !s.scope.known()) return {};
     return s.communication ? s.last_collective.key : (s.incoming.ambiguous ? OpKey{} : s.incoming.key);
   }
+  void observe_pp_device_barrier(OpKey source, OpKey consumer, uint64_t started) {
+    if (wait_enabled && pp_sequence(source.op))
+      report({source,started,false},consumer,true);
+  }
+
   void host_synchronized(OpKey source,uint64_t started) {
     if (wait_enabled && source && started) thread_state().host.merge({source,started,false});
   }
@@ -797,7 +813,7 @@ public:
       caller.implicit_stream=consumer;
       caller.implicit={};
     }
-    caller.implicit.merge({source,started,false,&slot.live,generation});
+    caller.implicit.merge({source,started,false,&slot.live,generation,pp_sequence(source.op)});
   }
   template<class ResolveConsumer>
   WorkWaitResult work_waited_target(OpKey source,ResolveConsumer resolve_consumer,uint64_t started,bool host,
@@ -816,7 +832,7 @@ public:
       merge_implicit(source,consumer,scope,started,operation_state,generation);
       return WorkWaitResult::observed;
     }
-    WaitSource proof{source,started,false,&operation_state.live,generation};
+    WaitSource proof{source,started,false,&operation_state.live,generation,pp_sequence(source.op)};
     auto& bucket=stream(consumer); std::lock_guard<std::mutex> g(bucket.lock);
     auto& s=bucket.lookup(consumer);
     if (s.handle!=consumer || !(s.scope==scope)) return WorkWaitResult::unbound;

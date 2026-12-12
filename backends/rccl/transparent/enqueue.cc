@@ -8,6 +8,7 @@
 
 #include "enqueue.h"
 #include "ccld.h"
+#include "ccld_pp_endpoint.h"
 #include "argcheck.h"
 #include "coll_net.h"
 #include "graph/topo.h"
@@ -1173,6 +1174,10 @@ static ncclResult_t scheduleP2pTasksToPlan(
         }
         NCCLCHECK(addP2pToPlan(comm, plan, nChannelsMin, nChannelsMax, round, sendRank, sendBuff, sendBytes, recvRank, recvBuff, recvBytes,
           send ? send->opCount : 0, recv ? recv->opCount : 0, send ? send : nullptr, recv ? recv : nullptr));
+        if (comm->ccldState && ccldPpEnabled(comm)) {
+          if (send) ccldPpToPlan(comm, plan, reinterpret_cast<CcldPpTask*>(send)->endpoint);
+          if (recv) ccldPpToPlan(comm, plan, reinterpret_cast<CcldPpTask*>(recv)->endpoint);
+        }
         if (send != nullptr) {
           ncclIntruQueueDequeue(&peers[sendRank].sendQueue);
           comm->planner.nTasksP2p -= 1;
@@ -1368,6 +1373,7 @@ static void HIPRT_CB hostStreamPlanCallback(void *plan_) {
 
 static ncclResult_t reclaimPlan(struct ncclComm* comm, struct ncclCommCallback* me) {
   struct ncclKernelPlan* plan = (struct ncclKernelPlan*)me; // cast from first member `reclaim`
+  if (plan->ccldReserved) ccldPpAbandon(comm, plan);
   if (plan->persistent) {
     comm->persistentRefs -= 1;
     NCCLCHECK(ncclCudaFree(plan->workBufPersistent));
@@ -1420,6 +1426,7 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
 
       struct ncclKernelPlan* plan = ncclMemoryPoolAlloc<struct ncclKernelPlan>(&comm->memPool_ncclKernelPlan, &comm->memPermanent);
       plan->comm = comm;
+      plan->ccldReserved = 0;
       plan->reclaimer.fn = reclaimPlan;
       plan->persistent = persistent;
       // uploadWork() promotes ncclDevWorkStorageType[Fifo|Buf]->Args if the work can fit.
@@ -1545,6 +1552,7 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
     const hipEvent_t ending = comm->ccldState ? ccldGetKernelEndEvent(comm, plan) : comm->doneEvent;
     CUDACHECK(hipExtLaunchKernel(plan->kernelFn, grid, block, extra, 0, launchStream, NULL, ending, 0));
     if (comm->ccldState) ccldCommitKernelEndEvent(comm, plan, ending);
+    if (plan->ccldReserved) ccldPpCommit(comm, plan, launchStream);
     if (plan->ccldSlotPlus1 && ending == comm->doneEvent) ccldCallbackEnqueue(comm, plan, launchStream);
     comm->lastStream = planner->streams->stream;
     return ncclSuccess;
@@ -1601,6 +1609,7 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
 
     //CUDACHECK(cudaLaunchKernelExC(&launchConfig, fnAddr, args));
     CUCHECK(cuLaunchKernelEx(&launchConfig, fn, nullptr, extra));
+    if (plan->ccldReserved) ccldPpCommit(comm, plan, launchStream);
     if (plan->ccldSlotPlus1) ccldCallbackEnqueue(comm, plan, launchStream);
     return ncclSuccess;
   }
@@ -1608,6 +1617,7 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
   // Standard kernel launch
   //hipModuleLaunchKernel(sym, grid.x, grid.y, grid.z, block.x, block.y, block.z, smem, launchStream, nullptr, extra);
   CUDACHECK(hipLaunchKernel(sym, grid, block, extra, smem, launchStream));
+  if (plan->ccldReserved) ccldPpCommit(comm, plan, launchStream);
   if (plan->ccldSlotPlus1) ccldCallbackEnqueue(comm, plan, launchStream);
   return ncclSuccess;
 }
@@ -2293,6 +2303,7 @@ static int getP2pPerPeerChannels(struct ncclComm* comm, struct ncclInfo* info, n
 static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
   struct ncclKernelPlanner *planner = &comm->planner;
   comm->devComm->nBytes = info->count*ncclTypeSize(info->datatype);
+  CcldPpEndpoint* endpoint = nullptr;
 
   if (info->coll == ncclFuncSend || info->coll == ncclFuncRecv) {
     int peer = info->root;
@@ -2300,7 +2311,15 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
     bool isSendNotRecv = info->coll == ncclFuncSend;
     // Must be in thread local group before tasks can be alloc'd in `comm->memScoped`.
     ncclGroupCommJoin(info->comm);
-    struct ncclTaskP2p* p2p = ncclMemoryStackAlloc<struct ncclTaskP2p>(&comm->memScoped);
+    ncclTaskP2p* p2p;
+    if (comm->ccldState && ccldPpEnabled(comm)) {
+      auto* traced = ncclMemoryStackAlloc<CcldPpTask>(&comm->memScoped);
+      p2p = &traced->task;
+      endpoint = &traced->endpoint;
+      *endpoint = {};
+    } else {
+      p2p = ncclMemoryStackAlloc<ncclTaskP2p>(&comm->memScoped);
+    }
     p2p->buff = (void*)info->recvbuff;
     p2p->bytes = nBytes;
     p2p->opCount = comm->opCount;
@@ -2454,6 +2473,7 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
       l = l->next;
     }
   }
+  if (endpoint) ccldPpEnter(comm, info, endpoint);
   return ncclSuccess;
 }
 

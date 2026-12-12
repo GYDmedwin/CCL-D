@@ -73,8 +73,26 @@ export CCLD_HANDOFF_FAST_PATH=1 CCLD_HANDOFF_NATIVE_PYTHON=1
 export CCLD_HANDOFF_INLINE_WAIT=1 CCLD_HANDOFF_IMPLICIT_WAIT_FAST_PATH=1
 ```
 
-The validated Dense profile covers TP and DP collectives. The packaged RCCL
-Send/Recv path lacks native CCL-D admission records on this revision.
+The Dense RCCL overlay can also record native PP Send/Recv endpoints. Enable
+it on the training ranks with `NCCL_CCLD_P2P_ENABLE=1` and
+`CCLD_HANDOFF_WRAP_P2P=1`. Enable `CCLD_HANDOFF_TRANSPARENT_WAITS=1` on the
+ranks and node agents to include observed downstream waits. Each PP endpoint
+carries its communicator-local peer and a directional ordinal. Its completion
+timestamp is the completion of the RCCL launch plan that contains it.
+
+Use raw node pulls for this PP profile. Supply the registered mapping from
+communicator positions to world ranks in the same `scope-layout.json` format
+used by the node agents.
+
+```sh
+python3 -m ccld.analyzer.live --node "$NODE_A" --node "$NODE_B" \
+  --pipeline-layout "$RUN/scope-layout.json" --poll-s 0.03
+```
+
+The analyzer names the missing endpoint of an unmatched PP pair. It links a
+downstream collective through an observed wait on the exact endpoint. Set
+`--pipeline-warmup-pairs` to the number of startup transfers per direction
+when excluding initialization from steady-state alerts.
 
 Each output directory is new and contains `build.json` with the backend
 revision, runtime paths and file hashes. The builder can fetch the pinned

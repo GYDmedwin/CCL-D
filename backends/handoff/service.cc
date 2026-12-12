@@ -21,6 +21,7 @@ static bool enabled(const char* name) {
 }
 static thread_local unsigned submission_depth;
 static thread_local unsigned capture_only_depth;
+static thread_local unsigned pp_sends, pp_receives;
 static thread_local bool submission_shadow_armed;
 static thread_local uint64_t submission_token;
 static std::atomic<uint64_t> submission_serial{1};
@@ -55,6 +56,7 @@ static uint64_t begin_submission(ShadowScope scope) {
     native_seen=false;
     submitted={};
     ambiguous_submission=false;
+    pp_sends=pp_receives=0;
   }
   if (scope==ShadowScope::capture_only && !capture_only_depth) capture_only_depth=submission_depth;
   if (!submission_token && scope!=ShadowScope::legacy)
@@ -220,7 +222,16 @@ void publish_endpoint(uint64_t c,int member) {
   service->publish(c,member);
 }
 }
+#ifdef HANDOFF_HIP
+namespace handoff {
+void collect_pp_device_barrier(OpKey, int);
+void retire_pp_event(OpKey);
+}
+#endif
 extern "C" void ccldPassiveEnter(uint64_t c,uint64_t op,int rank,int device,uintptr_t stream,int valid) {
+#ifdef HANDOFF_HIP
+  if (valid) handoff::collect_pp_device_barrier({c,op,rank}, device);
+#endif
   handoff::tracker().enter(c,op,rank,device,stream,valid!=0,handoff::submission_id());
   handoff::native_seen=true;
   if (handoff::submission_depth && valid) {
@@ -229,8 +240,35 @@ extern "C" void ccldPassiveEnter(uint64_t c,uint64_t op,int rank,int device,uint
   }
   if (valid) handoff::publish_endpoint(c,rank);
 }
-extern "C" void ccldPassiveDiscard(uint64_t c,uint64_t op) { handoff::tracker().discard(c,op); }
-extern "C" void ccldPassiveComplete(uint64_t c,uint64_t op) { handoff::tracker().complete(c,op); }
+extern "C" void ccldPassivePpEndpoint(uint64_t c,uint64_t op,int rank,int device,uintptr_t stream,
+                                       int receive) {
+  if (!handoff::submission_depth) return;
+  if (!receive && handoff::pp_receives) return;
+  auto& count=receive ? handoff::pp_receives : handoff::pp_sends;
+  const bool unknown_prior=handoff::submitted && !handoff::pp_sends && !handoff::pp_receives;
+  const bool unique=++count==1 && !unknown_prior && (!handoff::ambiguous_submission ||
+      (receive && handoff::pp_sends>1 && handoff::pp_receives==1));
+  handoff::tracker().enter(c,op,rank,device,stream,unique,handoff::submission_id());
+  handoff::native_seen=true;
+  // In a Send+Recv group the received activation is the explicit data source.
+  // Stages with multiple receives keep endpoint telemetry and omit the Work key.
+  handoff::ambiguous_submission=!unique;
+  handoff::submitted=unique ? handoff::OpKey{c,op,rank} : handoff::OpKey{};
+  if (unique) handoff::publish_endpoint(c,rank);
+}
+
+extern "C" void ccldPassiveDiscard(uint64_t c,uint64_t op) {
+#ifdef HANDOFF_HIP
+  if (handoff::pp_sequence(op)) handoff::retire_pp_event({c,op,0});
+#endif
+  handoff::tracker().discard(c,op);
+}
+extern "C" void ccldPassiveComplete(uint64_t c,uint64_t op) {
+#ifdef HANDOFF_HIP
+  if (handoff::pp_sequence(op)) handoff::retire_pp_event({c,op,0});
+#endif
+  handoff::tracker().complete(c,op);
+}
 extern "C" void ccldPassiveBeginSubmission() {
   handoff::begin_submission(handoff::ShadowScope::legacy);
 }

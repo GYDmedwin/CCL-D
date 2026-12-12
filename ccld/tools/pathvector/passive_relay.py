@@ -21,6 +21,7 @@ from ccld.tools.numeric_tcp import connect_tcp, resolve_tcp
 MAGIC = b"CCLDHO01"
 BOARD = b"CCLDBD01"
 BATCH_BOARD = b"CCLDBM01"
+BATCH_PROGRESS = b"CCLDBP01"
 HEADER = struct.Struct("!8s32sQ")
 REQUEST = struct.Struct("!QQIIQ")  # communicator, op, global rank, local rank, generation
 BATCH_HEAD = struct.Struct("!QQH")
@@ -34,7 +35,7 @@ ADMISSIONS = {"active", "not_entered", "completed", "unknown"}
 
 def authenticated(header, token):
     magic, supplied, version = HEADER.unpack(header)
-    return magic in {MAGIC, BOARD, BATCH_BOARD} and version == 1 and hmac.compare_digest(supplied, token)
+    return magic in {MAGIC, BOARD, BATCH_BOARD, BATCH_PROGRESS} and version == 1 and hmac.compare_digest(supplied, token)
 
 
 def decode(line):
@@ -77,8 +78,8 @@ async def consume_prefix(ring, backlog, drain_batch, stopping, timeout=.1):
 async def serve(header, reader, writer, agent, refresh):
     """The worker calls this branch only after checking its usual job credential."""
     magic = HEADER.unpack(header)[0]
-    if magic == BATCH_BOARD:
-        await serve_board_batch(reader, writer, agent, refresh)
+    if magic in {BATCH_BOARD, BATCH_PROGRESS}:
+        await serve_board_batch(reader, writer, agent, refresh, plateau=magic == BATCH_PROGRESS)
         return
     state, generation = UNKNOWN
     board_query = magic == BOARD
@@ -108,7 +109,7 @@ async def serve(header, reader, writer, agent, refresh):
     await writer.drain()
 
 
-async def serve_board_batch(reader, writer, agent, refresh):
+async def serve_board_batch(reader, writer, agent, refresh, *, plateau=False):
     try:
         comm, op, count = BATCH_HEAD.unpack(await asyncio.wait_for(reader.readexactly(BATCH_HEAD.size), 1))
         if not 0 < count <= MAX_BATCH_RANKS:
@@ -122,8 +123,11 @@ async def serve_board_batch(reader, writer, agent, refresh):
             for index, (rank, local) in enumerate(BATCH_RANK.iter_unpack(ranks)):
                 if (domain and local < len(domain.ranks) and domain.ranks[local] == rank
                         and registry.hosts[rank] == agent.host):
-                    state, progress = agent.local_operation(Site(comm, op, rank), stamp)
+                    site = Site(comm, op, rank)
+                    state, progress = agent.local_operation(site, stamp)
                     codes[index] = ADMISSION_CODES.index(state) | (int(progress) << 2)
+                    if plateau and state == "active" and agent.board.primitive_plateau(site, stamp):
+                        codes[index] |= 8
         elif agent.board is not None:
             agent.counters["passive_ingress_not_current"] += count
         writer.write(codes)
@@ -217,6 +221,13 @@ class TrainingRelay:
         return "unknown", False
 
     async def evidence_many(self, comm, op, ranks):
+        return await self.board_batch(comm, op, ranks, BATCH_BOARD)
+
+    async def progress_stalled(self, comm, op, ranks):
+        result = await self.board_batch(comm, op, ranks, BATCH_PROGRESS)
+        return bool(ranks) and all(result.get(rank) == ("active", True) for rank in ranks)
+
+    async def board_batch(self, comm, op, ranks, protocol):
         members = self.members(comm)
         if not members:
             return dict.fromkeys(ranks, ("unknown", False))
@@ -230,15 +241,16 @@ class TrainingRelay:
         async def exchange_batch(group):
             reader, writer = await connect_tcp(self.address(group[0][0]))
             try:
-                writer.write(HEADER.pack(BATCH_BOARD, self.token, 1) +
+                writer.write(HEADER.pack(protocol, self.token, 1) +
                              BATCH_HEAD.pack(comm, op, len(group)) +
                              b"".join(BATCH_RANK.pack(*row) for row in group))
                 await writer.drain()
                 codes = await reader.readexactly(len(group))
-                if any(code >= 8 for code in codes):
+                plateau = protocol == BATCH_PROGRESS
+                if any(code >= (16 if plateau else 8) for code in codes):
                     return
                 for (rank, _), code in zip(group, codes):
-                    result[rank] = ADMISSION_CODES[code & 3], bool(code & 4)
+                    result[rank] = ADMISSION_CODES[code & 3], bool(code & (8 if plateau else 4))
             finally:
                 writer.transport.abort()
 

@@ -79,6 +79,8 @@ class WaitDecoder:
             self.pending[key] = (e.type, peers, payload)
             return None
         record = decode_event(e, raw, allow_fragment=part is not None)
+        if record.get("native_p2p"):
+            return record
         if e.type == RANK_STREAM_LOST or (e.type == 6 and record['reason'] == 'agent_reconnect'):
             stream = e.hash, e.rank
             for key in [key for key in self.pending if key[:2] == stream]:

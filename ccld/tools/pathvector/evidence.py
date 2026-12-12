@@ -37,6 +37,29 @@ DWELL_MISMATCH_SAMPLES = 8
 PIPELINE_BOUNDARY_SLOTS = 2
 PIPELINE_SKEW_PERCENT = 12
 PIPELINE_SKEW_CAP_NS = 420 * MS
+PRIMITIVE_DWELL_NS = 120 * MS
+PRIMITIVE_FRESH_NS = 260 * MS
+
+
+@dataclass
+class ProgressSample:
+    count: int
+    since_ns: int
+    sampled_ns: int
+    arrived_ns: int
+
+    @classmethod
+    def update(cls, previous, count, sampled_ns, arrived_ns, freshness_ns=PRIMITIVE_FRESH_NS):
+        if type(count) is not int or count < 0 or (previous and sampled_ns <= previous.sampled_ns):
+            return previous
+        since = sampled_ns
+        if previous and previous.count == count and sampled_ns - previous.sampled_ns <= freshness_ns:
+            since = previous.since_ns
+        return cls(count, since, sampled_ns, arrived_ns)
+
+    def stalled(self, now, dwell_ns=PRIMITIVE_DWELL_NS, freshness_ns=PRIMITIVE_FRESH_NS):
+        return (self.count > 0 and self.sampled_ns - self.since_ns >= dwell_ns
+                and 0 <= now - self.arrived_ns <= freshness_ns)
 
 
 @lru_cache(maxsize=4096)
@@ -174,6 +197,8 @@ class Active:
     received: dict = field(default_factory=dict)
     waits: dict = field(default_factory=dict)
     primitive_seen: bool = False
+    primitive_sample: ProgressSample | None = None
+    primitive_parts: tuple[int, int, dict[int, int]] | None = None
     peak_idle_ns: int | None = None
 
 
@@ -411,6 +436,11 @@ class Board:
             return "not_entered", False
         return "unknown", False
 
+    def primitive_plateau(self, site, now):
+        state = self.active.get(site)
+        return bool(state and state.primitive_parts is None and state.primitive_sample
+                    and state.primitive_sample.stalled(now))
+
     def candidates(self, now):
         # One origin per host and operation. Choose the oldest still-stalled rank.
         groups = {}
@@ -456,6 +486,9 @@ class Board:
 
     def record(self, raw):
         _, version, kind, comm, op, now, started = HEADER.unpack_from(raw)
+        if kind in (2, 4, 6) and op >> 63 and raw[99] & 0x20:
+            # PP endpoint ordinals have their own namespace and pairing.
+            return
         rank, = RANK.unpack_from(raw, 72)
         key = self.registry.identity(comm, rank)
         if key is None:
@@ -514,12 +547,25 @@ class Board:
                 peer = domain.ranks[1] if site.rank == domain.ranks[0] else domain.ranks[0]
                 state.sole_peer = Site(site.comm, site.op, peer)
             receive_advanced = False
+            primitive_count = 0
             for cid, _, sent, received, *_ in CHANNEL.iter_unpack(raw[CHANNELS_AT:CHANNELS_AT + count * CHANNEL.size]):
                 if sent or received:
                     state.primitive_seen = True
+                primitive_count += sent + received
                 if received > state.received.get(cid, 0):
                     receive_advanced = True
                 state.received[cid] = received
+            if version == 2:
+                part, total = raw[13], raw[14]
+                if not 2 <= total <= 4 or part >= total or not 1 <= count <= 32:
+                    return
+                pending = state.primitive_parts
+                parts = pending[2] if pending and pending[:2] == (now, total) else {}
+                parts[part] = primitive_count
+                state.primitive_parts = (now, total, parts) if len(parts) < total else None
+                primitive_count = sum(parts.values()) if len(parts) == total else None
+            if primitive_count is not None:
+                state.primitive_sample = ProgressSample.update(state.primitive_sample, primitive_count, now, now)
             if receive_advanced:
                 if state.peak_idle_ns is not None and state.head_since is not None:
                     state.peak_idle_ns = max(state.peak_idle_ns, now - self.probe_since(site, state))

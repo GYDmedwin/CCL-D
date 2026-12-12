@@ -55,7 +55,7 @@ def find_hipify(sdk):
 
 
 def apply_rccl_overlay(source, selection):
-    """Install the exact hipified host inputs used by the sealed run."""
+    """Install the pinned, already hipified host inputs and their headers."""
     provenance = json.loads((RCCL_OVERLAY / "provenance.json").read_text())
     if selection["commit"] != provenance["base_revision"]:
         raise ValueError("the RCCL overlay requires its pinned source revision")
@@ -67,6 +67,14 @@ def apply_rccl_overlay(source, selection):
         dest = source / "ccld-transparent" / target
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(overlay, dest)
+    pp_headers = provenance["pp_header_sha256"]
+    include = source / "ccld-transparent/include"
+    include.mkdir()
+    for name, expected in pp_headers.items():
+        header = RCCL_OVERLAY / name
+        if file_sha(header) != expected:
+            raise ValueError(f"unexpected RCCL PP header {name}")
+        shutil.copyfile(header, include / name)
     fence = RCCL_OVERLAY / "ccld_launch_fence.h"
     if file_sha(fence) != provenance["launch_fence_header_sha256"]:
         raise ValueError("unexpected launch fence header")
@@ -76,6 +84,7 @@ def apply_rccl_overlay(source, selection):
     text = project.read_text()
     list_location = "  src/misc/ccld.cc\n"
     stock_location = "    # Create a custom command to create hipified source code"
+    target_location = 'add_library(rccl ${HIP_SOURCES})\n'
     overlay_rule = (
         '    if(SRC_FILE STREQUAL "src/misc/ccld.cc" OR SRC_FILE STREQUAL "src/enqueue.cc")\n'
         '      set(CCLD_INPUT "${CMAKE_SOURCE_DIR}/ccld-transparent/${SRC_FILE}")\n'
@@ -86,10 +95,12 @@ def apply_rccl_overlay(source, selection):
         '      continue()\n'
         '    endif()\n\n'
     )
-    if text.count(list_location) != 1 or text.count(stock_location) != 1:
+    if any(text.count(location) != 1 for location in (list_location, stock_location, target_location)):
         raise ValueError("the pinned RCCL hipify rules have changed")
     text = text.replace(list_location, list_location + "  src/include/ccld_launch_fence.h\n")
-    project.write_text(text.replace(stock_location, overlay_rule + stock_location))
+    text = text.replace(stock_location, overlay_rule + stock_location)
+    project.write_text(text.replace(target_location, target_location +
+                       'target_include_directories(rccl PRIVATE "${CMAKE_SOURCE_DIR}/ccld-transparent/include")\n'))
 
 
 def build_c_adapter(tools):
@@ -154,7 +165,8 @@ def package_build(args, output, sdk, built):
     symbols = subprocess.check_output(["nm", "-D", str(library)], text=True)
     required = ["ccldPassiveEnter", "ccldPassiveDiscard"]
     if args.backend == "rccl":
-        required.extend(["ccldPassiveComplete", "ccldPassiveRecordPrivateCompletionEvent"])
+        required.extend(["ccldPassiveComplete", "ccldPassiveRecordPrivateCompletionEvent",
+                         "ccldPassivePpEndpoint", "ccldPassivePpLaunched"])
     for name in required:
         if not re.search(r"\bw " + name + r"$", symbols, re.MULTILINE):
             raise ValueError(f"missing weak symbol {name} in {library}")
