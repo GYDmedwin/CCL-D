@@ -361,7 +361,9 @@ def read_items(path):
         if header[:8] != MAGIC:
             stream.seek(0)
             while raw := stream.read(RECORD_BYTES):
-                if len(raw) != RECORD_BYTES or raw[:4] != b"CCLD":
+                if len(raw) != RECORD_BYTES:
+                    raise ValueError("incomplete native event")
+                if raw[:4] != b"CCLD":
                     raise ValueError("bad or truncated native event")
                 yield raw
             return

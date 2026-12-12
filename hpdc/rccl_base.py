@@ -1,0 +1,148 @@
+"""Check a Dense RCCL export or advance the HPDC lock to a verified published head."""
+import argparse
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCK = ROOT / "backends/versions.json"
+COMMON = tuple(
+    f"ccld/{folder}/{module}.py"
+    for folder, modules in (
+        ("analyzer", (
+            "ccld_analyze", "live", "parallel", "cross_domain", "admission",
+            "ring_wait", "tree_wait", "tree_hang", "tree_s1_vote", "clock_bounds",
+            "online_ring_wait",
+        )),
+        ("tools", (
+            "decode_async_wait", "decode_ccld_binary", "pipeline_trace", "wait_memory",
+            "wait_observation", "trace_storage", "trace_agent", "pathvector/__init__",
+            "pathvector/pp_attribution", "pathvector/evidence",
+            "pathvector/passive_decision", "pathvector/protocol",
+        )),
+        ("tests", (
+            "test_dense_parity", "test_broadcast_sequence", "test_dense_pipeline",
+            "test_native_pipeline",
+        )),
+    )
+    for module in modules
+)
+NATIVE = (
+    "CMakeLists.txt", "src/misc/ccld.cc", "src/enqueue.cc",
+    "src/include/ccld_launch_fence.h", "src/include/ccld_pending.h",
+    "src/include/ccld_log.h", "src/include/ccld_plan.h",
+    "src/include/ccld_pp/ccld_pp_endpoint.h",
+    "src/include/ccld_pp/ccld_pp_endpoint.inc",
+    "src/include/ccld_pp/ccld_pp_submit.inc",
+)
+TRANSPORT = "ccld/tools/live_transport.py"
+
+
+def remote_head(versions):
+    if versions["rccl"]["branch"] != "rccl":
+        raise ValueError("expected the rccl branch")
+    ref = "refs/heads/rccl"
+    line = subprocess.check_output(
+        ["git", "ls-remote", "--exit-code", "--refs", versions["repository"], ref],
+        text=True,
+    ).strip().split()
+    if len(line) != 2 or line[1] != ref or not re.fullmatch("[0-9a-f]{40}", line[0]):
+        raise ValueError("missing or ambiguous remote rccl head")
+    return line[0]
+
+
+def require_current(versions):
+    actual = remote_head(versions)
+    pin = versions["rccl"]["commit"]
+    if actual != pin:
+        raise ValueError(f"RCCL version mismatch: HPDC requires {pin}, published rccl is {actual}")
+    return actual
+
+
+def native_digests(rc):
+    return {name: sha256((rc / name).read_bytes()).hexdigest() for name in NATIVE}
+
+
+def fingerprint(digests):
+    return sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
+
+
+def receiver(root):
+    text = (root / TRANSPORT).read_bytes()
+    start = text.index(b"\nPROTOCOL =")
+    return text[start:text.index(b"\nasync def serve_pull", start)]
+
+
+def verify(hp, rc, selection=None):
+    """Compare shared code. Git identity is checked by build.unpack_source."""
+    if selection is None:
+        selection = json.loads((hp / "backends/versions.json").read_bytes())["rccl"]
+    if (hp / "backends/rccl/transparent").exists():
+        raise ValueError("unexpected second copy of the RCCL host implementation")
+    evidence = native_digests(rc)
+    if fingerprint(evidence) != selection["native_sha256"]:
+        raise ValueError("RCCL host or CMake input differs from the locked version")
+    for name in COMMON:
+        data = (rc / name).read_bytes()
+        if (hp / name).read_bytes() != data:
+            raise ValueError(f"Dense source drift at {name}")
+        evidence[name] = sha256(data).hexdigest()
+    if receiver(rc) != receiver(hp):
+        raise ValueError("node protocol or receiver drift")
+    evidence[TRANSPORT + "#receiver"] = sha256(receiver(rc)).hexdigest()
+    return {"base": selection["commit"], "sha256": evidence}
+
+
+def install_common(rc, python_dir, proof):
+    """Keep HPDC extensions, installing the checked common code from RCCL."""
+    for name in COMMON:
+        destination = python_dir / name
+        shutil.copy2(rc / name, destination)
+        if sha256(destination.read_bytes()).hexdigest() != proof["sha256"][name]:
+            raise ValueError(f"changed during packaging: {name}")
+    if sha256(receiver(python_dir)).hexdigest() != proof["sha256"][TRANSPORT + "#receiver"]:
+        raise ValueError("packaged node receiver drift")
+
+
+def sync(checkout):
+    from .build import unpack_source
+
+    initial = LOCK.read_bytes()
+    versions = json.loads(initial)
+    selection = versions["rccl"]
+    selection["commit"] = remote_head(versions)
+    with tempfile.TemporaryDirectory() as scratch:
+        export = Path(scratch) / "rccl"
+        unpack_source(selection, export, checkout, None)
+        selection["native_sha256"] = fingerprint(native_digests(export))
+        verify(ROOT, export, selection)
+    require_current(versions)
+    if LOCK.read_bytes() != initial:
+        raise RuntimeError("lock changed during validation")
+    with tempfile.TemporaryDirectory(dir=LOCK.parent) as scratch:
+        update = Path(scratch) / "versions.json"
+        update.write_text(json.dumps(versions, indent=2) + "\n")
+        shutil.copymode(LOCK, update)
+        os.replace(update, LOCK)
+    return selection["commit"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--check-remote", action="store_true")
+    action.add_argument("--sync", action="store_true")
+    parser.add_argument("--checkout", type=Path)
+    args = parser.parse_args()
+    if args.sync and args.checkout is None:
+        parser.error("--sync needs a Git repository via --checkout")
+    print(sync(args.checkout) if args.sync else require_current(json.loads(LOCK.read_bytes())))
+
+
+if __name__ == "__main__":
+    main()

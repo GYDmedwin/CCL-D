@@ -94,7 +94,7 @@ class WaitDecoder:
         elif e.type == 1:
             record['wait_frame_bytes'] = e.count
             record['wait_requested'] = bool(e.count)
-        elif e.type in (3, 4):
+        elif e.type in (3, 4) and record.get('coverage') not in ('completion_only', 'plan_completion_only'):
             channels = record['channels']
             layout = text(e.reason)
             record['wait_probe'] = layout == 'ring_wait_v1'

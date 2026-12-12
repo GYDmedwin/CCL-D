@@ -11,9 +11,103 @@ same registration, notice protocol, and scorer across NCCL and RCCL.
 | NVIDIA H100 | NCCL 2.24.3 | `main` | `sm_90` |
 | Hygon BW1000 | RCCL 2.22.3-1 | `rccl` | `gfx936` |
 
-The builder exports one pinned base into a private directory, adds the
-optional host hook, and produces the collective library and its CUDA or HIP
-handoff sidecar. [Backend revisions](backends/versions.json)
+The builder exports one pinned base into a private directory. RCCL already
+contains the host hooks. For NCCL the builder adds the hook to the export.
+Each build produces the collective library and its CUDA or HIP handoff sidecar. [Backend revisions](backends/versions.json)
+
+## Dense diagnosis with the unified RCCL candidate
+
+Use the same revision of the decoder, node agent and analyzer on every node.
+The `rccl` branch owns the native HIP implementation, including the
+completion and PP hooks in `src/misc/ccld.cc` and `src/enqueue.cc`.
+Build in a fresh directory after updating these files. Native endpoint
+capture requires the matching library and Python tools.
+
+[backends/versions.json](backends/versions.json) locks the RCCL commit.
+The build exports that tree, checks the shared decoder, receiver and analyzer
+against this checkout and uses the RCCL copies of shared Python modules in
+the installed package. HPDC supplies its own sidecar and control plane.
+An ordinary build stays reproducible with the recorded commit, even offline.
+
+From the HPDC root, compare a source tree, then check the published head.
+
+```sh
+python3 tools/check_dense_parity.py /path/to/paired-rccl-source
+python3 -m hpdc.rccl_base --check-remote
+```
+
+To advance the pin, first integrate any shared Python changes in HPDC.
+Run `python3 -m hpdc.rccl_base --sync --checkout /path/to/rccl-repo`
+with a local Git repository containing the published RCCL head. This
+checks a clean export and updates only the RCCL entry after validation.
+Review the diff and rerun regressions. Use `--release` on the RCCL build
+for publication. It requires network access and rejects an unreachable
+remote or a changed branch head before compilation and again before
+writing the manifest. Never use a historical performance result as a
+measurement of a new pin.
+
+The short single-node Dense regression enables the following options in
+addition to the standard training environment. The frame pool sizes apply
+per communicator and increase the mapped host-memory budget. Review the
+reported peak and skipped operations on the target workload.
+
+```sh
+export NCCL_CCLD_ENABLE=1 NCCL_CCLD_MODE=1 NCCL_CCLD_COUNT_MODE=1
+export NCCL_CCLD_COMPLETION=event NCCL_CCLD_FUSED_END_EVENT=1
+export NCCL_CCLD_COMMON_PROBE=1 NCCL_CCLD_P2P_ENABLE=1
+export NCCL_CCLD_INIT_FRAMES=128 NCCL_CCLD_MAX_FRAMES=256
+export NCCL_CCLD_GROW_HSA_MAPPING=1
+```
+
+With `--baseline-scope signature`, completed Ring AllReduces can share a
+long interval with no observed progress. If every rank has a late zero
+snapshot, a positive completion and a closely overlapping neighboring
+operation, the first such interval is recorded as an `overlapping_wait`
+observation. This does not prove a kernel stall or identify a source rank.
+Repetition is counted independently of localized slowdowns. Missing
+snapshots, earlier progress or directional probes keep the ordinary path.
+When a single Ring rank enters late and its own duration is within the
+slow threshold, confirmation requires repeated evidence for that rank.
+A preceding communication slowdown cannot confirm a new late entrant.
+Use `roots` for the reported ranks. Ring reports reserve `compute_roots`
+and `communication_roots` for confirmed components. The corresponding
+`*_candidates` fields retain unconfirmed evidence for inspection.
+
+For mixed slowdowns, enable `NCCL_CCLD_WAIT_ENABLE=1` on the ranks and
+`--baseline-scope signature --ring-wait-phases` on the analyzer.
+Live agents on multiple hosts supply clock bounds. A single rank can now
+be both the late submitter and the slow sender if two distinct post-entry
+snapshots per rank independently preserve its directional lead and the
+result repeats in at least two of three windows. Missing clock evidence
+blocks this inference across hosts. The usual low-overhead profile keeps
+these optional directional probes off.
+For communication-only delays this mode also keeps a summary of consecutive
+slow operations. At least three consistent directional votes and at least
+two consecutive slow windows are required for this additional evidence
+path. A larger configured repetition count still applies.
+
+Use the native event stream for diagnosis. For PP online attribution pass
+`--pipeline-layout` with the ordered global rank map for each communicator
+and set `--pipeline-warmup-pairs` to match actual startup traffic.
+A PP ordinal is independent of the collective sequence. Broadcast, Reduce
+and eligible mixed plans provide entry and completion evidence without
+channel counters. Incomplete evidence blocks downstream certainty. Legacy
+unsupported operations do not count as completed.
+
+H1 describes provisional local absence. Several absences with no upstream
+proof remain candidates, which can still be linked by explicit wait edges.
+An API signature conflict requires a full group and a strict majority for a
+rank decision. A complete set of conflicting entries can establish H2 before
+a GPU snapshot. A recovered late entry on a common host clock is reported as
+`resolved` with `late_entry_ranks`. It does not by itself establish recurring S1.
+Use communicator membership to translate local collective ranks to global
+training ranks. The native PP decision already reports global ranks.
+
+The default 300 s hang threshold cannot diagnose an unrecovered 180 s
+watchdog timeout in time. Calibrate `--hang-s` to exceed healthy waits and
+leave headroom for sampling, analysis and shutdown before the watchdog.
+The 1 s setting in the short regression is specific to the injected test.
+Retain all candidate lists, coverage skips and recovery updates in evaluation.
 
 ## Build
 
@@ -45,8 +139,7 @@ Set `NCCL_CCLD_COUNT_MODE=1` on RCCL training ranks to buffer the native
 progress counters in LDS for Ring/Simple or Tree/Simple AllReduce. The
 setting applies to the collective library in the package.
 
-The RCCL builder uses the pinned base in [backends/versions.json](backends/versions.json),
-the two verified HIP host sources under [backends/rccl/transparent](backends/rccl/transparent),
+The RCCL builder uses the pinned base in [backends/versions.json](backends/versions.json)
 and the production HIP sidecar. Run the builder with the CPython interpreter
 used for training so the native adapter has the matching ABI. The archived
 16- and 64-accelerator results include the tested runtime hashes and an
@@ -73,7 +166,7 @@ export CCLD_HANDOFF_FAST_PATH=1 CCLD_HANDOFF_NATIVE_PYTHON=1
 export CCLD_HANDOFF_INLINE_WAIT=1 CCLD_HANDOFF_IMPLICIT_WAIT_FAST_PATH=1
 ```
 
-The Dense RCCL overlay can also record native PP Send/Recv endpoints. Enable
+The Dense RCCL library can also record native PP Send/Recv endpoints. Enable
 it on the training ranks with `NCCL_CCLD_P2P_ENABLE=1` and
 `CCLD_HANDOFF_WRAP_P2P=1`. Enable `CCLD_HANDOFF_TRANSPARENT_WAITS=1` on the
 ranks and node agents to include observed downstream waits. Each PP endpoint

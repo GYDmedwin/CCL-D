@@ -44,6 +44,9 @@ async def decide(comm, op, members, query, inspect, inspect_many=None, *, progre
         late = [r for r in ranks if first[r][0] == "not_entered" and final[r][0] == "not_entered"]
         if (late and {s for s, _ in final.values()} <= states
                 and all(final[r][0] == "active" for r in ranks if first[r][0] == "active")):
+            if len(late) > 1:
+                evidence["missing_ranks"] = late
+                return answer(reason="multiple_missing_upstream_unresolved")
             return answer("host_pre_enqueue_late", late)
         return answer(reason="admission_changed")
     if states != {"active"}:

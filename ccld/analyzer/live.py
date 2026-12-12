@@ -11,9 +11,11 @@ import signal
 import sys
 import time
 
-from .ccld_analyze import (acknowledged_exclusion, add_decision_arguments, aligned_exclusion, analyze_comm, barrier,
-                           completed_mismatch, decision_config, exclusion_report,
-                           result_common, SlowWindows)
+from .ccld_analyze import (acknowledged_exclusion, add_decision_arguments, add_late_entry_evidence,
+                           admission_mismatch, aligned_exclusion, analyze_comm, barrier, carry_progress_sample,
+                           blocked_signature_mismatch, completed_mismatch, fence_completion, fence_record,
+                           completion_checkpoint, decision_config, exclusion_report, matches_fence_entry, result_common,
+                           SlowWindows, UNOBSERVED_COLLECTIVE)
 from .clock_bounds import ClockBounds
 from .cross_domain import CrossDomainWaits
 from .tree_s1_vote import CLASSIFIED, vote
@@ -81,6 +83,9 @@ class Communicator:
         self.rank0_entry_ns = 0
         self.next_op = 1
         self.last_hang = None
+        self.unobserved_collective = None
+        self.last_blocked_signature = None
+        self.admission_reported = None
         self.window = SlowWindow(comm, cfg, emit)
         self.gap = False
 
@@ -128,6 +133,10 @@ class Communicator:
             if skipped is not None:
                 states[rank] = skipped
                 return
+            if (event.get('reason') == UNOBSERVED_COLLECTIVE and op >= self.next_op and
+                    (states is None or rank not in states) and len(self.pending) < self.MAX_PENDING):
+                self.pending[op][rank] = event
+                return
             self.mark_gap(op, event.get('reason', 'missing telemetry'))
         elif kind == 'coverage_gap':
             self.mark_gap(op, event.get('reason', 'missing telemetry'))
@@ -137,11 +146,34 @@ class Communicator:
                 return
             states = self.pending[op]
             previous = states.get(rank)
+            if previous is not None and previous['event'] == 'dropped':
+                skipped = acknowledged_exclusion(event, previous)
+                if skipped is None:
+                    self.mark_gap(op, 'operation exclusion does not match its entry')
+                else:
+                    states[rank] = skipped
+                return
             if previous is not None and previous['event'] == 'skipped':
                 self.mark_gap(op, 'progress after an explicit exclusion')
                 return
+            if previous is not None and (
+                    fence_record(event) or fence_record(previous)):
+                if kind == 'entered' and previous['event'] == 'complete' and not previous.get('_entry_matched'):
+                    if matches_fence_entry(event, previous):
+                        states[rank] = dict(previous, _entry_matched=True)
+                        return
+                    self.mark_gap(op, 'launch fence completion does not match its entry')
+                    return
+                if kind != 'complete' or not matches_fence_entry(previous, event):
+                    self.mark_gap(op, 'launch fence completion does not match its entry')
+                    return
+                event = dict(event, _entry_matched=True)
+            if kind == 'complete' and previous is not None and previous['event'] == 'complete':
+                event = dict(event, _terminal_conflict=True)
             if (previous is None or kind == 'complete' or
                     (previous['event'] != 'complete' and event['mono_ns'] >= previous['mono_ns'])):
+                if self.cfg.baseline_scope == 'signature' and previous and previous['event'] == 'snapshot':
+                    event = carry_progress_sample(event, previous)
                 states[rank] = event
             if (self.phase_samples is not None and kind == 'snapshot' and
                     (event.get('wait_probe') is True or event.get('tree_wait_probe') is True)):
@@ -163,6 +195,8 @@ class Communicator:
                                  tree_references=self.tree_references):
             if item['category'] != 'hang':
                 continue
+            if item['kind'] == 'resolved':
+                add_late_entry_evidence(item, states, self.world, self.rank_hosts, self.cfg.hang_s)
             if (self.last_hang is not None and self.last_hang[:2] == (item['op_count'], 'H1')
                     and item['kind'] == 'H2'):
                 known_signatures = {
@@ -171,10 +205,19 @@ class Communicator:
                 }
                 if len(known_signatures) <= 1:
                     continue
-            key = (item['op_count'], item['kind'], tuple(item['roots']))
+            # A provisional absence set remains available to explicit wait-edge
+            # matching even when it is unsafe to promote the set to roots.
+            key = (item['op_count'], item.get('candidate_kind', item['kind']),
+                   tuple(item.get('missing_ranks', item['roots'])))
             if key != self.last_hang:
                 self.last_hang = key
                 self.emit(item)
+
+    def report_blocked_signature(self, states):
+        item = blocked_signature_mismatch(self.comm, self.next_op, states, self.world, self.unobserved_collective)
+        if item is not None and item != self.last_blocked_signature:
+            self.last_blocked_signature = item
+            self.emit(item)
 
     def surviving_snapshots(self, loss):
         rank, last_op = loss['rank'], loss['last_op_count']
@@ -230,15 +273,34 @@ class Communicator:
             return
         while (states := self.pending.get(self.next_op)) is not None:
             kinds = {e['event'] for e in states.values()}
+            lifecycle_only = any(fence_record(e) for e in states.values())
             if len(states) != self.world or not kinds <= {'complete', 'skipped'}:
-                if allow_partial_hang and 'skipped' not in kinds:
-                    self.diagnose_hang(states)
+                if allow_partial_hang and not kinds.intersection(('skipped', 'dropped')) and not lifecycle_only:
+                    if self.unobserved_collective is not None:
+                        self.report_blocked_signature(states)
+                    elif self.admission_reported != self.next_op:
+                        mismatch = admission_mismatch(self.comm, self.next_op, states, self.world)
+                        if mismatch:
+                            self.admission_reported = self.next_op
+                            self.emit(mismatch)
+                        else:
+                            self.diagnose_hang(states)
                 break
             op = self.next_op
             reason = aligned_exclusion(states, self.world) if 'skipped' in kinds else None
             if 'skipped' in kinds and reason is None:
                 self.mark_gap(op, 'operation exclusions did not align across ranks')
                 return
+            if lifecycle_only:
+                if not fence_completion(states, self.world):
+                    self.mark_gap(op, 'inconsistent launch fence evidence')
+                    return
+                if not all(e.get('_entry_matched') for e in states.values() if fence_record(e)):
+                    break
+            if self.unobserved_collective is not None and not (reason or lifecycle_only) and not allow_partial_hang:
+                break
+            if self.unobserved_collective is not None and not (reason or lifecycle_only):
+                self.report_blocked_signature(states)
             self.next_op += 1
             del self.pending[op]
             start = states[0]['mono_ns' if states[0]['event'] == 'skipped' else 'start_mono_ns']
@@ -248,12 +310,22 @@ class Communicator:
             self.rank0_entry_ns = start
             if reason:
                 self.emit(exclusion_report(self.comm, op, reason))
+                if reason == UNOBSERVED_COLLECTIVE and self.unobserved_collective is None:
+                    self.unobserved_collective = op
+                continue
+            if lifecycle_only:
+                continue
+            if self.unobserved_collective is not None:
+                if completion_checkpoint(states, self.world, self.cfg):
+                    self.unobserved_collective = None
+                    self.last_blocked_signature = None
                 continue
             if all(barrier(e) for e in states.values()):
                 continue
             mismatch = completed_mismatch(self.comm, op, states, self.world)
             if mismatch:
-                self.emit(mismatch)
+                if self.admission_reported != op:
+                    self.emit(mismatch)
             else:
                 self.diagnose_hang(states)
                 heapq.heappush(self.completed_by_time, (states[0]['mono_ns'], op, states))
@@ -280,7 +352,7 @@ class LiveAnalysis:
         self.cfg, self.emit = cfg, self.pipeline.annotate if self.pipeline is not None else emit
         self.comms = {}
         self.cross_domain = CrossDomainWaits()
-        self.clocks = ClockBounds() if cfg.tree_cross_host_phases else None
+        self.clocks = ClockBounds() if (cfg.tree_cross_host_phases or cfg.ring_wait_phases) else None
         self.events = Counter()
         self.completed = Counter()
         self.first_complete_ns = None
@@ -320,6 +392,8 @@ class LiveAnalysis:
             if len(state.ended) == state.world:
                 if state.pending:
                     state.mark_gap(state.next_op, 'rank streams closed with incomplete operations')
+                if self.cfg.flush_last_window and not state.gap:
+                    state.window.flush()
                 self.gaps += int(state.gap)
                 del self.comms[comm]
         if allow_partial_hang:
