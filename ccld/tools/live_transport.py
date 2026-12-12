@@ -10,6 +10,7 @@ from itertools import groupby
 from operator import itemgetter
 import os
 from pathlib import Path
+import resource
 import secrets
 import signal
 import socket
@@ -68,12 +69,51 @@ class NodeBuffer:
         self.waits = {}
         self.published_waits = {}
         self.next_wait_id = 0
+        self.native_wait_enabled = os.environ.get('CCLD_HANDOFF_TRANSPARENT_WAITS') == '1'
+        self.native_waits = defaultdict(list)
+        self.native_seen = {}
+        self.native_completed = {}
+        self.native_active = 0
 
     def append(self, raw):
         if self.pathvector is not None and not self.pathvector.offer(raw):
             return
         self.records[self.end % len(self.records)] = raw
         self.end += 1
+        if self.native_wait_enabled and len(raw) == RECORD_BYTES and raw[8] == 4:
+            event = Event.from_buffer_copy(raw)
+            producer = event.hash, event.seq, event.rank
+            self.native_completed[producer] = event.nowNs
+            if len(self.native_completed) > 8192:
+                self.native_completed.pop(next(iter(self.native_completed)))
+            for fields in self.native_waits.pop(producer, ()):
+                self.native_active -= 1
+                self.append(evidence_record(*fields, state=2, source=b'transparent_device'))
+
+    def native_edge(self, consumer, producer, world, began, observed, host):
+        if not self.native_wait_enabled:
+            return False
+        identity = (producer, consumer, began, observed, host)
+        if identity in self.native_seen:
+            return True
+        expired = host or producer in self.native_completed
+        if not expired and self.native_active >= 1024:
+            return False
+        self.native_seen[identity] = True
+        if len(self.native_seen) > 8192:
+            self.native_seen.pop(next(iter(self.native_seen)))
+        self.next_wait_id += 1
+        fields = consumer, producer, world, self.next_wait_id
+        source = b'transparent_host' if host else b'transparent_device'
+        # The edge becomes available at the consumer's real entry, including
+        # for host waits whose earlier interval had no known consumer.
+        self.append(evidence_record(*fields, state=1, observed=observed, source=source))
+        if expired:
+            self.append(evidence_record(*fields, state=2, source=source))
+        else:
+            self.native_waits[producer].append(fields)
+            self.native_active += 1
+        return True
 
     def bind_rank(self, process, identity):
         self.process_streams[process][identity] += 1
@@ -98,6 +138,20 @@ class NodeBuffer:
             if owner == process and any((c[0], c[2]) == (comm, rank) or (p[0], p[2]) == (comm, rank)
                                         for c, p, _, _ in records):
                 del self.waits[wait_id]
+        if self.native_wait_enabled:
+            for producer, pending in list(self.native_waits.items()):
+                remaining = []
+                for fields in pending:
+                    consumer = fields[0]
+                    if (comm, rank) in (producer[::2], consumer[::2]):
+                        self.native_active -= 1
+                        self.append(evidence_record(*fields, state=2, source=b'transparent_device'))
+                    else:
+                        remaining.append(fields)
+                if remaining:
+                    self.native_waits[producer] = remaining
+                else:
+                    del self.native_waits[producer]
 
     def capture_shared_waits(self):
         active = {}
@@ -508,6 +562,11 @@ async def serve(path, bind, port, capacity, token, compress=True, *, scope=False
             except OSError as error:
                 print(f'CCL-D Path-Vector socket receipt failed: {error}',
                       file=sys.stderr, flush=True)
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        print(json.dumps(dict(records=node.end, stream_failures=node.failed,
+                              connections_at_shutdown=node.active,
+                              cpu_seconds=usage.ru_utime + usage.ru_stime,
+                              maxrss_kib=usage.ru_maxrss)), flush=True)
 
 
 def main():

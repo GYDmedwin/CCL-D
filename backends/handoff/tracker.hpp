@@ -1,6 +1,8 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <shared_mutex>
@@ -43,25 +45,180 @@ inline const char* label(State s) {
   return names[static_cast<unsigned>(s)];
 }
 struct Answer { State state; uint64_t generation; };
+
+struct ShadowSlot {
+  std::atomic<unsigned> references{};
+  Scope scope{};
+  Handle handle{};
+};
+
+// The event, an unconsumed stream wait, and its operation can each own the
+// same generation. A slot is reusable only after all three release it.
+class ShadowLease {
+  ShadowSlot* slot{};
+public:
+  ShadowLease() = default;
+  explicit ShadowLease(ShadowSlot* selected) : slot(selected) {
+    slot->references.fetch_add(1,std::memory_order_relaxed);
+  }
+  ShadowLease(const ShadowLease& other) : slot(other.slot) {
+    if (slot) slot->references.fetch_add(1,std::memory_order_relaxed);
+  }
+  ShadowLease& operator=(const ShadowLease& other) {
+    if (slot==other.slot) return *this;
+    if (other.slot) other.slot->references.fetch_add(1,std::memory_order_relaxed);
+    release();
+    slot=other.slot;
+    return *this;
+  }
+  ~ShadowLease() { release(); }
+  void release() {
+    if (!slot) return;
+    slot->references.fetch_sub(1,std::memory_order_release);
+    slot=nullptr;
+  }
+  explicit operator bool() const { return slot!=nullptr; }
+  Handle handle() const { return slot->handle; }
+};
+
+class ShadowPool {
+  struct Device {
+    std::mutex lock;
+    std::array<ShadowSlot,32> slots{};
+  };
+  std::array<Device,256> devices{};
+public:
+  template<class Create, class Record> ShadowLease anchor(Scope scope,Create create,Record record) {
+    if (!scope.known() || static_cast<size_t>(scope.device)>=devices.size()) return {};
+    auto& device=devices[scope.device];
+    std::lock_guard<std::mutex> lock(device.lock);
+    for (auto& slot:device.slots) {
+      if (slot.references.load(std::memory_order_acquire) || (slot.handle && !(slot.scope==scope))) continue;
+      if (!slot.handle) {
+        slot.handle=create(scope);
+        if (!slot.handle) return {};
+        slot.scope=scope;
+      }
+      if (!record(slot.handle)) return {};
+      return ShadowLease(&slot);
+    }
+    return {};
+  }
+};
+
+struct NoAnchor {
+  ShadowLease operator()(Scope) const { return {}; }
+};
+
+struct OpKey {
+  uint64_t comm{}, op{};
+  int rank{-1};
+  explicit operator bool() const { return op && rank>=0; }
+  bool operator==(const OpKey& other) const {
+    return comm==other.comm && op==other.op && rank==other.rank;
+  }
+};
+
+inline uint64_t monotonic_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+struct WaitSource {
+  OpKey key{};
+  uint64_t started{};
+  bool ambiguous{};
+  const std::atomic<uint64_t>* live{};
+  uint64_t generation{};
+  bool active() const { return key && (!live || live->load(std::memory_order_acquire)==generation); }
+  void merge(WaitSource next) {
+    if (key && !active()) *this={};
+    if (next.key && !next.active()) return;
+    if (!next.key && !next.ambiguous) return;
+    if (ambiguous || next.ambiguous || (key && !(key==next.key))) {
+      *this={};
+      ambiguous=true;
+    } else if (!key) {
+      *this=next;
+    }
+  }
+};
+
+struct WaitEdge {
+  OpKey producer{},consumer{};
+  uint64_t started{},observed{};
+  // A host observation is reported only after the real consumer enters.
+  uint64_t host{};
+};
+
+struct WorkWaitTarget {
+  Handle stream{};
+  Scope scope{};
+};
+
+enum class WorkWaitResult { inactive,stale,unbound,observed };
+
 struct Ticket {
   Handle event{}, producer{}, consumer{};
   Scope scope{};
   uint64_t generation{};
   State reason{State::unbound};
   Why why{Why::no_wait};
+  ShadowLease shadow{};
+  bool producer_ready{};
+  uint64_t mixed_submission{};
 };
 inline uint64_t hash(uint64_t x) {
   x ^= x >> 30; x *= UINT64_C(0xbf58476d1ce4e5b9);
   x ^= x >> 27; x *= UINT64_C(0x94d049bb133111eb);
   return x ^ (x >> 31);
 }
+#if defined(HANDOFF_HIP) && defined(HANDOFF_PRODUCTION)
+// Per-thread writers never share a lane. Storage belongs to the tracker, so
+// live queries can count threads that have exited and never follow TLS pointers.
+class HotCount {
+  struct alignas(64) Lane { std::atomic<uint64_t> count{}; };
+  static constexpr unsigned capacity=16;
+  std::array<Lane,capacity> lanes{};
+  Lane overflow{};
+  static unsigned acquire_lane() {
+    static std::atomic<unsigned> claimed{};
+    auto slot=claimed.load(std::memory_order_relaxed);
+    while (slot<capacity &&
+           !claimed.compare_exchange_weak(slot,slot+1,std::memory_order_relaxed)) {}
+    return slot;
+  }
+public:
+  void operator++() {
+    static thread_local const unsigned slot=acquire_lane();
+    if (slot<capacity) {
+      auto& counter=lanes[slot].count;
+      counter.store(counter.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
+    } else {
+      overflow.count.fetch_add(1,std::memory_order_relaxed);
+    }
+  }
+  uint64_t load(std::memory_order order=std::memory_order_relaxed) const {
+    uint64_t count=overflow.count.load(order);
+    for (const auto& lane:lanes) count+=lane.count.load(order);
+    return count;
+  }
+  operator uint64_t() const { return load(); }
+};
+#else
+using HotCount=std::atomic<uint64_t>;
+#endif
+
 class Tracker {
   struct Event {
     Handle handle{}, producer{};
     Scope scope{};
-    uint64_t generation{}, producer_epoch{};
+    uint64_t generation{}, producer_epoch{}, mixed_submission{};
     bool alive{}, recorded{}, interested{};
+    bool learned_bridge{};
     Why why{Why::event_unrecorded};
+    ShadowLease shadow{};
+    WaitSource source{};
     bool vacant() const { return !alive; }
   };
   struct Stream {
@@ -71,14 +228,35 @@ class Tracker {
     std::thread::id submitter{};
     uint64_t epoch{};
     bool waited{}, communication{};
+    WaitSource last_collective{};
+    WaitSource incoming{};
+    std::thread::id wait_owner{};
     bool vacant() const { return !handle; }
   };
   struct Operation {
+    struct Retained {
+      uint64_t comm{},op{};
+      Ticket ticket{};
+    };
     std::mutex lock;
     uint64_t comm{}, op{};
     int member{-1};
     Ticket ticket{};
-    bool present{};
+    bool present{}, active{};
+    std::atomic<uint64_t> live{};
+    std::array<Retained,2> displaced{};
+    size_t next_displaced{};
+    bool matches(uint64_t c,uint64_t o) const { return present && comm==c && op==o; }
+    Ticket* retained(uint64_t c,uint64_t o) {
+      for (auto& old:displaced) if (old.op && old.comm==c && old.op==o) return &old.ticket;
+      return nullptr;
+    }
+    bool preserve() {
+      auto& old=displaced[next_displaced++%displaced.size()];
+      const bool full=old.op!=0;
+      old={comm,op,ticket};
+      return full;
+    }
   };
   // Retain active identities. Reuse a vacancy after destroy, reject a new
   // identity when its set is full, and never evict an existing live handle.
@@ -101,15 +279,52 @@ class Tracker {
       return vacancy;
     }
   };
-  std::array<Bucket<Event>,256> events{};
+  ShadowPool shadows;
+  struct EventBucket : Bucket<Event> {
+#if defined(HANDOFF_HIP) && defined(HANDOFF_PRODUCTION)
+    uint64_t next_generation{}, limit{};
+#endif
+    uint64_t issue(std::atomic<uint64_t>& serial) {
+#if defined(HANDOFF_HIP) && defined(HANDOFF_PRODUCTION)
+      // The event mutex is held for creation and every record. Handles map
+      // to the same bucket after destroy/reuse. Reserve distinct ID blocks
+      // from the same allocator as operation and stream epochs.
+      if (next_generation==limit) {
+        constexpr uint64_t block=256;
+        next_generation=serial.fetch_add(block,std::memory_order_relaxed);
+        limit=next_generation+block;
+      }
+      return next_generation++;
+#else
+      return serial.fetch_add(1,std::memory_order_relaxed);
+#endif
+    }
+  };
+  std::array<EventBucket,256> events{};
   std::array<Bucket<Stream>,32> streams{};
   std::array<Operation, 8192> operations{};
   std::atomic<uint64_t> serial{1};
   std::shared_mutex query_gate;
-  bool unsupported{};
+  std::atomic<bool> unsupported{};
+  const bool shadow_enabled, wait_enabled, mixed_shadow_enabled;
+  std::mutex edge_lock;
+  std::condition_variable edge_ready;
+  std::array<WaitEdge,256> edges{};
+  size_t edge_read{}, edge_size{};
+  bool edge_relay_closed{};
+  struct ThreadWait {
+    const Tracker* owner{};
+    WaitSource host{};
+    Scope implicit_scope{};
+    Handle implicit_stream{};
+    WaitSource implicit{};
+  };
   auto& event(Handle h) { return events[hash(h)%events.size()]; }
   auto& stream(Handle h) { return streams[hash(h)%streams.size()]; }
   std::array<std::atomic<bool>,256> default_communication{};
+  // Stream creation exposes actual handles, not the reserved HIP aliases.
+  // Preserve the generic path if an unexpected 1/2 is ever registered.
+  std::atomic<unsigned> registered_implicit_handles{};
   Why producer_status(Handle producer,Scope sc,uint64_t* epoch) {
     if (producer<=2) {
       if (sc.device<0 || static_cast<size_t>(sc.device)>=default_communication.size())
@@ -127,9 +342,50 @@ class Tracker {
     return Why::bound;
   }
   Operation& operation(uint64_t c, uint64_t o) { return operations[hash(c ^ hash(o))%operations.size()]; }
+  ThreadWait& thread_state() {
+    static thread_local ThreadWait state;
+    if (state.owner!=this) { state={}; state.owner=this; }
+    return state;
+  }
+  bool active(OpKey key) {
+    if (!key) return false;
+    auto& o=operation(key.comm,key.op);
+    std::lock_guard<std::mutex> g(o.lock);
+    return o.present && o.active && o.comm==key.comm && o.op==key.op && o.member==key.rank;
+  }
+  void report(WaitSource source,OpKey consumer,bool host) {
+    if (unsupported.load(std::memory_order_relaxed) || !source.key || source.ambiguous ||
+        source.key.comm==consumer.comm || (!host && (!source.active() || !active(source.key)))) return;
+    {
+      std::lock_guard<std::mutex> g(edge_lock);
+      if (edge_relay_closed) return;
+      if (edge_size==edges.size()) { ++wait_edges_dropped; return; }
+      edges[(edge_read+edge_size++)%edges.size()]={source.key,consumer,source.started,monotonic_ns(),host};
+      ++wait_edges;
+    }
+    edge_ready.notify_one();
+  }
+  size_t drain_locked(WaitEdge* output,size_t capacity) {
+    size_t count=0;
+    while (count<capacity && edge_size) {
+      output[count++]=edges[edge_read];
+      edge_read=(edge_read+1)%edges.size();
+      --edge_size;
+    }
+    return count;
+  }
 public:
-  std::atomic<uint64_t> records{}, waits{}, enters{}, bound{}, queries{}, native_queries{};
+  explicit Tracker(bool enable_shadow=false,bool enable_wait=false,bool enable_mixed_shadow=false)
+      : shadow_enabled(enable_shadow),wait_enabled(enable_wait),mixed_shadow_enabled(enable_mixed_shadow) {}
+  HotCount records{}, waits{}, enters{}, bound{};
+  std::atomic<uint64_t> queries{}, native_queries{};
   std::atomic<uint64_t> actual_native_queries{};
+  std::atomic<uint64_t> shadow_recorded{}, shadow_unavailable{}, shadow_queries{};
+  std::atomic<uint64_t> mixed_shadow_bound{}, mixed_shadow_queries{}, mixed_shadow_latches{};
+  std::atomic<uint64_t> ordinary_collision_relocations{}, ordinary_collision_retirements{};
+  std::atomic<uint64_t> mixed_collision_relocations{}, mixed_collision_retirements{};
+  std::atomic<uint64_t> wait_edges{},wait_edges_dropped{};
+  std::atomic<uint64_t> wait_relay_batches{};
 #ifdef HANDOFF_PRODUCTION
   // The healthy path retains only the six stable service counters.
   struct DiagnosticCount {
@@ -141,6 +397,7 @@ public:
   using DiagnosticCount=std::atomic<uint64_t>;
 #endif
   DiagnosticCount event_creates{},stream_creates{},context_reads{},device_reads{};
+  DiagnosticCount ordinary_shadow_recorded{},mixed_shadow_recorded{};
   struct ApiCounts {
     DiagnosticCount valid{},empty{},failed{};
     std::atomic<int> last_error{-1};
@@ -161,7 +418,14 @@ public:
   // Graph capture or context teardown makes future live queries unsafe.
   void disable_queries() {
     std::unique_lock<std::shared_mutex> g(query_gate);
-    unsupported = true;
+    unsupported.store(true,std::memory_order_relaxed);
+  }
+  template<class Create,class Record> ShadowLease anchor(Scope sc,Create create,Record record) {
+    if (unsupported.load(std::memory_order_relaxed)) return {};
+    auto lease=shadows.anchor(sc,create,record);
+    if (lease) ++shadow_recorded;
+    else ++shadow_unavailable;
+    return lease;
   }
   void event_created(Handle h, Scope sc) {
     auto& bucket=event(h); std::lock_guard<std::mutex> g(bucket.lock);
@@ -171,42 +435,58 @@ public:
     auto& e=*selected;
     e.handle=h; e.scope=sc; e.alive=true; e.recorded=false;
     e.interested=false;
+    e.learned_bridge=false;
+    e.mixed_submission=0;
+    e.shadow.release();
+    e.source={};
     e.why=Why::event_unrecorded;
-    e.generation=serial.fetch_add(1, std::memory_order_relaxed);
+    e.generation=bucket.issue(serial);
   }
   void stream_created(Handle h, Scope sc) {
+    if (h==1 || h==2) registered_implicit_handles.fetch_or(1u<<h,std::memory_order_release);
     auto& bucket=stream(h); std::lock_guard<std::mutex> g(bucket.lock);
     ++stream_creates;
     auto* selected=bucket.reserve(h);
     if (!selected) { ++stream_capacity_rejections; return; }
     auto& s=*selected;
     s.handle=h; s.scope=sc; s.waited=false; s.communication=false;
+    s.pending={};
+    s.last_collective={}; s.incoming={}; s.wait_owner={};
     s.epoch=serial.fetch_add(1,std::memory_order_relaxed);
   }
   template<class F> auto stream_destroy(Handle h, F call) {
     auto& bucket=stream(h); std::lock_guard<std::mutex> g(bucket.lock);
     auto& s=bucket.lookup(h);
-    if (s.handle==h) { s.handle=0; s.scope={}; s.waited=false; }
+    if (s.handle==h) { s.handle=0; s.scope={}; s.waited=false; s.pending={}; }
     return call();
   }
   template<class F> auto destroy(Handle h, F call) {
     auto& bucket=event(h); std::lock_guard<std::mutex> g(bucket.lock);
     auto& e=bucket.lookup(h);
     // Invalidate before calling the runtime, even if its error is asynchronous.
-    if (e.handle==h) { e.alive=false; e.recorded=false; }
+    if (e.handle==h) { e.alive=false; e.recorded=false; e.shadow.release(); e.source={}; }
     return call();
   }
-  template<class F> auto record(Handle h, Handle producer, bool ordinary, F call) {
+  template<class F,class A=NoAnchor> auto record(Handle h, Handle producer, bool ordinary, F call,
+                                                 A make_shadow={},bool armed=false,bool shadow_allowed=true) {
+    if (wait_enabled)
+      return record_deferred(h,producer,ordinary,call,[]{ return Scope{}; },make_shadow,armed,0,shadow_allowed);
     auto& bucket=event(h); std::lock_guard<std::mutex> g(bucket.lock);
     auto& e=bucket.lookup(h);
     auto rc=call();
     ++records;
     if (e.handle==h && e.alive) {
-      e.generation=serial.fetch_add(1,std::memory_order_relaxed);
+      e.generation=bucket.issue(serial);
       e.producer=producer; e.producer_epoch=0;
       e.why=rc!=0 ? Why::failed_record : !ordinary ? Why::nonordinary_record : !e.scope.known() ?
           Why::event_no_scope : producer_status(producer,e.scope,&e.producer_epoch);
       e.recorded=e.why==Why::bound;
+      e.shadow.release();
+      e.source={};
+      if (shadow_enabled && shadow_allowed && e.recorded && (e.learned_bridge || armed)) {
+        e.shadow=make_shadow(e.scope);
+        if (e.shadow) ++ordinary_shadow_recorded;
+      }
     }
     return rc;
   }
@@ -214,21 +494,51 @@ public:
   // backend's ownership scope. An explicit producer supplies its cached scope.
   // Discover a default stream's scope on the next successful record of an
   // event already observed at a collective entry.
-  template<class F,class G> auto record_deferred(Handle h,Handle producer,bool ordinary,F call,G default_scope) {
+  template<class F,class G,class A=NoAnchor> auto record_deferred(Handle h,Handle producer,bool ordinary,F call,
+      G default_scope,A make_shadow={},bool armed=false,uint64_t submission=0,bool shadow_allowed=true) {
     auto& eb=event(h);
+    auto owned_event=[&](int rc) -> Event& {
+      auto& old=eb.lookup(h);
+      if (h && (!old.alive || old.handle!=h) && rc==0 && ordinary && armed && (shadow_enabled || wait_enabled)) {
+        if (auto* learned=eb.reserve(h)) {
+          *learned={};
+          learned->handle=h;
+          learned->alive=true;
+          return *learned;
+        }
+      }
+      return old;
+    };
     auto update=[&](Event& e,int rc,Why reason,uint64_t epoch) {
       ++records;
       if (e.handle!=h || !e.alive) return;
-      e.generation=serial.fetch_add(1,std::memory_order_relaxed);
+      e.generation=eb.issue(serial);
       e.producer=producer; e.producer_epoch=epoch;
       e.why=rc!=0 ? Why::failed_record : !ordinary ? Why::nonordinary_record : reason;
       e.recorded=e.why==Why::bound;
+      e.shadow.release();
+      e.mixed_submission=0;
+      if (shadow_enabled && shadow_allowed && e.recorded && (e.learned_bridge || armed)) {
+        e.shadow=make_shadow(e.scope);
+        if (e.shadow) ++ordinary_shadow_recorded;
+      }
+      // A mixed stream can supply this submission's input boundary. Keep it
+      // separate from the producer evidence returned by legacy QUERY.
+      if (shadow_enabled && shadow_allowed && mixed_shadow_enabled && submission && e.scope.known() &&
+          e.why==Why::producer_is_communication) {
+        e.shadow=make_shadow(e.scope);
+        if (e.shadow) {
+          e.mixed_submission=submission;
+          ++mixed_shadow_recorded;
+        }
+      }
+      e.source={};
     };
     if (producer>2) {
-      auto& sb=stream(producer); std::scoped_lock g(eb.lock,sb.lock);
-      auto& e=eb.lookup(h); auto& s=sb.lookup(producer);
+      auto& sb=stream(producer); std::lock_guard<std::mutex> event_guard(eb.lock), stream_guard(sb.lock);
       // Both lifetimes are stable across the original call and ownership proof.
       auto rc=call();
+      auto& e=owned_event(rc); auto& s=sb.lookup(producer);
       Why reason=Why::producer_unknown;
       if (s.handle==producer && s.scope.known() && e.handle==h && e.alive && rc==0 && ordinary) {
         if (!e.scope.known()) e.scope=s.scope;
@@ -236,24 +546,78 @@ public:
             s.communication ? Why::producer_is_communication : Why::bound;
       }
       update(e,rc,reason,s.epoch);
+      if (wait_enabled && rc==0 && ordinary && e.handle==h && e.alive && s.handle==producer && e.scope==s.scope) {
+        if (s.communication && s.last_collective.key) {
+          e.source=s.last_collective;
+        } else if (s.wait_owner==std::this_thread::get_id()) {
+          e.source=s.incoming;
+          if (armed) s.incoming={};
+        }
+      }
       return rc;
     }
     std::lock_guard<std::mutex> g(eb.lock);
-    auto& e=eb.lookup(h);
     auto rc=call();
-    if (e.handle==h && e.alive && rc==0 && ordinary && e.interested && !e.scope.known())
+    auto& e=owned_event(rc);
+    if (e.handle==h && e.alive && rc==0 && ordinary &&
+        (e.interested || ((shadow_enabled || wait_enabled) && armed)) && !e.scope.known())
       e.scope=default_scope();
     uint64_t epoch=0;
     const auto reason=e.scope.known() ? producer_status(producer,e.scope,&epoch) : Why::cold_scope;
     update(e,rc,reason,epoch);
+    if (wait_enabled && e.recorded) {
+      auto& caller=thread_state();
+      if (caller.implicit_stream==producer && caller.implicit_scope==e.scope) {
+        e.source=caller.implicit;
+        if (armed) caller.implicit={};
+      }
+    }
     return rc;
   }
-  template<class F> auto wait(Handle consumer, Handle h, bool ordinary, F call) {
-    auto& eb=event(h); auto& sb=stream(consumer);
-    std::scoped_lock guard(eb.lock,sb.lock);
+ private:
+  void propagate_wait(const Event& e,Handle h,Handle consumer,bool ordinary,int rc,Stream* stream) {
+    if (!wait_enabled || rc!=0 || !ordinary || e.handle!=h || !e.alive || !e.scope.known()
+        || (!e.source.key && !e.source.ambiguous) || e.producer==consumer) return;
+    auto source=e.source;
+    if (!source.started) source.started=monotonic_ns();
+    if (consumer<=2) {
+      auto& caller=thread_state();
+      if (!(caller.implicit_scope==e.scope) || caller.implicit_stream!=consumer) {
+        caller.implicit_scope=e.scope;
+        caller.implicit_stream=consumer;
+        caller.implicit={};
+      }
+      caller.implicit.merge(source);
+    } else if (stream->handle==consumer && stream->scope==e.scope) {
+      if (stream->wait_owner!=std::this_thread::get_id()) stream->incoming={};
+      stream->wait_owner=std::this_thread::get_id();
+      stream->incoming.merge(source);
+    }
+  }
+
+ public:
+  template<class F> auto wait(Handle consumer, Handle h, bool ordinary, F call,
+                             uint64_t submission=0,bool* implicit_only=nullptr) {
+    auto& eb=event(h);
+    if (implicit_only && consumer<=2) {
+      std::lock_guard<std::mutex> guard(eb.lock);
+      // Zero never resolves a Stream entry. For aliases 1/2, a creation
+      // publishes the sticky bit before making any such entry visible.
+      if (!consumer || !(registered_implicit_handles.load(std::memory_order_acquire)&(1u<<consumer))) {
+        auto& e=eb.lookup(h);
+        const auto rc=call();
+        ++waits;
+        propagate_wait(e,h,consumer,ordinary,rc,nullptr);
+        *implicit_only=true;
+        return rc;
+      }
+    }
+    auto& sb=stream(consumer);
+    std::lock_guard<std::mutex> event_guard(eb.lock), stream_guard(sb.lock);
     auto& e=eb.lookup(h); auto& s=sb.lookup(consumer);
-    auto rc=call();
+    const auto rc=call();
     ++waits;
+    propagate_wait(e,h,consumer,ordinary,rc,&s);
     if (s.handle!=consumer || !s.scope.known()) return rc;
     Ticket t{};
     if (s.waited) { t.reason=State::ambiguous; t.why=Why::multiple_waits; }
@@ -261,25 +625,47 @@ public:
     else if (!ordinary) t.why=Why::nonordinary_wait;
     else if (e.handle!=h) t.why=eb.refused.contains(h) ? Why::event_capacity : Why::event_unknown;
     else if (!e.alive) t.why=Why::event_destroyed;
-    else if (!e.recorded && e.why==Why::cold_scope) {
+    else if (submission && e.mixed_submission==submission && e.shadow &&
+             consumer>2 && e.producer!=consumer && e.scope==s.scope) {
+      t={h,e.producer,consumer,e.scope,e.generation,State::pending,e.why,e.shadow};
+      t.mixed_submission=submission;
+    } else if (!e.recorded && e.why==Why::cold_scope) {
       // Carries an interest hint only. Such a ticket can never reach EventQuery.
       t={h,e.producer,consumer,{},e.generation,State::unbound,Why::cold_scope};
     } else if (!e.recorded) t.why=e.why;
     else if (!(s.scope==e.scope)) t.why=Why::event_scope_mismatch;
     else if (consumer<=2) t.why=Why::implicit_consumer;
     else if (e.producer==consumer) t.why=Why::producer_same_stream;
-    else t={h,e.producer,consumer,e.scope,e.generation,State::pending,Why::bound};
+    else t={h,e.producer,consumer,e.scope,e.generation,State::pending,Why::bound,e.shadow};
     s.pending=t; s.waited=true; s.submitter=std::this_thread::get_id();
     return rc;
   }
-  void enter(uint64_t comm, uint64_t op, int member, int device, Handle consumer, bool published=true) {
+  void enter(uint64_t comm, uint64_t op, int member, int device, Handle consumer,
+             bool published=true,uint64_t submission=0) {
     Ticket t{};
+    const OpKey key{comm,op,member};
+    auto& o=operation(comm,op);
+    const auto epoch=wait_enabled && published ? serial.fetch_add(1,std::memory_order_relaxed) : 0;
+    WaitSource device_wait;
+    WaitSource host_wait;
+    if (wait_enabled) {
+      auto& caller=thread_state();
+      host_wait=caller.host;
+      caller.host={};
+    }
     if (consumer<=2 && device>=0 && static_cast<size_t>(device)<default_communication.size())
       default_communication[device].store(true,std::memory_order_relaxed);
     {
       auto& bucket=stream(consumer); std::lock_guard<std::mutex> g(bucket.lock);
       auto& s=bucket.lookup(consumer);
-      if (s.handle==consumer && s.scope.device==device) s.communication=true;
+      if (s.handle==consumer && s.scope.device==device) {
+        s.communication=true;
+        if (wait_enabled) {
+          s.last_collective=published ? WaitSource{key,0,false,&o.live,epoch} : WaitSource{};
+          if (s.wait_owner==std::this_thread::get_id()) device_wait=s.incoming;
+          s.incoming={};
+        }
+      }
       if (s.handle!=consumer) t.why=bucket.refused.contains(consumer) ? Why::consumer_capacity : Why::consumer_unknown;
       else if (!s.scope.known()) t.why=Why::consumer_no_scope;
       if (s.handle==consumer && s.waited) {
@@ -287,19 +673,56 @@ public:
           t=s.pending;
         else t.why=s.scope.device!=device ? Why::consumer_device_mismatch : Why::other_submitter;
         s.waited=false; // Also clear on dropped or unmatched submissions.
+        s.pending={};
       }
     }
     if (!published) return;
-    if (t.why==Why::cold_scope && t.event) {
+    if (t.mixed_submission && t.mixed_submission!=submission) t={};
+    if ((t.why==Why::cold_scope || (shadow_enabled && t.why==Why::bound)) && t.event) {
       auto& eb=event(t.event); std::lock_guard<std::mutex> guard(eb.lock);
       auto& e=eb.lookup(t.event);
-      if (e.handle==t.event && e.alive && e.generation==t.generation) e.interested=true;
+      if (e.handle==t.event && e.alive && e.generation==t.generation) {
+        e.interested=true;
+        if (t.why==Why::bound) e.learned_bridge=true;
+      }
     }
-    uint64_t ordinal=++enters;
-    auto& o=operation(comm,op); std::lock_guard<std::mutex> g(o.lock);
-    if (o.present && o.comm==comm && o.op==op) { t.reason=State::ambiguous; t.why=Why::duplicate_op; }
-    o.comm=comm; o.op=op; o.member=member; o.ticket=t; o.present=true;
-    if (t.reason==State::pending) ++bound;
+#ifdef HANDOFF_PRODUCTION
+    ++enters;
+#else
+    const uint64_t ordinal=++enters;
+#endif
+    {
+      std::lock_guard<std::mutex> g(o.lock);
+      if (o.matches(comm,op)) { t.reason=State::ambiguous; t.why=Why::duplicate_op; }
+      else if (o.present && o.ticket.reason==State::pending && (o.ticket.shadow || o.ticket.producer_ready)) {
+        // Only immutable shadow evidence is safe to move out of the direct
+        // slot. Original event handles can have been recorded again already.
+        const bool retired=o.preserve();
+        if (o.ticket.mixed_submission) {
+          ++mixed_collision_relocations;
+          if (retired) ++mixed_collision_retirements;
+        } else {
+          ++ordinary_collision_relocations;
+          if (retired) ++ordinary_collision_retirements;
+        }
+      }
+      o.comm=comm; o.op=op; o.member=member; o.ticket=t; o.present=true;
+      o.active=t.why!=Why::duplicate_op;
+      if (wait_enabled) o.live.store(o.active ? epoch : 0,std::memory_order_release);
+    }
+    if (wait_enabled && t.why!=Why::duplicate_op) {
+      if (host_wait.key && device_wait.key && !(host_wait.key==device_wait.key)) {
+        // Both events exist, but this bounded witness cannot separate the
+        // two independent sources. Do not emit an assumed primary edge.
+        host_wait={}; device_wait={};
+      }
+      if (host_wait.key) report(host_wait,key,true);
+      else report(device_wait,key,false);
+    }
+    if (t.reason==State::pending) {
+      if (t.mixed_submission) ++mixed_shadow_bound;
+      else ++bound;
+    }
     ++reasons[static_cast<size_t>(t.why)];
 #ifndef HANDOFF_PRODUCTION
     if (t.why==Why::cold_scope) {
@@ -312,17 +735,151 @@ public:
   }
   void discard(uint64_t comm, uint64_t op) {
     auto& o=operation(comm,op); std::lock_guard<std::mutex> g(o.lock);
-    if (o.present && o.comm==comm && o.op==op) o.ticket.reason=State::unsupported;
+    if (o.matches(comm,op)) {
+      o.ticket.reason=State::unsupported;
+      o.ticket.shadow.release();
+      o.active=false;
+      o.live.store(0,std::memory_order_release);
+    } else if (auto* ticket=o.retained(comm,op)) {
+      ticket->reason=State::unsupported;
+      ticket->shadow.release();
+    }
   }
-  template<class F> Answer query(uint64_t comm, uint64_t op, uint64_t expected, F driver) {
+  void complete(uint64_t comm,uint64_t op) {
+    auto& o=operation(comm,op); std::lock_guard<std::mutex> g(o.lock);
+    Ticket* ticket=nullptr;
+    if (o.matches(comm,op)) {
+      o.active=false;
+      o.live.store(0,std::memory_order_release);
+      ticket=&o.ticket;
+    } else {
+      ticket=o.retained(comm,op);
+    }
+    if (ticket && ticket->shadow) {
+      ticket->producer_ready=true;
+      ticket->shadow.release();
+    }
+  }
+  OpKey event_source(Handle h) {
+    if (!wait_enabled) return {};
+    auto& bucket=event(h); std::lock_guard<std::mutex> g(bucket.lock);
+    auto& e=bucket.lookup(h);
+    return e.handle==h && e.alive && !e.source.ambiguous ? e.source.key : OpKey{};
+  }
+  OpKey stream_source(Handle h) {
+    if (!wait_enabled || h<=2) return {};
+    auto& bucket=stream(h); std::lock_guard<std::mutex> g(bucket.lock);
+    auto& s=bucket.lookup(h);
+    if (s.handle!=h || !s.scope.known()) return {};
+    return s.communication ? s.last_collective.key : (s.incoming.ambiguous ? OpKey{} : s.incoming.key);
+  }
+  void host_synchronized(OpKey source,uint64_t started) {
+    if (wait_enabled && source && started) thread_state().host.merge({source,started,false});
+  }
+  // Only a known implicit stream can be handled here. The entry is
+  // immutable under this lock and merge never executes an external API.
+  bool try_implicit_wait(OpKey source,Handle consumer,Scope sc,uint64_t started) {
+    if (!wait_enabled || !source || consumer>2 || !sc.known() || !started) return false;
+    auto& slot=operation(source.comm,source.op);
+    std::unique_lock<std::mutex> guard(slot.lock,std::try_to_lock);
+    if (!guard.owns_lock() || !slot.matches(source.comm,source.op) ||
+        !slot.active || slot.member!=source.rank) return false;
+    const auto generation=slot.live.load(std::memory_order_acquire);
+    if (!generation) return false;
+    merge_implicit(source,consumer,sc,started,slot,generation);
+    return true;
+  }
+  void merge_implicit(OpKey source,Handle consumer,Scope scope,uint64_t started,
+                      Operation& slot,uint64_t generation) {
+    auto& caller=thread_state();
+    if (!(caller.implicit_scope==scope) || caller.implicit_stream!=consumer) {
+      caller.implicit_scope=scope;
+      caller.implicit_stream=consumer;
+      caller.implicit={};
+    }
+    caller.implicit.merge({source,started,false,&slot.live,generation});
+  }
+  template<class ResolveConsumer>
+  WorkWaitResult work_waited_target(OpKey source,ResolveConsumer resolve_consumer,uint64_t started,bool host,
+                                    uint64_t expected_generation=0,uint64_t* observed_generation=nullptr) {
+    if (!wait_enabled || !source || !started) return WorkWaitResult::inactive;
+    if (host) { host_synchronized(source,started); return WorkWaitResult::observed; }
+    auto& operation_state=operation(source.comm,source.op);
+    const auto generation=operation_state.live.load(std::memory_order_acquire);
+    if (!generation || (expected_generation && generation!=expected_generation) || !active(source))
+      return WorkWaitResult::inactive;
+    const auto [consumer,scope]=resolve_consumer();
+    if (operation_state.live.load(std::memory_order_acquire)!=generation) return WorkWaitResult::stale;
+    if (observed_generation) *observed_generation=generation;
+    if (!scope.known()) return WorkWaitResult::unbound;
+    if (consumer<=2) {
+      merge_implicit(source,consumer,scope,started,operation_state,generation);
+      return WorkWaitResult::observed;
+    }
+    WaitSource proof{source,started,false,&operation_state.live,generation};
+    auto& bucket=stream(consumer); std::lock_guard<std::mutex> g(bucket.lock);
+    auto& s=bucket.lookup(consumer);
+    if (s.handle!=consumer || !(s.scope==scope)) return WorkWaitResult::unbound;
+    if (s.wait_owner!=std::this_thread::get_id()) s.incoming={};
+    s.wait_owner=std::this_thread::get_id();
+    s.incoming.merge(proof);
+    return WorkWaitResult::observed;
+  }
+  template<class ResolveScope>
+  void work_waited_lazy(OpKey source,Handle consumer,ResolveScope resolve_scope,uint64_t started,bool host) {
+    work_waited_target(source,[&] { return WorkWaitTarget{consumer,resolve_scope()}; },started,host);
+  }
+  void work_waited(OpKey source,Handle consumer,Scope scope,uint64_t started,bool host) {
+    work_waited_lazy(source,consumer,[scope] { return scope; },started,host);
+  }
+  size_t drain(WaitEdge* output,size_t capacity) {
+    if (!wait_enabled || !output || !capacity) return 0;
+    std::lock_guard<std::mutex> g(edge_lock);
+    return drain_locked(output,capacity);
+  }
+  size_t wait_for_edges(WaitEdge* output,size_t capacity) {
+    if (!wait_enabled || !output || !capacity) return 0;
+    std::unique_lock<std::mutex> lock(edge_lock);
+    edge_ready.wait(lock,[this] { return edge_size || edge_relay_closed; });
+    if (!edge_size) return 0;
+    ++wait_relay_batches;
+    return drain_locked(output,capacity);
+  }
+  void close_edge_relay() {
+    {
+      std::lock_guard<std::mutex> lock(edge_lock);
+      edge_relay_closed=true;
+    }
+    edge_ready.notify_all();
+  }
+  template<class F> Answer query(uint64_t comm, uint64_t op, uint64_t expected, F driver,
+                                bool shadow_only=false) {
     ++queries;
     std::shared_lock<std::shared_mutex> active(query_gate);
-    if (unsupported) return {State::unsupported,0};
+    if (unsupported.load(std::memory_order_relaxed)) return {State::unsupported,0};
     auto& o=operation(comm,op); std::lock_guard<std::mutex> op_guard(o.lock);
-    if (!o.present || o.comm!=comm || o.op!=op) return {State::unbound,0};
-    const auto t=o.ticket;
+    auto* ticket=o.matches(comm,op) ? &o.ticket : shadow_only ? o.retained(comm,op) : nullptr;
+    if (!ticket) return {State::unbound,0};
+    auto& t=*ticket;
     if (t.reason!=State::pending) return {t.reason,0};
+    if (t.mixed_submission && !shadow_only) return {State::unbound,0};
     if (expected && expected!=t.generation) return {State::stale,t.generation};
+    if (t.producer_ready) {
+      if (t.mixed_submission) ++mixed_shadow_latches;
+      return {State::ready,t.generation};
+    }
+    if (t.shadow) {
+      ++native_queries;
+      ++shadow_queries;
+      if (t.mixed_submission) ++mixed_shadow_queries;
+      const auto result=driver(t.scope,t.shadow.handle());
+      if (result==State::ready) {
+        t.producer_ready=true;
+        t.shadow.release();
+      }
+      return {result,t.generation};
+    }
+    if (shadow_only) return {State::unbound,0};
     auto& bucket=event(t.event); std::lock_guard<std::mutex> g(bucket.lock);
     auto& e=bucket.lookup(t.event);
     if (e.handle==t.event && e.generation==t.generation && !e.alive) return {State::destroyed,t.generation};

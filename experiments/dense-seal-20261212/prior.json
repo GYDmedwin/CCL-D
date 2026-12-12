@@ -1,0 +1,59 @@
+{
+  "overlap": {
+    "status": "passed",
+    "expected": 1280,
+    "numerical_samples": 80,
+    "issues": [],
+    "warmup": {
+      "entered": 256,
+      "completed": 256,
+      "stale": 0,
+      "original": 0,
+      "first_pair_index_0_valid": 0,
+      "valid": 240,
+      "shadow_event": 15,
+      "first_pair_index_1_valid": 16,
+      "shadow_ready_latch": 225
+    },
+    "measured": {
+      "entered": 1280,
+      "completed": 1280,
+      "stale": 0,
+      "original": 0,
+      "valid": 1280,
+      "shadow_ready_latch": 1280
+    }
+  },
+  "fault": {
+    "bypass-0": {
+      "first": 24,
+      "rank": 32,
+      "op": 32,
+      "phase": 32,
+      "total": 32,
+      "edges": 8,
+      "unexpected": 0,
+      "healthy": 0,
+      "decoy": 0,
+      "merged": 0
+    },
+    "bypass-1": {
+      "first": 24,
+      "rank": 32,
+      "op": 32,
+      "phase": 32,
+      "total": 32,
+      "edges": 8,
+      "unexpected": 0,
+      "healthy": 0,
+      "decoy": 0,
+      "merged": 0
+    }
+  },
+  "hashes": {
+    "fault": "12763c726c4ba6036c3e3c21a67e06e2de46897eebcc146b89f5ec766c0af98d",
+    "overlap": "ad71357f72727471615e4a4f11a4690bece95d7242cfced2232beb01d7d10738",
+    "fault_score": "f013b69bc369b994aef9e32b250e945dd009da05381259b97af79bd5265e95e3",
+    "overlap_score": "f703885941345b762c315fdf681b99016e259c399b803f1a43c1ff7f1f22616f"
+  }
+}

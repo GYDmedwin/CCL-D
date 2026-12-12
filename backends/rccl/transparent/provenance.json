@@ -1,0 +1,21 @@
+{
+  "base_revision": "8cc57b6846976a9215565bcd1329d81a7c49b412",
+  "original_library_sha256": "b1164d346cdf499d852e61600404eed323a95fcb4badaf1248ad48535e87d607",
+  "relative_source_inputs": {
+    "ccld.cc": "4b7235e4a6e17f22d8cec8eb8e8441a279283ec835c89088ad169da513fe4318",
+    "enqueue.cc": "34f6cbeccbad504af3a846c5d5e7c65cba391ae05f3b99940c40cfc3b4260b81"
+  },
+  "optional_host_source_sha256": "8c3b752dcbc18b638a329ea058ca33085627f28fcf81bca987c6d3c970798cd7",
+  "launch_fence_header_sha256": "b38987ea560a9479bfa1c23ae6621352c385a9684d8d2e84c27ee8dc8ea93f6a",
+  "compiled_sources": {
+    "ccld.cc": {
+      "source_sha256": "69be4e59af1b2d60a90b3b54b04e64f36143ff898b6e00df5fb0a98af6bb5d28",
+      "object_sha256": "094b715c6ff7c0a94cd90143323b9bfad7d9ad2155b5f6b942c177462c0b90e6"
+    },
+    "enqueue.cc": {
+      "source_sha256": "8d32fa810239e721ad9a906a8f6ec931cd3a02f64c62c7d6461666d1ef95bfd2",
+      "object_sha256": "74824bfbe0a4b5605eb5ad7d4cdb90e60545b231abb57fbbdec09159bd89cdc4"
+    }
+  },
+  "candidate_sha256": "da4b245e07f0652ee8bfd9af90d3ff58db109dd45bd820bcee03a1d3fa41ed91"
+}

@@ -174,6 +174,8 @@ def decode_event(e, raw, allow_fragment=False):
             raise ValueError('invalid wait observation record')
         result.update(active=e.reserved == 1, wait_id=e.windowNs, producer_comm=f'{e.startNs:016x}',
                       producer_op=e.count, producer_rank=e.bytes)
+        if e.reason:
+            result['wait_source'] = text(e.reason)
     if e.type in (2, 3, 4) and e.mode & BUILTIN_REDUCTION:
         if not 1 <= e.frameGroups <= len(REDUCTIONS):
             raise ValueError('invalid builtin reduction')

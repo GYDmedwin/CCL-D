@@ -45,6 +45,37 @@ Set `NCCL_CCLD_COUNT_MODE=1` on RCCL training ranks to buffer the native
 progress counters in LDS for Ring/Simple or Tree/Simple AllReduce. The
 setting applies to the collective library in the package.
 
+The RCCL builder uses the pinned base in [backends/versions.json](backends/versions.json),
+the two verified HIP host sources under [backends/rccl/transparent](backends/rccl/transparent),
+and the production HIP sidecar. Run the builder with the CPython interpreter
+used for training so the native adapter has the matching ABI. The archived
+16- and 64-accelerator results include the tested runtime hashes and an
+offline replay of the paired measurements in
+[experiments/dense-seal-20261212](experiments/dense-seal-20261212/RESULTS.md).
+
+To reproduce the RCCL transparent training profile, add the packaged bootstrap
+directory ahead of the package Python directory and set the following options
+on the trainers. Set `CCLD_HANDOFF_DIR` to an existing private node-local
+directory shared by that job's trainers and its local agent.
+
+```sh
+export PYTHONPATH="$PACKAGE/python/ccld/bootstrap:$PACKAGE/python:${PYTHONPATH:-}"
+export LD_PRELOAD="$PACKAGE/lib/librccl.so.1.0:$PACKAGE/lib/libccld_passive_hip.so"
+export RCCL_MSCCL_ENABLE=0 NCCL_CCLD_ENABLE=1 NCCL_CCLD_MODE=1 NCCL_CCLD_COUNT_MODE=1
+export NCCL_CCLD_COMPLETION=event NCCL_CCLD_FUSED_END_EVENT=1 NCCL_CCLD_COMMON_PROBE=1
+export NCCL_CCLD_REUSE_NCCL_COMPLETION_EVENT=0 NCCL_CCLD_WAIT_ENABLE=0
+export NCCL_CCLD_DUMP_MS=100 NCCL_CCLD_POLL_US=750 TORCH_NCCL_BLOCKING_WAIT=0
+export CCLD_PRIVATE_COMPLETION_BYPASS=1 CCLD_HANDOFF_WRAP_P2P=1
+export CCLD_HANDOFF_ARMED_ONLY=1 CCLD_HANDOFF_ADAPTIVE=1 CCLD_HANDOFF_ASYNC_SCOPE=1
+export CCLD_HANDOFF_PYTHON_ADAPTER=1 CCLD_HANDOFF_SHADOW_EVENTS=1
+export CCLD_HANDOFF_MIXED_SHADOW_EVENTS=1 CCLD_HANDOFF_TRANSPARENT_WAITS=1
+export CCLD_HANDOFF_FAST_PATH=1 CCLD_HANDOFF_NATIVE_PYTHON=1
+export CCLD_HANDOFF_INLINE_WAIT=1 CCLD_HANDOFF_IMPLICIT_WAIT_FAST_PATH=1
+```
+
+The validated Dense profile covers TP and DP collectives. The packaged RCCL
+Send/Recv path lacks native CCL-D admission records on this revision.
+
 Each output directory is new and contains `build.json` with the backend
 revision, runtime paths and file hashes. The builder can fetch the pinned
 commit when `--checkout` is omitted. For an offline build, export the pinned

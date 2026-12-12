@@ -15,27 +15,95 @@
 #include <unistd.h>
 
 namespace handoff {
+static bool enabled(const char* name) {
+  const char* value=getenv(name);
+  return value && strcmp(value,"1")==0;
+}
+static thread_local unsigned submission_depth;
+static thread_local unsigned capture_only_depth;
+static thread_local bool submission_shadow_armed;
+static thread_local uint64_t submission_token;
+static std::atomic<uint64_t> submission_serial{1};
+static thread_local OpKey submitted;
+static thread_local bool ambiguous_submission;
+static thread_local bool native_seen;
+bool in_submission_scope() { return submission_depth!=0; }
+uint64_t submission_id() { return submission_depth ? submission_token : 0; }
+uint64_t pre_submit_id() { return native_seen ? 0 : submission_id(); }
+static inline bool allow_shadow() {
+  // Event ownership and wait tracing still use the submission token.
+  static const bool armed_only=enabled("CCLD_HANDOFF_ARMED_ONLY");
+  if (capture_only_depth) return false;
+  return !armed_only || (submission_depth && submission_shadow_armed && !native_seen);
+}
+
+bool shadow_record_allowed() { return allow_shadow(); }
+#if defined(HANDOFF_HIP) && defined(HANDOFF_PRODUCTION)
+RecordPolicy record_policy() {
+  const bool active=submission_depth!=0;
+  return {active && !native_seen ? submission_token : 0,active,allow_shadow()};
+}
+#endif
+
+enum class ShadowScope { legacy, capture_only, armed };
+static uint64_t begin_submission(ShadowScope scope) {
+  static const bool mixed=enabled("CCLD_HANDOFF_MIXED_SHADOW_EVENTS");
+  if (submission_depth++==0) {
+    submission_token=mixed || scope!=ShadowScope::legacy ?
+        submission_serial.fetch_add(1,std::memory_order_relaxed) : 0;
+    submission_shadow_armed=scope==ShadowScope::armed;
+    native_seen=false;
+    submitted={};
+    ambiguous_submission=false;
+  }
+  if (scope==ShadowScope::capture_only && !capture_only_depth) capture_only_depth=submission_depth;
+  if (!submission_token && scope!=ShadowScope::legacy)
+    submission_token=submission_serial.fetch_add(1,std::memory_order_relaxed);
+  return submission_token;
+}
+
 Tracker& tracker() {
-  static auto* state = new Tracker;
+  static auto* state = new Tracker(enabled("CCLD_HANDOFF_SHADOW_EVENTS"),
+                                   enabled("CCLD_HANDOFF_TRANSPARENT_WAITS"),
+                                   enabled("CCLD_HANDOFF_MIXED_SHADOW_EVENTS"));
   return *state;
 }
 static std::string details() {
   auto& t=tracker();
   std::ostringstream out;
+  out<<"{\"shadow_recorded\":"<<t.shadow_recorded<<",\"shadow_unavailable\":"<<t.shadow_unavailable
+     <<",\"shadow_queries\":"<<t.shadow_queries<<",\"wait_edges\":"<<t.wait_edges
+     <<",\"mixed_shadow_bound\":"<<t.mixed_shadow_bound
+     <<",\"mixed_shadow_queries\":"<<t.mixed_shadow_queries
+     <<",\"mixed_shadow_latches\":"<<t.mixed_shadow_latches
+     <<",\"ordinary_collision_relocations\":"<<t.ordinary_collision_relocations
+     <<",\"ordinary_collision_retirements\":"<<t.ordinary_collision_retirements
+     <<",\"mixed_collision_relocations\":"<<t.mixed_collision_relocations
+     <<",\"mixed_collision_retirements\":"<<t.mixed_collision_retirements
+     <<",\"wait_edges_dropped\":"<<t.wait_edges_dropped<<",\"wait_relay_batches\":"<<t.wait_relay_batches<<',';
+  const auto fast_wait=fast_work_wait_flags();
+  out<<"\"fast_work_wait_flags\":"<<fast_wait<<',';
+#ifdef HANDOFF_HIP
+  const auto private_counts=private_completion_counts();
+  out<<"\"private_completion_tracked\":"<<private_counts.tracked
+     <<",\"private_completion_bypassed\":"<<private_counts.bypassed
+     <<",\"private_completion_failed\":"<<private_counts.failed<<',';
+#endif
 #ifdef HANDOFF_PRODUCTION
-  out<<"{\"diagnostic_counters_enabled\":false,\"actually_queried\":"<<t.actual_native_queries<<"}\n";
+  out<<"\"diagnostic_counters_enabled\":false,\"actually_queried\":"<<t.actual_native_queries<<"}\n";
 #else
   auto api=[&](const char* n, const Tracker::ApiCounts& a) {
     out<<'\"'<<n<<"\":{\"valid\":"<<a.valid<<",\"empty\":"<<a.empty<<",\"failed\":"<<a.failed
        <<",\"last_error\":"<<a.last_error<<"},";
   };
-  out<<'{';
   api("stream_context",t.stream_context); api("stream_device",t.stream_device);
   api("current_context",t.current_context); api("current_device",t.current_device);
   out<<"\"first_cold_entry_ordinals\":[";
   for (size_t i=0;i<std::min<uint64_t>(t.cold_count.load(),t.cold_ordinals.size());++i)
     out<<(i?",":"")<<t.cold_ordinals[i];
   out<<"],\"last_cold_entry_ordinal\":"<<t.last_cold_ordinal<<',';
+  out<<"\"ordinary_shadow_recorded\":"<<t.ordinary_shadow_recorded
+     <<",\"mixed_shadow_recorded\":"<<t.mixed_shadow_recorded<<',';
   out<<"\"event_creates\":"<<t.event_creates<<",\"stream_creates\":"<<t.stream_creates
      <<",\"context_reads\":"<<t.context_reads<<",\"device_reads\":"<<t.device_reads
      <<",\"enters\":"<<t.enters<<",\"actually_queried\":"<<t.actual_native_queries
@@ -67,10 +135,18 @@ static void reply(int fd) {
   if (verb=="DETAILS" && !(request>>extra)) out<<details();
   else if (verb=="STATS" && !(request>>extra)) {
     out<<"STATS "<<t.records<<' '<<t.waits<<' '<<t.enters<<' '<<t.bound<<' '<<t.queries<<' '<<t.native_queries<<'\n';
+  } else if (verb=="FINISHED") {
+    // Compatibility for a private node collector receiving an actual native
+    // completion record from a backend built before the weak completion hook.
+    uint64_t comm,op;
+    if (!(request>>std::hex>>comm>>std::dec>>op) || (request>>extra)) return;
+    t.complete(comm,op);
+    out<<"OK\n";
   } else {
     uint64_t comm,op,expected;
-    if (verb!="QUERY" || !(request>>std::hex>>comm>>std::dec>>op>>expected) || (request>>extra)) return;
-    auto r=t.query(comm,op,expected,probe);
+    const bool shadow_only=verb=="QUERY_SHADOW";
+    if ((!shadow_only && verb!="QUERY") || !(request>>std::hex>>comm>>std::dec>>op>>expected) || (request>>extra)) return;
+    auto r=t.query(comm,op,expected,probe,shadow_only);
     out<<"STATE "<<label(r.state)<<' '<<r.generation<<'\n';
   }
   auto s=out.str(); (void)send(fd,s.data(),s.size(),MSG_NOSIGNAL);
@@ -145,7 +221,37 @@ void publish_endpoint(uint64_t c,int member) {
 }
 }
 extern "C" void ccldPassiveEnter(uint64_t c,uint64_t op,int rank,int device,uintptr_t stream,int valid) {
-  handoff::tracker().enter(c,op,rank,device,stream,valid!=0);
+  handoff::tracker().enter(c,op,rank,device,stream,valid!=0,handoff::submission_id());
+  handoff::native_seen=true;
+  if (handoff::submission_depth && valid) {
+    if (handoff::submitted) handoff::ambiguous_submission=true;
+    else handoff::submitted={c,op,rank};
+  }
   if (valid) handoff::publish_endpoint(c,rank);
 }
 extern "C" void ccldPassiveDiscard(uint64_t c,uint64_t op) { handoff::tracker().discard(c,op); }
+extern "C" void ccldPassiveComplete(uint64_t c,uint64_t op) { handoff::tracker().complete(c,op); }
+extern "C" void ccldPassiveBeginSubmission() {
+  handoff::begin_submission(handoff::ShadowScope::legacy);
+}
+extern "C" uint64_t ccldPassiveBeginSubmissionWithShadow(int arm_shadow) {
+  return handoff::begin_submission(arm_shadow ? handoff::ShadowScope::armed : handoff::ShadowScope::capture_only);
+}
+extern "C" int ccldPassiveEndSubmission(handoff::OpKey* key) {
+  if (!handoff::submission_depth) return 0;
+  if (handoff::capture_only_depth==handoff::submission_depth) handoff::capture_only_depth=0;
+  if (--handoff::submission_depth || !key ||
+      handoff::ambiguous_submission || !handoff::submitted) return 0;
+  *key=handoff::submitted;
+  return 1;
+}
+extern "C" void ccldPassiveHostSynchronized(uint64_t comm,uint64_t op,int rank,uint64_t started) {
+  handoff::tracker().host_synchronized({comm,op,rank},started);
+}
+extern "C" size_t ccldPassiveDrainWaitEdges(handoff::WaitEdge* output,size_t capacity) {
+  return handoff::tracker().drain(output,capacity);
+}
+extern "C" size_t ccldPassiveWaitEdges(handoff::WaitEdge* output,size_t capacity) {
+  return handoff::tracker().wait_for_edges(output,capacity);
+}
+extern "C" void ccldPassiveCloseWaitRelay() { handoff::tracker().close_edge_relay(); }

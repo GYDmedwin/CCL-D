@@ -72,12 +72,15 @@ def parse_operation(raw):
     return operation_reference(*raw)
 
 
-def evidence_record(consumer, producer, world, wait_id, state):
+def evidence_record(consumer, producer, world, wait_id, state, *, observed=None, source=None):
     event = Event()
     event.magic, event.version, event.type, event.reserved = 0x444c4343, 1, 9, state
     event.hash, event.seq, event.rank = consumer
     event.startNs, event.count, event.bytes = producer
-    event.nranks, event.windowNs, event.nowNs = world, wait_id, time.monotonic_ns()
+    event.nranks, event.windowNs = world, wait_id
+    event.nowNs = time.monotonic_ns() if observed is None else observed
+    if source is not None:
+        event.reason = source
     return bytes(event)
 
 
@@ -99,6 +102,40 @@ async def reply(writer, body):
     await asyncio.wait_for(writer.drain(), timeout=2)
 
 
+def observe_native_edge(buffer, process, request):
+    if not isinstance(request, dict) or request.get('command') != 'native_edge':
+        raise ValueError('invalid native edge request')
+    groups = process_groups(buffer.process_streams.get(process, {}))
+    producer = parse_operation(request.get('producer'))
+    consumer = parse_operation(request.get('consumer'))
+    began, observed, host = (request.get(name) for name in ('began', 'observed', 'host'))
+    since = buffer.binding_since.get(process, {})
+    if (producer[0] == consumer[0] or (producer[0], producer[2]) not in groups
+            or (consumer[0], consumer[2]) not in groups
+            or type(began) is not int or type(observed) is not int or type(host) is not bool
+            or not 0 < began <= observed <= time.monotonic_ns()
+            or began < since[(producer[0], producer[2])]
+            or observed < since[(consumer[0], consumer[2])]):
+        raise ValueError('native wait endpoints must be registered at observation time')
+    world = groups[(consumer[0], consumer[2])]
+    if not buffer.native_edge(consumer, producer, world, began, observed, host):
+        raise ValueError('native wait buffer is unavailable')
+
+
+async def receive_native_edges(reader, writer, buffer, process, request):
+    while True:
+        try:
+            observe_native_edge(buffer, process, request)
+        except ValueError:
+            await reply(writer, {'error': 'wait evidence unavailable'})
+        else:
+            await reply(writer, {'ok': True})
+        message = await reader.readline()
+        if not message:
+            return
+        request = json.loads(message)
+
+
 async def receive_wait(reader, writer, buffer):
     wait_id = None
     page = None
@@ -114,6 +151,9 @@ async def receive_wait(reader, writer, buffer):
         if request.get('command') == 'groups':
             await reply(writer, {'groups': [(f'{comm:016x}', rank, world)
                                            for (comm, rank), world in sorted(groups.items())]})
+            return
+        if request.get('command') == 'native_edge':
+            await receive_native_edges(reader, writer, buffer, process, request)
             return
         if request.get('command') == 'map':
             if process in buffer.wait_pages:
