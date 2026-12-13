@@ -25,6 +25,19 @@ class StreamChain:
             table.popitem(last=False)
             self.overflow += 1
 
+    def invalidate(self, comm):
+        # Other concurrent paths must survive an unrelated sampling loss.
+        for table in (self.source, self.pre, self.queues, self.pp, self.links):
+            for key, (_, row) in tuple(table.items()):
+                if key[0] == comm or any(row.get(field) and row[field][0] == comm
+                                         for field in ("src", "dst", "queue")):
+                    del table[key]
+        for key, (_, endpoints) in tuple(self.anchors.items()):
+            if key[0] == comm or any(k[0] == comm for k in endpoints):
+                del self.anchors[key]
+                self.source.pop(key, None)
+        self.dwell = {k:v for k,v in self.dwell.items() if k[0] != comm}
+
     def ingest(self, row, now):
         e = row["event"]
         if e == "work_link":

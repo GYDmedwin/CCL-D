@@ -53,6 +53,23 @@ class CcldFrameSlots {
     freeWords[index / 64].fetch_or(uint64_t{1} << (index % 64), std::memory_order_release);
   }
 
+  // The sole poller attempts this between scans. Acquire the free bits as
+  // a normal claimant would. One outstanding claim vetoes the entire trim.
+  bool closeIfIdle() {
+    for (unsigned i=0;i<wordCount;++i) {
+      uint64_t all=validBits(i);
+      if (!freeWords[i].compare_exchange_strong(all,0,std::memory_order_acq_rel)) {
+        for (unsigned j=0;j<i;++j) freeWords[j].store(validBits(j),std::memory_order_release);
+        return false;
+      }
+    }
+    return true;
+  }
+  void reopen() {
+    for (unsigned i=0;i<wordCount;++i)
+      freeWords[i].store(validBits(i),std::memory_order_release);
+  }
+
   template<typename Visit>
   void forEachClaimed(Visit visit) const {
     for (unsigned i = 0; i < wordCount; ++i) {
@@ -97,11 +114,31 @@ class CcldFramePool {
   // publishes. Readers acquire the bound before touching a new segment.
   bool publish(std::unique_ptr<Segment> next) {
     const unsigned index = segments();
-    if (index == MaxSegments || !next || !next->available.valid() ||
+    if (index == MaxSegments || table[index] || !next || !next->available.valid() ||
         next->available.count == 0 || next->available.first != capacity(index)) return false;
     table[index] = std::move(next);
     published.store(index + 1, std::memory_order_release);
     return true;
+  }
+
+  // Called under the segment mutex. Pointers and event ownership live to
+  // communicator teardown. Only idle backing mappings may leave the pool.
+  Segment* suspendTail() {
+    const unsigned n=segments();
+    if (n<=1 || !table[n-1]->available.closeIfIdle()) return nullptr;
+    published.store(n-1,std::memory_order_release);
+    return table[n-1].get();
+  }
+  Segment* suspended() const {
+    const unsigned n=segments();
+    return n<MaxSegments ? table[n].get() : nullptr;
+  }
+  void republish() {
+    const unsigned n=segments();
+    published.store(n+1,std::memory_order_release);
+    // A producer with an earlier bound can only claim a newly opened bit
+    // after the remapping and the new lookup bound have been published.
+    table[n]->available.reopen();
   }
 
   Claim locate(unsigned slot, unsigned visible) const {

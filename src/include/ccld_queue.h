@@ -47,6 +47,7 @@ class CcldQueue : public CcldCacheAligned {
   alignas(64) size_t consumer = 0;
 
  public:
+  static size_t storageBytes(size_t n) { return roundCapacity(n)*sizeof(Cell); }
   explicit CcldQueue(size_t requested = Capacity)
       : capacity(roundCapacity(requested)), mask(capacity - 1),
         cells(capacity ? new (std::nothrow) Cell[capacity] : nullptr) {

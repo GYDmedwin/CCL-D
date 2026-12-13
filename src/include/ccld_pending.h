@@ -59,6 +59,7 @@ class CcldPendingTable {
   };
 
  public:
+  static size_t storageBytes(size_t n) { return n*sizeof(Entry); }
   explicit CcldPendingTable(size_t requested = Capacity)
       : capacity(requested >= 2 && requested <= std::numeric_limits<size_t>::max() / sizeof(Entry) ? requested : 0),
         entries(capacity ? new (std::nothrow) Entry[capacity] : nullptr) {}

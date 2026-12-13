@@ -32,6 +32,8 @@ class CallScope:
         self.wake = threading.Event()
         self.tp_index = self.last_width = self.repeats = 0
         self.poll_pp = self.queue = None
+        self.ticket = self.batch_ticket = None
+        self.lifetime = os.getenv("DENSE_DP_LIFETIME") == "1"
         self.cross = os.environ.get("CCLD_HANDOFF_KEEP_COLLECTIVE_WAIT") == "1"
         if self.cross:
             try:
@@ -43,6 +45,20 @@ class CallScope:
                 self.queue.restype = ctypes.c_int
             except AttributeError:
                 self.poll_pp = None
+        if self.lifetime and self.queue is not None:
+            try:
+                lib = ctypes.CDLL(None)
+                begin, end = lib.ccldPassiveBeginDpReceipt, lib.ccldPassiveEndDpReceipt
+                begin.argtypes, begin.restype = [], None
+                end.argtypes, end.restype = [ctypes.POINTER(ctypes.c_uint64)], ctypes.c_int
+                self.ticket = (begin, end)
+                if os.getenv("DENSE_DP_MULTI") == "1":
+                    finish = lib.ccldPassiveEndDpBatch
+                    finish.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_uint]
+                    finish.restype = ctypes.c_int
+                    self.batch_ticket = finish
+            except AttributeError:
+                pass  # The observer records unavailability, never implies activity.
         self.fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         self.worker = threading.Thread(target=self.sample, daemon=True)
         self.worker.start()
@@ -186,6 +202,8 @@ class CallScope:
         complete = False
         pending = None
         native = None
+        armed = False
+        stamp = stamps = None
         try:
             with manager as value:
                 yield value
@@ -199,17 +217,41 @@ class CallScope:
                         self.serial += 1
                         pending = self.serial
                         self.pending[pending] = (pending, start, "dp", items[0][2])
+                        if self.ticket:
+                            self.ticket[0]()
+                            armed = True
+                    elif getattr(self, "batch_ticket", None):
+                        self.ticket[0]()
+                        armed = True
                     complete = True
             if complete:
                 end = time.monotonic_ns()
                 if len(items) == 1:
-                    after = self._native_tail()
+                    if armed:
+                        fields = (ctypes.c_uint64 * 8)()
+                        captured = self.ticket[1](fields)
+                        armed = False
+                        if captured:
+                            stamp = list(fields[5:])
+                            after = [f"{fields[0]:016x}", *fields[1:5]]
+                        else:
+                            after = self._native_tail()
+                    else:
+                        after = self._native_tail()
                     if after and (not previous or after[:3] != previous[:3]):
                         native = after
+                elif armed:
+                    fields = (ctypes.c_uint64 * (8 * len(items)))()
+                    captured = self.batch_ticket(fields, len(items))
+                    armed = False
+                    if captured:
+                        stamps = [fields[j:j+8] for j in range(0, len(fields), 8)]
         except BaseException:
             complete = False
             raise
         finally:
+            if armed:
+                self.ticket[1](None)
             if pending is not None:
                 self.pending.pop(pending, None)
             with self.batch_lock:
@@ -220,8 +262,14 @@ class CallScope:
                         meta = dict(coalesced=True, batch_gen=batch["gen"], batch_index=i,
                                     batch_size=len(items), dtype_name=dtype,
                                     enqueue_started_ns=begin, enqueue_returned_ns=returned)
+                        if stamps:
+                            values = stamps[i]
+                            meta["dp_native"] = [f"{values[0]:016x}", *values[1:5]]
+                            meta["dp_ticket"] = values[5:]
                         if native:
                             meta["dp_native"] = native
+                            if stamp:
+                                meta["dp_ticket"] = stamp
                         self.events[k] = (token, start, end, count, bucket, None, meta)
                     self.wake.set()
 
