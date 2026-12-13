@@ -278,11 +278,18 @@ during recovery cannot create another path on the same witness.
 Enable `NCCL_CCLD_WAIT_ENABLE=1` on the training ranks and set
 `DENSE_RING_DP` on the node agents to the DP group size (default 2).
 The coordinator checks registered membership before evaluating a DP
-completion. It uses one-second windows per operation signature.
-For mixed delays the adapter obtains host identity from communicator
-initialization. Without a shared time base, it withholds the mixed
-classification. A two-member DP group cannot provide the independent
-neighbor votes needed to confirm a mixed sender slowdown.
+completion. It normally uses one-second windows per operation signature. A stable
+burst of 32 matching operations within the first 125 ms can select
+125 ms windows on the same host. Two-member Simple Ring AllReduce
+requires progress evidence and repeated directional observations.
+The adapter checks host identity at communicator initialization.
+
+With framework call boundaries and input probes enabled, a verified
+single-item enqueue interval can confirm late admission. Inspect
+`dp_phase_decision` after completion for global `compute_roots` and
+`communication_roots`. A common rank can occur in both fields.
+Apply `dp_phase_withdrawn` by `parent_verdict_id`. Keep this evidence
+separate from alerts issued during an active delay.
 
 Route alerts from `source_decision`. Use `ring_verdict` for local inspection.
 Within a run and communicator lifetime, the coordinator requires an exact

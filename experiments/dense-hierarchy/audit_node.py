@@ -7,12 +7,26 @@ import os
 from pathlib import Path
 import signal
 import stat
+import struct
 import time
 
 from ccld.tools.decode_async_wait import WaitDecoder
-from ccld.tools.decode_ccld_binary import decode_event, parse_event
+from ccld.tools.decode_ccld_binary import CHANNEL_FIELDS, ChannelMetrics, decode_event, parse_event
 from ccld.tools.live_transport import NodeBuffer, receive_rank
 from ccld.tools.wait_observation import LIMIT, receive_wait, wait_socket
+
+
+# The validated payload holds two counts followed by rate inputs. Local
+# TP folding needs their sum only. Keep the raw directional pairs on disk.
+_COUNTS = struct.Struct("<8xQQ32x")
+assert _COUNTS.size == CHANNEL_FIELDS.size
+_ENCODE = json.JSONEncoder(separators=(",", ":")).encode
+
+
+def progress(channels):
+    if isinstance(channels, ChannelMetrics):
+        return sum(send + recv for send, recv in _COUNTS.iter_unpack(channels.payload))
+    return sum(ch["send_count"] + ch["recv_count"] for ch in channels)
 
 
 class ReceiptBuffer(NodeBuffer):
@@ -22,6 +36,7 @@ class ReceiptBuffer(NodeBuffer):
         self.binary = binary
         self.ring = WaitDecoder(defer_channels=True)
         self.paired = 0
+        self.dp_size = int(os.getenv("DENSE_RING_DP", "2"))
 
     def bind_rank(self, process, identity):
         super().bind_rank(process, identity)
@@ -31,27 +46,26 @@ class ReceiptBuffer(NodeBuffer):
 
     def append(self, raw):
         super().append(raw)
-        event = parse_event(raw)
         self.binary.write(raw)
         # Kind 7 encodes both directional data and historical coverage gaps.
         # Only a matching progress frame may consume a directional record.
-        if event.type in (3,4,7,10):
+        if len(raw) > 8 and raw[8] in (3, 4, 7, 10):
             row = self.ring.consume(raw)
             if row is None:
                 return
             if row.get("wait_probe") and row["event"] == "complete":
                 self.paired += 1
         else:
-            row = decode_event(event, raw, allow_fragment=True)
+            row = decode_event(parse_event(raw), raw, allow_fragment=True)
         if "channels" in row:
-            channels = tuple(row.pop("channels"))
-            row["primitive_progress"] = sum(channel["send_count"] + channel["recv_count"]
-                                            for channel in channels)
-            row["part"],row["parts"]=0,1
-            if row.get("wait_probe") and row["world_size"] == int(os.getenv("DENSE_RING_DP","2")):
+            channels = row.pop("channels")
+            if row.get("wait_probe") and row["world_size"] == self.dp_size:
+                channels = tuple(channels)
                 row["ring_channels"] = channels
+            row["primitive_progress"] = progress(channels)
+            row["part"], row["parts"] = 0, 1
         row["receipt_ns"] = time.monotonic_ns()
-        self.output.write(json.dumps(row, separators=(",", ":")) + "\n")
+        self.output.write(_ENCODE(row) + "\n")
 
 
 async def main_loop(socket_path, out):
@@ -67,7 +81,7 @@ async def main_loop(socket_path, out):
         stop.set()
     for sig in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(sig, request_stop)
-    with out.open("x", buffering=1) as output, out.with_suffix(".ccldbin").open("xb") as binary:
+    with out.open("x", buffering=1) as output, out.with_suffix(".ccldbin").open("xb", buffering=256 * 1024) as binary:
         node = ReceiptBuffer(output, binary)
         server = await asyncio.start_unix_server(lambda reader, writer: receive_rank(reader, writer, node),
                                                 str(socket_path))

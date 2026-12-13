@@ -189,7 +189,11 @@ class Communicator:
                     self.phase_samples.popitem(last=False)
                 samples = self.phase_samples.setdefault(op, {})
                 self.phase_samples.move_to_end(op)
-                samples.setdefault(rank, deque(maxlen=self.MAX_PHASE_SNAPSHOTS)).append(event)
+                series = samples.setdefault(rank, deque(maxlen=self.MAX_PHASE_SNAPSHOTS))
+                if self.world == 2 and event.get('wait_probe') and len(series) == series.maxlen:
+                    # Preserve the prefix before the peer arrives and the latest tail.
+                    del series[8]
+                series.append(event)
             if len(self.pending) + len(self.completed_by_time) > self.MAX_PENDING:
                 self.mark_gap(op, 'too many operations waiting for complete rank coverage')
 

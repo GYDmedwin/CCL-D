@@ -20,12 +20,12 @@ from typing import Any
 
 if __package__:
     from .admission import RankAdmission
-    from .ring_wait import CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
+    from .ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
     from .tree_hang import tree_hang
     from .tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown
 else:
     from admission import RankAdmission
-    from ring_wait import CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
+    from ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
     from tree_hang import tree_hang
     from tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown
 
@@ -50,6 +50,7 @@ class Config:
     ring_wait_phases: bool = False
     tree_wait_gap: float = 0.2
     tree_cross_host_phases: bool = False
+    auto_pair_window: bool = False
 
 
 def load_records(paths: list[Path], allow_partial: bool = False) -> tuple[list[dict], list[str]]:
@@ -699,6 +700,8 @@ class SlowProfile:
         self.admission = None
         self.ring_mixed = None
         self.common_rank = None
+        self.pair = None
+        self.pair_scale = None
         self.uniform_run = None
 
     def observe(self, when, states, cfg, collect_fastest=False):
@@ -730,6 +733,10 @@ class SlowWindows:
         self.first = None
         self.window = 0
         self.window_ns = max(1, int(cfg.window_s * 1e9))
+        self.cadence = (PairCadence() if cfg.auto_pair_window and cfg.ring_wait_phases
+                        and cfg.baseline_scope == 'signature' and cfg.baseline_skip == 0
+                        and cfg.baseline_rounds < PairCadence.SAMPLES
+                        and self.window_ns > PairCadence.PERIOD_NS else None)
         self.warmup_ops = cfg.slow_warmup_ops
         self.profiles = OrderedDict()
         self.previous_tree = None
@@ -763,12 +770,23 @@ class SlowWindows:
             profile = self.profiles[key] = SlowProfile(self.cfg)
         else:
             self.profiles.move_to_end(key)
+        if self.cadence and self.cadence.pending is not None:
+            interval = self.cadence.observe(op, states, rank_hosts or {}, profile, key,
+                                            when - self.first, self.cfg)
+            if interval:
+                self.window_ns = interval
         tree_probe = key and states[0].get('tree_wait_probe') is True
         ring_probe = key and self.cfg.ring_wait_phases and states[0].get('wait_probe') is True
         hosts = {rank_hosts.get(rank) for rank in states} if rank_hosts and (tree_probe or ring_probe) else set()
         cross_host = len(hosts) > 1 and all(isinstance(host, str) and host for host in hosts)
         track_admission = bool(tree_probe or (ring_probe and cross_host))
+        previous_count = profile.count
         base, source = profile.observe(when, states, self.cfg, track_admission)
+        if (ring_probe and world == 2 and not cross_host and profile.count > previous_count
+                and states[0].get('algorithm') == 'Ring' and states[0].get('protocol') == 'Simple'):
+            if profile.pair_scale is None:
+                profile.pair_scale = PairScale()
+            profile.pair_scale.add(states, rank_hosts or {})
         admission = None
         if track_admission:
             if profile.admission is None:
@@ -832,6 +850,14 @@ class SlowWindows:
             else:
                 score = (min(durations) if label in ('tree-wait', 'ring-mixed', 'ring-wait') else
                          max(durations) - min(durations)), -op
+            pair = bool(ring_probe and world == 2 and label == 'ring' and source == 'dynamic')
+            dp_vote = None
+            if pair and max(durations) > base * (1 + self.cfg.slow_threshold) * 1e6:
+                dp_vote = pair_vote(states, snapshots, rank_hosts or {}, base,
+                                    self.cfg.slow_threshold, profile.pair_scale)
+                if dp_vote:
+                    # A validated bilateral stall can have near-zero duration skew.
+                    score = max(durations), -op
             if label not in profile.winners or score > profile.winners[label][0]:
                 bounds = phase_boundaries(states, snapshots, rank_hosts or {}) if label == 'ring' and snapshots else None
                 if label == 'tree-mixed':
@@ -846,20 +872,26 @@ class SlowWindows:
                                             group_base, self.cfg.ring_wait_gap)
                     if label == 'ring-mixed' and vote != admission.confirmed_rank:
                         vote = None
+                if pair:
+                    vote = dp_vote
                 profile.winners[label] = (score, op, states, members, channel, group_base,
-                                          source, bounds, admission, adjacent, vote)
+                                          source, bounds, admission, adjacent, vote, pair)
 
     def decisions(self):
         for key, profile in sorted(self.profiles.items()):
             for label, data in sorted(profile.winners.items()):
-                _, op, states, members, channel, base, source, bounds, admission, adjacent, vote = data
+                _, op, states, members, channel, base, source, bounds, admission, adjacent, vote, pair = data
                 item = None
                 if adjacent and label == 'ring' and source == 'dynamic':
                     item = overlapping_wait(self.comm, op, states, adjacent, base, profile, self.window, self.cfg)
                 if item is None:
                     item = slow_decision(self.comm, op, states, label, self.window, members, channel,
                                          base, source, profile.detections, self.cfg)
-                if label in ('ring', 'ring-wait'):
+                if pair:
+                    if profile.pair is None:
+                        profile.pair = PairVotes()
+                    item = profile.pair.refine(item, vote, op, self.window, self.cfg.repeats)
+                elif label in ('ring', 'ring-wait'):
                     item = profile.ring_wait.refine(item, states, op, self.window, bounds)
                     if label == 'ring' and profile.uniform_run is not None:
                         item = profile.uniform_run.refine(item, op, self.window, self.cfg.repeats)
@@ -871,13 +903,18 @@ class SlowWindows:
                     if label not in profile.tree_wait:
                         profile.tree_wait[label] = TreeWaitAttribution(self.cfg.tree_wait_gap)
                     item = profile.tree_wait[label].refine(item, states, op, self.window, bounds)
-                if label in ('ring', 'ring-mixed') and (vote is not None or profile.common_rank):
+                if not pair and label in ('ring', 'ring-mixed') and (vote is not None or profile.common_rank):
                     if profile.common_rank is None:
                         profile.common_rank = CommonRankWait()
                     item = profile.common_rank.refine(item, vote, op, self.window, self.cfg.repeats)
                 if item:
                     if label in ('ring', 'ring-wait', 'ring-mixed'):
                         finalize_ring_roots(item)
+                    if pair and item.get('roots'):
+                        item['pair_entry_ns'] = [states[r].get('start_mono_ns') for r in (0, 1)]
+                    if self.cadence and self.cadence.enabled:
+                        item['pair_window_ns'] = self.window_ns
+                        item['pair_calibration_ops'] = self.cadence.SAMPLES - 1
                     if key:
                         item['operation_profile'] = dict(zip(PROFILE_FIELDS, key))
                     yield key, label, states, item

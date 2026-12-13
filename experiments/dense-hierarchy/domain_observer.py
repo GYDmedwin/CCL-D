@@ -225,7 +225,7 @@ class PassiveRegion(Observer):
 class PassiveCoordinator(HierarchicalAnalysis):
     def __init__(self, observer, emit, workers):
         self.observer, self.output, self.n_roots = observer, emit, 0
-        self.joint=LiveJoint(str(time.monotonic_ns()), observer.groups, emit)
+        self.joint=LiveJoint(str(time.monotonic_ns()), observer.groups, emit, dp_phase=True)
         self.sealed=defaultdict(set)
         self.primed = set()
         self.registry_rows = {}
@@ -273,7 +273,7 @@ class PassiveCoordinator(HierarchicalAnalysis):
         batches = [[] for _ in range(self.workers)]
         for channel, row in self.buffer + rows:
             if channel == 'native':
-                if row['event'] == 'comm_init':
+                if row['event'] in ('comm_init', 'input_fence'):
                     self.joint.native(row)
                 if 'ring_channels' in row:
                     channels=row.pop('ring_channels')
