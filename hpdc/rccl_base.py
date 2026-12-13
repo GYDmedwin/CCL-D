@@ -19,7 +19,7 @@ COMMON = tuple(
             "ring_wait", "tree_wait", "tree_hang", "tree_s1_vote", "clock_bounds",
             "wait_history", "elastic", "capacity", "calibrate", "admission_order", "dense_batch",
             "online_ring_wait", "hierarchy", "call_boundary", "stream_chain", "owner_pool", "rank_evidence",
-            "joint", "joint_live", "dp_phase", "dp_prefix",
+            "joint", "joint_live", "dp_phase", "dp_prefix", "adaptive_wait",
         )),
         ("tools", (
             "decode_async_wait", "decode_ccld_binary", "pipeline_trace", "wait_memory",
@@ -30,11 +30,11 @@ COMMON = tuple(
         ("tests", (
             "test_early_recovery", "test_stream_chain", "test_wait_lifetime", "test_dense_parity", "test_broadcast_sequence", "test_dense_pipeline",
             "test_native_pipeline", "test_pipeline_evidence", "test_hierarchy", "test_adaptive",
-            "test_joint", "test_joint_live", "test_pair_wait", "test_dp_phase", "test_dp_prefix",
+            "test_joint", "test_joint_live", "test_pair_wait", "test_dp_phase", "test_dp_prefix", "test_adaptive_wait",
         )),
     )
     for module in modules
-) + ("ccld/analyzer/dense_batch.cc",)
+) + ("ccld/analyzer/dense_batch.cc", "experiments/dense-hierarchy/call_scope.py")
 NATIVE = (
     "CMakeLists.txt", "src/misc/ccld.cc", "src/enqueue.cc",
     "src/include/ccld_launch_fence.h", "src/include/ccld_pending.h",
@@ -105,6 +105,7 @@ def install_common(rc, python_dir, proof):
     """Keep HPDC extensions, installing the checked common code from RCCL."""
     for name in COMMON:
         destination = python_dir / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(rc / name, destination)
         if sha256(destination.read_bytes()).hexdigest() != proof["sha256"][name]:
             raise ValueError(f"changed during packaging: {name}")

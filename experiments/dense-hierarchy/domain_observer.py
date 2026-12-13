@@ -8,6 +8,7 @@ import threading
 import time
 
 from ccld.analyzer.ccld_analyze import Config
+from ccld.analyzer.adaptive_wait import MS
 from ccld.analyzer.joint_live import LiveJoint
 from ccld.analyzer.dp_prefix import DpPrefix
 from ccld.analyzer.admission_order import OrderCheck
@@ -55,6 +56,7 @@ class PassiveRegion(Observer):
 
     def prepare(self, now, enabled, additions, batch, primed):
         self.now, self.enabled = now, enabled
+        self.begin_cut(now, enabled)
         for c, (axis, members, op) in additions.items():
             self.groups[c] = axis, members
             self.first_op[c] = op
@@ -102,6 +104,7 @@ class PassiveRegion(Observer):
                         self.pulses.append(row)
             self.ingest(row, now)
         self.absent = {}
+        self.learn_cut(enabled)
         self.items = []
         self.live = []
         if enabled:
@@ -118,7 +121,7 @@ class PassiveRegion(Observer):
         phases = {}
         for pair in self.p2p.open.values():
             if (enabled and not pair.reported and not pair.uncertain and not pair.terminal
-                    and now - pair.first_arrival_ns >= WAIT_NS):
+                    and now - pair.first_arrival_ns >= (pair.review_ns or WAIT_NS)):
                 phases[pair.phase] = min(pair.first_arrival_ns, phases.get(pair.phase, now))
         counts, self.p2p.phases.counts = self.p2p.phases.counts, {}
         self.peak = max(self.peak, len(self.p2p.open))
@@ -137,7 +140,7 @@ class PassiveRegion(Observer):
         for key, op in self.operations.items():
             c, n = key
             if (op.completed or not op.entered or c in self.links.gapped or
-                    len(set(op.signatures.values())) != 1 or now - op.first_ns < WAIT_NS):
+                    len(set(op.signatures.values())) != 1 or now - op.first_ns < op.review_ns):
                 continue
             meta = dict(comm=c, op=n, comm_hash=c, op_count=n, axis=op.axis, count=op.count,
                         members=op.members, earliest_observed_ns=op.first_ns, observed_ns=now)
@@ -145,6 +148,8 @@ class PassiveRegion(Observer):
             cold = cold and now - op.first_ns < STARTUP_LIMIT
             if 'candidate' not in op.reported:
                 op.reported.add('candidate')
+                self.events[f'{op.axis}_review_{op.review_ns//MS}ms'] += 1
+                meta['review_ns'] = op.review_ns
                 self.items.append(dict(meta, event='candidate', kind='candidate',
                                        entered=sorted(op.entered), roots=[]))
             answer = await self.classify(c, n, op, now)
@@ -167,7 +172,7 @@ class PassiveRegion(Observer):
                         category='rank_evidence',roots=[],rank=r,ranks=[r],call_id=op.fences[r]['call_id'],
                         basis='framework_ready_then_same_shadow_pending',ready_ns=op.fences[r]['ready_ns'],
                         first_sample_ns=proof[1],last_sample_ns=proof[2],generation=proof[0]))
-            signature = cold, scope, tuple(ranks), answer['reason']
+            signature = cold, scope, tuple(ranks), answer['reason'], tuple(answer.get('candidate_ranks', ()))
             if signature in op.reported:
                 continue
             op.reported.add(signature)
@@ -177,7 +182,7 @@ class PassiveRegion(Observer):
             else:
                 kind = 'H1' if key in self.absent else 'passive'
                 self.items.append(dict(meta, event='classification', kind=kind,
-                                       missing_ranks=[self.absent[key]] if kind == 'H1' else [],
+                                       missing_ranks=[self.absent[key]] if kind == 'H1' else answer.get('candidate_ranks', []),
                                        roots=[], **answer))
 
     def prove(self, grants, waiters, requests, track):
@@ -211,6 +216,7 @@ class PassiveRegion(Observer):
                         self.items.pop()
                     pair.cold_seen, pair.reported = True, False
                 else:
+                    self.events[f"pp_review_{root['review_ns']//MS}ms"] += 1
                     roots.append(root)
         results = dict(live=self.live, roots=roots, verified=verified, intervals=intervals, items=self.items + self.notices,
                        pulses=self.pulses[:] if self.enabled else [], events=self.events,
@@ -470,6 +476,8 @@ async def run(obs):
             result['dp_owner'] = {k:sum(part['events'].get(k, 0) for part in h.last)
                                   for k in ('input_fence','dp_at_owner','dp_before_any_completion',
                                             'dp_before_member_completion','dp_owner_miss')}
+            result['review_ages'] = dict(sum((Counter({k:v for k,v in part['events'].items()
+                                                       if '_review_' in k}) for part in h.last), Counter()))
             relay = dict(events=obs.remote_counts, sealed_remote_nodes=sorted(obs.remote_done),
                          local_tp=obs.local_tp.stats, loop_gaps_ns=sorted(obs.loop_gaps_ns)[-20:])
             groups = {c:dict(axis=a, members=r, prime_op=obs.first_op[c]) for c,(a,r) in obs.groups.items()}

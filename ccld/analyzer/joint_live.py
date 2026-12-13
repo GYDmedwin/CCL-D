@@ -1,4 +1,5 @@
 """Live per-communicator Ring windows over registered Dense DP completions."""
+import os
 import time
 from collections import Counter, deque
 from .ccld_analyze import Config, SlowWindows
@@ -18,7 +19,8 @@ class LiveJoint:
         self.phase = DpPhaseView(self.policy, self.hosts, output) if dp_phase else None
         self.stats = Counter()
         self.cfg = Config(window_s=1., baseline_rounds=4, baseline_scope='signature',
-                          ring_wait_phases=True, auto_pair_window=True, flush_last_window=True)
+                          ring_wait_phases=True, auto_pair_window=True, flush_last_window=True,
+                          rolling_baseline=os.environ.get("DENSE_ROLLING_BASELINE", "1") == "1")
 
     def publish(self, row):
         # The Ring result remains an independent local classifier output.

@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 import json
 import os
+from ccld.analyzer.adaptive_wait import WaitProfiles, MS
 from ccld.analyzer.admission_order import AdmissionOrder
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ class LocalCollective:
 class TpFeed:
     def __init__(self, dwell_ns=160_000_000):
         self.dwell_ns = dwell_ns
+        self.timing = WaitProfiles() if os.getenv("DENSE_ADAPTIVE_WAIT", "1") == "1" else None
         self.tp_markers = {tag("tp", ranks) for ranks in ranked_groups(armed_placement())["tp"]}
         self.first_ops = {}
         self.active = {}
@@ -95,6 +97,8 @@ class TpFeed:
                 record.completed.add(row["rank"])
         now = time.monotonic_ns() if now is None else now
         frontiers = {}
+        if self.timing is not None:
+            self.timing.tick(now)
         for (comm, op), operation in list(self.active.items()):
             closed = (len(operation.entered) == operation.expected and
                       operation.entered == operation.completed)
@@ -103,6 +107,11 @@ class TpFeed:
                     key = comm, member
                     if frontiers.get(key, 0) < op:
                         frontiers[key] = op
+                if self.timing is not None:
+                    row = operation.waiting[0]
+                    profile = (comm, operation.expected, row.get("datatype"), row.get("count"),
+                               row.get("algorithm"), row.get("protocol"))
+                    self.timing.learn(profile, operation.waiting[-1]["receipt_ns"] - operation.first_receipt_ns)
                 self.stats["folded_tp_operations"] += 1
                 del self.active[comm, op]
                 continue
@@ -112,6 +121,10 @@ class TpFeed:
                 for row in operation.waiting:
                     if row["event"] == "entered":
                         row["relay_age_ns"] = max(0, now - row["receipt_ns"])
+                        if self.timing is not None and not operation.forwarded:
+                            profile = (comm, operation.expected, row.get("datatype"), row.get("count"),
+                                       row.get("algorithm"), row.get("protocol"))
+                            row["tp_review_ns"] = self.timing.age(profile, 500*MS, max(200*MS, self.dwell_ns))
                     outgoing.append(row)
                 operation.forwarded = True
                 operation.waiting.clear()

@@ -15,6 +15,7 @@ from ccld.tools.pathvector.pp_attribution import PpPairs, ProgressWindow
 from ccld.tools.pathvector.pp_evidence import Evidence, confirmed_waiters
 from placement import armed_placement, ranked_groups, tag
 from tp_feed import TpFeed
+from ccld.analyzer.adaptive_wait import WaitProfiles, MS
 
 
 WAIT_NS = 500_000_000
@@ -60,6 +61,11 @@ class Operation:
     starts: dict = field(default_factory=dict)
     fences: dict = field(default_factory=dict)
     checks: dict = field(default_factory=dict)
+    timing_key: tuple = ()
+    review_ns: int = WAIT_NS
+    all_entered_ns: int = 0
+    first_done_ns: int = 0
+    incomplete: bool = False
 
 
 class Observer:
@@ -91,11 +97,43 @@ class Observer:
         self.links = Evidence(cap, self.notices.append)
         self.tp_waiters = {}
         self.p2p.collective_wait = self.active_tp
+        # For a fixed non-interleaved schedule use its directed exchange count.
+        # Unknown or interleaved schedules retain a direction-only profile.
+        self.p2p.timing_period = int(os.getenv("DENSE_PP_DIRECTIONAL_PERIOD", "1"))
+        if self.p2p.timing_period < 1:
+            raise ValueError("invalid PP timing period")
+        self.timing = WaitProfiles() if os.getenv("DENSE_ADAPTIVE_WAIT", "1") == "1" else None
         self.n_roots = 0
         self.tp_owners = {r: members[0] for members in ranked_groups(armed_placement())["tp"] for r in members}
         self.startup_pairs = int(os.environ.get("DENSE_STARTUP_PAIRS",0))
         self.remote_alive_ns = {}
         self.unmapped = defaultdict(list)
+
+    def begin_cut(self, now, enabled):
+        self.p2p.timing = self.timing if enabled else None
+        if self.timing is not None:
+            self.timing.tick(now)
+            if not enabled:
+                for pair in self.p2p.open.values():
+                    pair.review_ns = 0
+
+    def learn_cut(self, enabled):
+        if self.timing is not None:
+            for (c, n), op in self.operations.items():
+                if not enabled:
+                    op.incomplete = True
+                if (op.axis != 'dp' or not op.timing_key or op.incomplete or
+                        n <= self.first_op[c] + 1 or c in self.links.gapped):
+                    continue
+                # Separate missing participants from a service delay after all entered.
+                if len(op.completed) == len(op.members):
+                    if (op.all_entered_ns and op.first_done_ns >= op.all_entered_ns
+                            and not op.reported and len(set(op.signatures.values())) == 1):
+                        self.timing.learn(('entry', op.timing_key), op.all_entered_ns - op.first_ns)
+                        self.timing.learn(('service', op.timing_key), op.first_done_ns - op.first_ns)
+                elif not op.reported:
+                    state = 'service' if op.all_entered_ns else 'entry'
+                    op.review_ns = self.timing.age((state, op.timing_key), WAIT_NS, 200 * MS)
 
     def active_tp(self, rank):
         key = self.tp_waiters.get(rank)
@@ -178,8 +216,17 @@ class Observer:
                          observed_ns=now,roots=faults,scope="signature_mismatch",axis=axis))
         if kind == "entered":
             operation.entered.add(rank)
+            if not operation.timing_key:
+                operation.timing_key = (axis, comm, len(members), count, row.get('datatype'),
+                                        row.get('algorithm'), row.get('protocol'))
+                if axis == 'tp' and getattr(self, 'timing', None) is not None:
+                    operation.review_ns = row.get('tp_review_ns', WAIT_NS)
+            if len(operation.entered) == len(members):
+                operation.all_entered_ns = now
             operation.starts[rank] = row.get("mono_ns", 0)
         elif kind == "complete":
+            if not operation.completed:
+                operation.first_done_ns = now
             operation.completed.add(rank)
         if row.get("primitive_progress", 0) > 0:
             operation.progressed.add(rank)
@@ -241,6 +288,7 @@ class Observer:
                 now = time.monotonic_ns()
                 self.loop_gaps_ns.append(now - last_loop_ns)
                 last_loop_ns = now
+                self.begin_cut(now, True)
                 for row in self.local_tp.update(self.native.raw(), now):
                     self.ingest(row, now)
                 for row in self.phase.read():
@@ -261,6 +309,7 @@ class Observer:
                         self.remote_done.add(node)
                     elif kind != "alive":
                         raise RuntimeError(row)
+                self.learn_cut(True)
                 for root in self.p2p.candidates(now, lambda rank: rank < 8 or now - self.remote_alive_ns.get(rank // 8, 0) < 300_000_000):
                     if root["ordinal"] <= self.startup_pairs:
                         dump(out, dict(root,event="startup_wait",scope="unconfirmed_startup",roots=[]))
@@ -279,13 +328,13 @@ class Observer:
                         continue
                     if len(set(operation.signatures.values())) > 1:
                         continue
-                    if now - operation.first_ns < WAIT_NS or not operation.entered or operation.completed:
+                    if now - operation.first_ns < operation.review_ns or not operation.entered or operation.completed:
                         continue
                     meta = dict(comm=key[0], op=key[1], axis=operation.axis, count=operation.count,
                                 members=operation.members, earliest_observed_ns=operation.first_ns)
                     if "candidate" not in operation.reported:
                         operation.reported.add("candidate")
-                        dump(out, dict(meta, event="candidate", observed_ns=time.monotonic_ns(),
+                        dump(out, dict(meta, event="candidate", review_ns=operation.review_ns, observed_ns=time.monotonic_ns(),
                                        entered=sorted(operation.entered)))
                     answer = await self.classify(*key, operation, now)
                     if operation.axis=="tp" and answer["scope"]=="host_pre_enqueue_late":
@@ -293,10 +342,11 @@ class Observer:
                         for waiting in confirmed_waiters(operation.members,proof.get("admission",{}),
                                 proof.get("last_admission",{}),answer["ranks"]):
                             self.tp_waiters[waiting] = key
-                    signature = answer["scope"], tuple(answer["ranks"]), answer["reason"]
+                    signature = (answer["scope"], tuple(answer["ranks"]), answer["reason"],
+                                 tuple(answer.get("candidate_ranks", ())))
                     if signature not in operation.reported:
                         operation.reported.add(signature)
-                        binding = {}
+                        binding = {"roots": []} if answer.get("candidate_ranks") else {}
                         if answer["scope"]=="host_pre_enqueue_late" and len(answer["ranks"])==1:
                             binding = self.links.begin(key,answer["ranks"][0],now)
                         binding.setdefault("presentation", "independent")

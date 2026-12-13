@@ -121,6 +121,63 @@ leave headroom for sampling, analysis and shutdown before the watchdog.
 The 1 s setting in the short regression is specific to the injected test.
 Retain all candidate lists, coverage skips and recovery updates in evaluation.
 
+### Adaptive analysis of completed operations
+
+The initial calibration still uses `--baseline-rounds` and `--baseline-s`.
+After calibration the default estimator keeps up to 31 eligible completions per
+profile. A round is scored against the prior reference. Positive peak and
+fastest durations inside the slow gate enter the next estimate. The median
+is refreshed after five accepted rounds and then at multiples of four.
+The local two-rank Ring estimate also accepts eligible rounds after warmup.
+Use `--freeze-baseline` to retain the startup estimate for a comparison.
+The default CLI scope is one communicator. Use `--baseline-scope signature`
+to separate operations, element counts, data types, algorithms, protocols,
+channel counts and reductions. Dense live Ring analysis uses signature
+scope and supports `DENSE_ROLLING_BASELINE=0` for the frozen control.
+
+For registered PP streams the Python analyzer learns separate arrival gaps
+for each communicator, ordered endpoint pair and payload. An optional positive
+integer `pp_directional_period` in the layout splits a known repeating schedule
+by directed ordinal. With no verified schedule use the default of one.
+Set `adaptive_pp_wait` to false in the layout for a fixed trigger. The compact
+`dense_batch_v1` ledger still uses its original trigger. Adaptive review never
+replaces the evidence checks, phase progress gate or the independent hang
+timeout. Re-register for a new job or changed membership. A sustained
+out-of-gate change requires a trusted recalibration.
+
+### DP input identity and freshness
+
+With the Dense call observer, the input event and collective queue tracking
+enabled, a single coalesced AllReduce can capture the native queue key
+at dispatch. No extra device event is required. A key is a receipt for the
+submission only. The observer checks the local member, communicator,
+operation, bucket, data type, count and submission interval against the
+independent native journal. Missing queue support retains the interval join.
+A conflicting key cannot fall back to an interval match.
+
+The live admission deadline remains 250 ms from input readiness. A delayed
+native journal can reconcile a pending singleton within the next 16 buckets
+and three seconds. A late match never produces a live input fence. Compare
+`dp_inputs_seen` with `bound_dp_inputs`, `dp_inputs_late_match`,
+`dp_inputs_expired_unbound` and `dp_inputs_unresolved`. The optional
+`dp_receipts_verified` count overlaps timely and late joins. It must not
+be added to either count. A timely local join alone cannot establish
+arrival at the owner before operation completion.
+
+### Interpreting missing participants
+
+When multiple known members have yet to enter the same operation, the
+passive classifier keeps `roots` empty in the published report. Read
+`candidate_ranks` as communicator-local positions and
+`candidate_global_ranks` as the corresponding job ranks. The Dense
+operator view emits `absence_snapshot` with the global list, axis,
+communicator and operation. It describes that observation only. A later
+snapshot or a single-rank classification supersedes the earlier list.
+A missing participant can be blocked elsewhere. Treat only the separate
+`source_decision` as a primary fault in the Dense coordinator.
+Missing telemetry or unknown admission cannot establish an absence.
+The general hang analyzer reports local candidates for unresolved H1.
+
 ## Build
 
 Use Linux, Git, GNU Make, a C++17 compiler, and Python 3.10 or later. Use a CUDA

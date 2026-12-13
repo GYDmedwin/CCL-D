@@ -56,6 +56,7 @@ class SourceLock(unittest.TestCase):
             ("ccld/analyzer/joint_live.py", "Dense source drift"),
             ("ccld/tests/test_joint.py", "Dense source drift"),
             ("ccld/tests/test_joint_live.py", "Dense source drift"),
+            ("experiments/dense-hierarchy/call_scope.py", "Dense source drift"),
             (base.TRANSPORT, "receiver drift"),
         ]:
             with self.subTest(path=name):
