@@ -46,7 +46,13 @@ async def decide(comm, op, members, query, inspect, inspect_many=None, *, progre
                 and all(final[r][0] == "active" for r in ranks if first[r][0] == "active")):
             if len(late) > 1:
                 evidence["missing_ranks"] = late
-                return answer(reason="multiple_missing_upstream_unresolved")
+                # Keep membership order in both rank spaces. This is a snapshot
+                # of missing admissions, never an assignment of causal blame.
+                absent = set(late)
+                return dict(answer(reason="multiple_missing_upstream_unresolved"),
+                            candidate_kind="H1", evidence_scope="local_absence",
+                            candidate_ranks=[i for i, r in enumerate(ranks) if r in absent],
+                            candidate_rank_space="communicator", candidate_global_ranks=list(late))
             return answer("host_pre_enqueue_late", late)
         return answer(reason="admission_changed")
     if states != {"active"}:

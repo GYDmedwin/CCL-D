@@ -194,6 +194,56 @@ class CoalescedInputs(unittest.TestCase):
         self.add()
         self.assertFalse(self.poll(self.row, now=307 * MS + 1))
 
+    def test_key_waits_for_late_native_without_reopening(self):
+        self.assertFalse(self.poll(dict(self.row, dp_native=["dp",2,0,2,99])))
+        self.assertFalse(self.poll(now=310 * MS))
+        self.assertEqual(self.p.stats["dp_receipts_before_journal"], 1)
+        self.add()
+        self.assertFalse(self.poll(now=460 * MS))
+        self.assertEqual(self.p.stats["dp_receipts_verified"], 1)
+        self.assertEqual(self.p.stats["dp_inputs_late_match"], 1)
+        self.assertEqual(self.p.stats["dp_inputs_expired_unbound"], 0)
+        self.assertFalse(self.p.fences)
+
+    def test_legacy_join_after_journal_delay(self):
+        self.assertFalse(self.poll(self.row))
+        self.assertFalse(self.poll(now=321 * MS))
+        self.add()
+        self.assertFalse(self.poll(now=450 * MS))
+        self.assertEqual(self.p.stats["dp_inputs_late_match"], 1)
+        self.assertFalse(self.p.fences)
+
+    def test_native_never_arrives(self):
+        self.assertFalse(self.poll(self.row))
+        self.assertFalse(self.poll(now=3057 * MS + 1))
+        self.assertEqual(self.p.stats["dp_inputs_expired_unbound"], 1)
+        self.assertFalse(self.p.fences)
+
+    def test_key_cannot_override_gap(self):
+        self.assertFalse(self.poll(dict(self.row, dp_native=["dp",2,0,2,99])))
+        self.p.observe(dict(comm_hash="dp", event="coverage_gap"), self.groups)
+        self.add()
+        self.assertFalse(self.poll(now=450 * MS))
+        self.assertEqual(self.p.stats["dp_inputs_expired_unbound"], 1)
+        self.assertFalse(self.p.stats["dp_receipts_verified"])
+
+    def test_key_must_match_journal(self):
+        self.add()
+        self.assertFalse(self.poll(dict(self.row, dp_native=["dp",3,0,2,99])))
+        self.assertFalse(self.poll(now=320 * MS))
+        self.assertEqual(self.p.stats["dp_inputs_expired_unbound"], 1)
+        self.assertFalse(self.p.stats["dp_receipts_verified"])
+
+    def test_native_member_must_match(self):
+        self.add()
+        self.assertFalse(self.poll(dict(self.row, dp_native=["dp",2,1,2,99])))
+
+    def test_keyed_live_deadline_inclusive(self):
+        self.add()
+        out = self.poll(dict(self.row, dp_native=["dp",2,0,2,99]), now=307 * MS)
+        self.assertEqual([item["op_count"] for item in out], [2])
+        self.assertEqual(self.p.stats["dp_receipts_verified"], 1)
+
     def test_wrong_dtype(self):
         self.add()
         self.assertFalse(self.poll(dict(self.row, dtype_name="torch.float16")))
@@ -291,6 +341,30 @@ class CoalescingScope(unittest.TestCase):
         self.assertGreater(row['returned_ns'], row['started_ns'])
         self.assertEqual(self.during[0][1], row['started_ns'])
         self.assertFalse(self.w.pending)
+
+    def queue_receipt(self, before, after):
+        import time
+        values = iter((before, after))
+        def read(buf):
+            buf[:] = next(values)
+            return 1
+        self.w.queue = read
+        with self.dist._coalescing_manager(self.pg):
+            self.enqueue()
+        until = time.monotonic() + .5
+        while not self.path.stat().st_size and time.monotonic() < until:
+            time.sleep(.002)
+        return json.loads(self.path.read_text()).get('dp_native')
+
+    def test_queue_changed_at_dispatch(self):
+        self.assertEqual(self.queue_receipt((41,2,0,1,19), (41,3,0,1,19)),
+                         ['0000000000000029',3,0,1,19])
+
+    def test_stale_queue_is_not_a_receipt(self):
+        self.assertIsNone(self.queue_receipt((41,2,0,1,19), (41,2,0,1,19)))
+
+    def test_missing_epoch_abstains(self):
+        self.assertIsNone(self.queue_receipt((41,2,0,1,19), (41,3,0,1,0)))
 
     def test_nested(self):
         with self.dist._coalescing_manager(self.pg):

@@ -38,6 +38,7 @@ class EndpointPair:
     concurrent: bool = False
     clear_ns: int = 0
     local_start_ns: int = 0
+    review_ns: int = 0
 
 
 class PpPairs:
@@ -45,6 +46,8 @@ class PpPairs:
 
     def __init__(self, minimum_age_ns=500_000_000, capacity=4096, warmup_pairs=0, emit=None, families=None):
         self.minimum_age_ns = minimum_age_ns
+        self.timing = None
+        self.timing_period = 1
         self.capacity = capacity
         self.warmup_pairs = warmup_pairs
         self.pairs = {}
@@ -97,6 +100,12 @@ class PpPairs:
                                ordinal=old[3], observed_ns=arrival, roots=[]))
         self.expire(old)
 
+    def timing_key(self, pair, comm, ordinal):
+        # A schedule slot refines the timing prior only. Never use it to pair
+        # endpoints, infer a peer, or replace the full native ordinal.
+        return ('pp', comm, pair.ranks, pair.count, pair.byte_count,
+                (ordinal - 1) % self.timing_period)
+
     def add(self, row, arrival, members):
         op = row["op"]
         position, peer = row["rank"], row["peer"]
@@ -115,8 +124,12 @@ class PpPairs:
             pair.phase = (self.families.get(comm, len(members)),
                           position if send else peer, peer if send else position, ordinal)
             self.open[key] = pair
+            if self.timing is not None and ordinal > self.warmup_pairs:
+                profile = self.timing_key(pair, comm, ordinal)
+                pair.review_ns = self.timing.age(profile, self.minimum_age_ns, 200_000_000)
             pair.local_start_ns = row.get("mono_ns", 0)
             self.phases.update(pair.phase, 1, 0, arrival)
+        was_reported = pair.reported
         self._release(pair)
         identity = comm, row["op_count"], position
         if (pair.count, pair.byte_count) != (row["count"], row["bytes"]):
@@ -135,6 +148,10 @@ class PpPairs:
             if len(pair.matched) == 2 and key in self.open:
                 self.open.pop(key)
                 if not pair.uncertain:
+                    if (self.timing is not None and pair.review_ns and not was_reported
+                            and not pair.concurrent and comm not in self.gapped and not pair.terminal):
+                        self.timing.learn(self.timing_key(pair, comm, ordinal),
+                                          arrival - pair.first_arrival_ns)
                     self.phases.update(pair.phase, 0, 1, arrival)
         else:
             if pair.matched.get(here) != identity:
@@ -163,7 +180,7 @@ class PpPairs:
         # Concurrent endpoints are evidence of ambiguity, not a causal edge.
         busy = self.inflight.get((key[0],late), {})
         prev = [identity for start,other,identity in busy.values()
-                if other != peer and now - start >= self.minimum_age_ns // 2]
+                if other != peer and now - start >= (pair.review_ns or self.minimum_age_ns) // 2]
         collective = self.collective_wait(late) if self.collective_wait else None
         if prev or collective is not None:
             if not pair.concurrent and self.emit:
@@ -194,7 +211,7 @@ class PpPairs:
     def candidates(self, now, live, communicator_live=None, gate=None):
         for key, pair in self.open.items():
             if (pair.reported or pair.uncertain or len(pair.matched) != 1 or pair.terminal
-                    or key[3] <= self.warmup_pairs or now - pair.first_arrival_ns < self.minimum_age_ns):
+                    or key[3] <= self.warmup_pairs or now - pair.first_arrival_ns < (pair.review_ns or self.minimum_age_ns)):
                 continue
             source, target = pair.ranks
             seen, = pair.matched
@@ -211,6 +228,7 @@ class PpPairs:
             pair.reported = True
             yield dict(comm=key[0], source_rank=late, peer=seen, direction=direction.lower(),
                        ordinal=key[3], witness=list(pair.matched[seen]),
+                       review_ns=pair.review_ns or self.minimum_age_ns,
                        witness_start_ns=pair.local_start_ns, endpoint_count=pair.count,
                        earliest_observed_ns=pair.first_arrival_ns, observed_ns=now,
                        scope="host_pre_enqueue_late", axis="pp", ranks=[late])
@@ -232,6 +250,14 @@ class PipelineLive:
         self.pairs = PpPairs(capacity=cap, warmup_pairs=warmup_pairs, emit=self.notice,
                              families=layout.get("pipeline_families"))
         self.pairs.collective_wait = self.waiters.get
+        self.timing = None
+        if not layout.get("dense_batch_v1") and layout.get("adaptive_pp_wait", True):
+            from ...analyzer.adaptive_wait import WaitProfiles
+            self.timing = self.pairs.timing = WaitProfiles()
+            period = layout.get("pp_directional_period", 1)
+            if type(period) is not int or period < 1:
+                raise ValueError("expected a positive PP directional period")
+            self.pairs.timing_period = period
         self.pairs.track_releases = True
         self.active = set()
         self.edges = self.evidence.edges
@@ -256,6 +282,7 @@ class PipelineLive:
             self.evidence.release([s for s in self.roots if s[0] == comm], now)
         elif kind in ("dropped", "coverage_gap", "rank_stream_lost"):
             self.gapped.add(comm)
+            self.pairs.gapped.add(comm)
         if row.get("native_p2p"):
             if not 0 <= row['peer'] < len(group.ranks) or rank == row['peer']:
                 self.evidence.gap(comm, row['op_count'], 'invalid_pipeline_endpoint', now)
@@ -274,6 +301,8 @@ class PipelineLive:
         self.evidence.release(self.pairs.drain_released(), now)
         self.evidence.finish(self.pairs.drain_ends())
         self.last_evaluation = now
+        if self.timing is not None:
+            self.timing.tick(now)
         for row in self.pairs.candidates(now, lambda rank: True, live):
             self.evidence.root(row, live=True)
             self.emit(dict(row, category="cross_domain", kind="pp_peer_late",

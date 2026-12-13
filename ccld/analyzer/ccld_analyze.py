@@ -19,11 +19,13 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
+    from .adaptive_wait import RollingTimes
     from .admission import RankAdmission
     from .ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
     from .tree_hang import tree_hang
     from .tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown
 else:
+    from adaptive_wait import RollingTimes
     from admission import RankAdmission
     from ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
     from tree_hang import tree_hang
@@ -51,6 +53,7 @@ class Config:
     tree_wait_gap: float = 0.2
     tree_cross_host_phases: bool = False
     auto_pair_window: bool = False
+    rolling_baseline: bool = True
 
 
 def load_records(paths: list[Path], allow_partial: bool = False) -> tuple[list[dict], list[str]]:
@@ -703,6 +706,8 @@ class SlowProfile:
         self.pair = None
         self.pair_scale = None
         self.uniform_run = None
+        self.rolling = RollingTimes()
+        self.fast_reference = 0.
 
     def observe(self, when, states, cfg, collect_fastest=False):
         if self.skip:
@@ -719,7 +724,14 @@ class SlowProfile:
             if self.count == cfg.baseline_rounds or when >= cutoff:
                 self.ready = min(when, cutoff)
         if self.total_ms and self.ready is not None and when > self.ready:
-            return self.total_ms / self.count, 'dynamic'
+            base = self.total_ms / self.count
+            self.fast_reference = self.fastest_total_ms / self.count
+            if cfg.rolling_baseline:
+                durations = [e['duration_ns'] for e in states.values()]
+                base, self.fast_reference = self.rolling.feed(
+                    max(durations) / 1e6, min(durations) / 1e6, base,
+                    self.fast_reference, 1 + cfg.slow_threshold)
+            return base, 'dynamic'
         return cfg.baseline_ms, 'initial'
 
 
@@ -781,8 +793,10 @@ class SlowWindows:
         cross_host = len(hosts) > 1 and all(isinstance(host, str) and host for host in hosts)
         track_admission = bool(tree_probe or (ring_probe and cross_host))
         previous_count = profile.count
+        accepted = profile.rolling.accepted
         base, source = profile.observe(when, states, self.cfg, track_admission)
-        if (ring_probe and world == 2 and not cross_host and profile.count > previous_count
+        if (ring_probe and world == 2 and not cross_host
+                and (profile.count > previous_count or profile.rolling.accepted > accepted)
                 and states[0].get('algorithm') == 'Ring' and states[0].get('protocol') == 'Simple'):
             if profile.pair_scale is None:
                 profile.pair_scale = PairScale()
@@ -809,7 +823,7 @@ class SlowWindows:
         tree_base = ring_base = None
         tree_bounds = None
         if tree_probe and source == 'dynamic' and profile.fastest_total_ms:
-            fastest = profile.fastest_total_ms / profile.count
+            fastest = profile.fast_reference
             if uniform_slowdown(states, rank_hosts or {}, fastest, self.cfg.slow_threshold,
                                previous_ends, admission):
                 tree_base = fastest
@@ -823,7 +837,7 @@ class SlowWindows:
                     groups.append(('tree-mixed', sorted(states), None))
         if (ring_probe and cross_host and source == 'dynamic' and profile.fastest_total_ms
                 and admission is not None):
-            fastest = profile.fastest_total_ms / profile.count
+            fastest = profile.fast_reference
             all_slow = min(event['duration_ns'] for event in states.values()) > fastest * (1 + self.cfg.slow_threshold) * 1e6
             if all_slow:
                 if admission.confirmed_rank is not None:
@@ -1245,6 +1259,8 @@ def add_decision_arguments(p):
     p.add_argument('--slow-warmup-ops', type=int, default=0,
                    help='skip these initial completed operations per communicator for slow analysis')
     p.add_argument('--baseline-s', type=float, default=120)
+    p.add_argument('--freeze-baseline', action='store_true',
+                   help='retain the initial calibration without subsequent rolling updates')
     p.add_argument('--baseline-scope', choices=('communicator', 'signature'), default='communicator',
                    help='learn independently by operation signature and wait for each baseline')
     p.add_argument('--rate-metric', choices=('paper', 'delta'), default='paper')
@@ -1267,7 +1283,7 @@ def decision_config(p, args, flush_last_window=False):
                   args.repeats, args.alpha, args.beta, args.baseline_rounds, args.baseline_s,
                   args.rate_metric, flush_last_window, args.baseline_skip, args.ring_wait_gap,
                   args.slow_warmup_ops, args.baseline_scope, args.ring_wait_phases, args.tree_wait_gap,
-                  getattr(args, 'tree_cross_host_phases', False))
+                  getattr(args, 'tree_cross_host_phases', False), rolling_baseline=not getattr(args, 'freeze_baseline', False))
 
 
 def main() -> int:

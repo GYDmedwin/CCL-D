@@ -94,6 +94,13 @@ class RankView:
 
     def accept(self, row, first_op, now):
         event = row['event']
+        if event == 'classification' and row.get('reason') == 'multiple_missing_upstream_unresolved':
+            candidates = row.get('candidate_global_ranks', ())
+            if len(candidates) > 1 and not row.get('roots') and not row.get('ranks'):
+                self.send('absence_snapshot', now, [], axis=row['axis'], comm_hash=row['comm_hash'],
+                          op_count=row['op_count'], candidate_kind='H1', evidence_scope='local_absence',
+                          candidate_global_ranks=list(candidates), advisory=True)
+            return
         if event == 'rank_evidence':
             endpoints = [r for r in row['candidates'] if r['axis'] in ('pp','tp')]
             if {r['axis'] for r in endpoints} != {'pp','tp'}:

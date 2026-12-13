@@ -9,6 +9,10 @@ from collections import Counter, deque
 from pathlib import Path
 
 MS = 1_000_000
+LIVE_NS = 250 * MS
+# Reconciliation uses the existing 16-bucket journal and 3 s retention.
+# It never extends the lifetime of evidence submitted to the owner.
+RECONCILE_NS = 3000 * MS
 
 
 class LocalBoundary:
@@ -123,6 +127,32 @@ class LocalBoundary:
                 self.offset += len(line)
                 yield json.loads(line)
 
+    def _receipt(self, row):
+        # Optional thread-local tail captured across one native dispatch.
+        # A changed key identifies the submission, never a wait or a cause.
+        q = row.get("dp_native")
+        if (row.get("batch_size") != 1 or row.get("batch_index") != 0
+                or not isinstance(q, list) or len(q) != 5
+                or not all(type(x) is int for x in q[1:])):
+            return False
+        c, op, local, first, epoch = q
+        rank = row["global_rank"]
+        group = self.groups.get((rank, "dp"))
+        return bool(group and group[0] == c and c not in self.closed and c not in self.gaps
+                    and 0 <= local < len(group[1]) and group[1][local] == rank
+                    and 0 < first <= op and epoch > 0)
+
+    def _await_native(self, row, now):
+        # Keep only unambiguous, next-in-order singleton identities, including
+        # older traces without a tail. Bound skew by time AND native history.
+        rank, ordinal = row["global_rank"], row.get("bucket")
+        group = self.groups.get((rank, "dp"))
+        return (group and group[0] not in self.closed and group[0] not in self.gaps
+                and row.get("batch_size") == 1 and row.get("batch_index") == 0
+                and type(ordinal) is int and 0 < ordinal - self.bucket.get(rank, 0) <= 16
+                and ("dp_native" not in row or self._receipt(row))
+                and now - row["ready_ns"] <= RECONCILE_NS)
+
     def _batch_inputs(self, rows, now):
         # Check the whole batch before yielding a single fence. An identical
         # size is not a unique key. The registered DP ordinal must agree too.
@@ -147,13 +177,15 @@ class LocalBoundary:
         for i, row in enumerate(rows):
             if (row["batch_index"] != i or row["batch_size"] != size or row["axis"] != "dp"
                     or row["bucket"] != start_bucket + i or row["started_ns"] != begin
-                    or row["returned_ns"] != end or not 0 <= now - row["ready_ns"] <= 250 * MS
+                    or row["returned_ns"] != end or not 0 <= now - row["ready_ns"] <= RECONCILE_NS
                     or (i and row["serial"] <= rows[i - 1]["serial"])):
                 return
             matches = [v for v in recent if v[4] == row["bucket"]]
             if len(matches) != 1:
                 return
             c, n, count, entered, _, native_type = matches[0]
+            if "dp_native" in row and (not self._receipt(row) or row["dp_native"][:2] != [c, n]):
+                return
             guard = 25 if (rank, c, n) in self.cold else 5
             if (c in self.gaps or c in self.closed or count != row["count"]
                     or not native_type or native_type != dtype.get(row.get("dtype_name"))
@@ -178,14 +210,22 @@ class LocalBoundary:
         for rows in batches.values():
             entries = self._batch_inputs(rows, now)
             if not entries:
-                if any(now - r["ready_ns"] > 250 * MS for r in rows):
+                if any(now - r["ready_ns"] > LIVE_NS for r in rows):
+                    if len(rows) == 1 and self._await_native(rows[0], now):
+                        continue
                     for r in rows:
                         del self.fences[r["global_rank"], r["serial"]]
                     self.stats["dp_inputs_expired_unbound"] += len(rows)
                 continue
+            late = any(now - r["ready_ns"] > LIVE_NS for r in rows)
             for r, (c, n, _, entered, _, _) in zip(rows, entries):
                 rank, serial = r["global_rank"], r["serial"]
                 del self.fences[rank, serial]
+                if "dp_native" in r:
+                    self.stats["dp_receipts_verified"] += 1
+                if late:
+                    self.stats["dp_inputs_late_match"] += 1
+                    continue
                 self.stats["coalesced_dp_inputs_bound"] += 1
                 # A one-item batch has an unambiguous framework enqueue interval.
                 # Never transfer a shared batch delay to an individual bucket.
@@ -231,6 +271,10 @@ class LocalBoundary:
                     self.fences[key]["batch_size"] = 0
                     self.stats["duplicate_batch_record"] += 1
                     continue
+                if row.get("coalesced") and self._receipt(row):
+                    self.stats["dp_receipts_registered"] += 1
+                    if row["bucket"] > self.bucket.get(rank, 0):
+                        self.stats["dp_receipts_before_journal"] += 1
                 self.fences[key] = row
                 self.stats["dp_inputs_seen"] += 1
                 continue
@@ -380,7 +424,7 @@ class LocalBoundary:
                 and v[2] == fence["count"]
                 and v[0] not in self.gaps
             ]
-            if now - fence["ready_ns"] > 250 * MS:
+            if now - fence["ready_ns"] > LIVE_NS:
                 # Count late matches separately. Never feed stale observations
                 # back into a live decision, even when identity is recoverable.
                 label = "dp_inputs_late_match" if len(known) == 1 else "dp_inputs_expired_unbound"

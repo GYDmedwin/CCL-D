@@ -164,6 +164,15 @@ class CallScope:
         except (AttributeError, KeyError, TypeError, IndexError, RuntimeError):
             return False
 
+    def _native_tail(self):
+        # A thread-local receipt is meaningful only across this exact dispatch.
+        if self.queue is None:
+            return None
+        q = (ctypes.c_uint64 * 5)()
+        if not self.queue(q) or not q[1] or not q[4]:
+            return None
+        return [f"{q[0]:016x}", *q[1:]]
+
     @contextmanager
     def _watch_batch(self, manager, group):
         with self.batch_lock:
@@ -176,6 +185,7 @@ class CallScope:
                 self.batch = batch
         complete = False
         pending = None
+        native = None
         try:
             with manager as value:
                 yield value
@@ -183,6 +193,7 @@ class CallScope:
                 # Keep the old API interval as an independent audit field.
                 if self._batch_matches_queue(batch):
                     items = batch["items"]
+                    previous = self._native_tail() if len(items) == 1 else None
                     start = time.monotonic_ns()
                     if len(items) == 1:
                         self.serial += 1
@@ -191,6 +202,10 @@ class CallScope:
                     complete = True
             if complete:
                 end = time.monotonic_ns()
+                if len(items) == 1:
+                    after = self._native_tail()
+                    if after and (not previous or after[:3] != previous[:3]):
+                        native = after
         except BaseException:
             complete = False
             raise
@@ -205,6 +220,8 @@ class CallScope:
                         meta = dict(coalesced=True, batch_gen=batch["gen"], batch_index=i,
                                     batch_size=len(items), dtype_name=dtype,
                                     enqueue_started_ns=begin, enqueue_returned_ns=returned)
+                        if native:
+                            meta["dp_native"] = native
                         self.events[k] = (token, start, end, count, bucket, None, meta)
                     self.wake.set()
 

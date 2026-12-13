@@ -102,6 +102,12 @@ class Region:
         self.now, self.enabled = now, enabled
         p, local = self.pipeline, self.local
         local.cut_time = now
+        if p.timing is not None:
+            p.timing.tick(now)
+            self.pairs.timing = p.timing if enabled else None
+            if not enabled:
+                for pair in self.pairs.open.values():
+                    pair.review_ns = 0
         if clocks is not None:
             local.clocks.__dict__.update(clocks.__dict__)
         if self.ledger:
@@ -144,7 +150,7 @@ class Region:
         phases = self.ledger.queries() if self.ledger and enabled else {}
         for pair in (() if self.ledger else self.pairs.open.values()):
             if (enabled and not pair.reported and not pair.uncertain and not pair.terminal
-                    and now - pair.first_arrival_ns >= floor):
+                    and now - pair.first_arrival_ns >= (pair.review_ns or floor)):
                 phases[pair.phase] = min(pair.first_arrival_ns, phases.get(pair.phase, now))
         self.open_peak = max(self.open_peak, len(self.pairs.open))
         counts, self.pairs.phases.counts = self.pairs.phases.counts, {}
