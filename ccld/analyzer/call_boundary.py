@@ -187,10 +187,19 @@ class LocalBoundary:
                 rank, serial = r["global_rank"], r["serial"]
                 del self.fences[rank, serial]
                 self.stats["coalesced_dp_inputs_bound"] += 1
+                # A one-item batch has an unambiguous framework enqueue interval.
+                # Never transfer a shared batch delay to an individual bucket.
+                proof = {}
+                if r["batch_size"] == 1:
+                    start = r.get("enqueue_started_ns")
+                    end = r.get("enqueue_returned_ns")
+                    if (type(start) is int and type(end) is int
+                            and 0 < start <= end - MS and end <= r["started_ns"] <= entered):
+                        proof = dict(enqueue_started_ns=start, enqueue_returned_ns=end)
                 yield dict(event="input_fence", comm_hash=c, op_count=n, global_rank=rank,
                            call_id=serial, ready_ns=r["ready_ns"], entry_ns=entered,
                            batch_gen=r["batch_gen"], batch_index=r["batch_index"],
-                           batch_size=r["batch_size"], coalesced=True)
+                           batch_size=r["batch_size"], coalesced=True, **proof)
 
     def poll(self, now):
         for row in self.records():

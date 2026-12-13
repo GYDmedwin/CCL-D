@@ -262,6 +262,229 @@ class CommonRankWait:
                     reason='bounded late entry and both post-entry Ring votes identify the same rank')
 
 
+
+# With two members the previous and next neighbor coincide. A missing peer
+# and an idle channel are not two independent directional observations.
+def _pair_row(row, rank, final):
+    if (row.get('rank') != rank or row.get('world_size') != 2 or
+            row.get('n_channels') != final.get('n_channels') or
+            row.get('wait_probe') is not True or
+            any(row.get(k) != final.get(k) for k in
+                ('start_mono_ns', 'op_count', 'comm_hash', 'count', 'protocol',
+                 'op', 'algorithm', 'datatype', 'reduction_op'))):
+        return
+    channels = {}
+    for ch in row.get('channels', ()):
+        cid = ch.get('id')
+        counts = tuple(ch.get(k) for k in ('send_count','recv_count', *WAIT_FIELDS))
+        if (type(cid) is not int or cid < 0 or cid in channels or
+                any(ch.get(k) != 1-rank for k in ('ring_prev','ring_next')) or
+                not all(type(n) is int and n >= 0 for n in counts)):
+            return
+        channels[cid] = counts
+    if len(channels) >= 2 and len(channels) == final.get('n_channels'):
+        return channels
+
+
+def _pair_deltas(a, b):
+    return [tuple(y-x for x,y in zip(a[cid], b[cid])) for cid in a]
+
+
+def _receiver(first, last):
+    # Count the receiver's waits for data. Credit waits can instead indicate
+    # receive backpressure, so require both volume and broad channel support.
+    d = [_pair_deltas(first[r],last[r]) for r in (0,1)]
+    for r in (0,1):
+        total = sum(x[2] for x in d[r])
+        other = sum(x[2] for x in d[1-r]) + sum(x[3] for group in d for x in group)
+        winning = sum(x[2] > 4 * (y[2]+y[3]+x[3]) for x,y in zip(d[r],d[1-r]))
+        if total > 4 * other and winning * 4 >= 3 * len(d[r]):
+            return r
+
+
+class PairScale:
+    """Keep startup skew out of the shared service-time estimate.
+
+    The existing total-duration gate still decides whether to investigate.
+    A single cold bucket cannot determine either component threshold.
+    """
+
+    def __init__(self):
+        self.samples = deque(maxlen=31)
+
+    def add(self, states, hosts):
+        if not isinstance(hosts.get(0), str) or not hosts[0] or hosts[0] != hosts.get(1):
+            return
+        starts = [states[r].get('start_mono_ns') for r in (0, 1)]
+        ends = [states[r].get('mono_ns') for r in (0, 1)]
+        if (not all(type(t) is int and t > 0 for t in starts + ends)
+                or min(ends) <= max(starts)):
+            return
+        self.samples.append((abs(starts[0] - starts[1]), min(ends) - max(starts)))
+
+    def thresholds(self, fallback, threshold):
+        if len(self.samples) < 3:
+            return fallback, fallback
+        delays, shared = zip(*self.samples)
+        med = statistics.median(delays)
+        mad = statistics.median(abs(x - med) for x in delays)
+        service = max(PHASE_ENTRY_GAP_NS, (1 + threshold) * statistics.median(shared))
+        # Do not turn an ordinary, consistently skewed pipeline into S3.
+        admission = max(service, med + threshold * max(med, 1.4826 * mad))
+        return admission, service
+
+
+def pair_vote(states, snapshots, hosts, base_ms, threshold, scale=None):
+    """Separate delayed admission from a persistent two-member send-side wait."""
+    if (set(states) != {0,1} or not isinstance(hosts.get(0), str)
+            or not hosts.get(0) or hosts.get(0) != hosts.get(1)
+            or not snapshots or not base_ms or not math.isfinite(base_ms) or base_ms <= 0):
+        return
+    a,b = states[0],states[1]
+    if (a.get('op') != 'AllReduce' or a.get('algorithm') != 'Ring' or a.get('protocol') != 'Simple'
+            or any(a.get(k) != b.get(k) for k in
+                   ('comm_hash','op_count','count','datatype','op','algorithm','protocol','reduction_op'))):
+        return
+    start = [states[r].get('start_mono_ns') for r in (0,1)]
+    end = [states[r].get('mono_ns') for r in (0,1)]
+    if not all(type(x) is int and x > 0 for x in start+end) or min(end) <= max(start):
+        return
+    floor = max(PHASE_ENTRY_GAP_NS, (1+threshold)*base_ms*1e6)
+    admission_floor, floor = scale.thresholds(floor, threshold) if scale else (floor, floor)
+    skew = abs(start[0]-start[1])
+    late = int(start[1]>start[0]) if skew > admission_floor else None
+    cutoff = max(start)
+    common = min(end)-cutoff
+    if late is None and (common <= floor or skew > max(PHASE_ENTRY_GAP_NS, base_ms*1e6)):
+        return
+    series = [[],[]]
+    ids = None
+    for r in (0,1):
+        prev = start[r]
+        old = None
+        for e in (*snapshots.get(r,()),states[r]):
+            now = e.get('mono_ns')
+            ch = _pair_row(e,r,states[r])
+            if (type(now) is not int or now <= prev or not ch or
+                    (ids is not None and ch.keys()!=ids) or
+                    (old and any(y<x for cid in old for x,y in zip(old[cid],ch[cid])))):
+                return
+            ids = ch.keys()
+            series[r].append((now,dict(sorted(ch.items()))))
+            prev,old = now,ch
+    if late is not None and common <= floor:
+        # Earlier rank progressed into the send primitive, then stopped before
+        # beginning its wait for the peer. Exclude the time before first progress.
+        early = 1-late
+        quiet = None
+        for when,ch in series[early][:-1]:
+            if when >= cutoff:
+                break
+            if all(send>0 and recv==data==credit==0 for send,recv,data,credit in ch.values()):
+                if quiet is None or quiet[1] != ch or when-last_quiet > 2*PHASE_WINDOW_NS:
+                    quiet = when,ch
+                elif when-quiet[0] >= floor:
+                    quiet = quiet[0],ch,when
+                last_quiet = when
+            elif quiet and len(quiet)==3 and all(x[2]>0 and x[3]==0 for x in ch.values()):
+                return late,early,'pair_send_before_peer'
+            else:
+                quiet = None
+        return
+    # Two subintervals after both admissions must name the same waiting
+    # receiver. The suspected sender must already have made device progress.
+    live = [[v for v in seq[:-1] if cutoff < v[0] < min(end)] for seq in series]
+    if min(map(len,live)) < 2:
+        return
+    first = [v[0][1] for v in live]
+    last = [v[-1][1] for v in series]
+    receiver = _receiver(first,last)
+    if receiver is None:
+        return
+    sender = 1-receiver
+    proof = next((t for t,ch in live[sender] if all(x[0]>0 for x in ch.values())),None)
+    if proof is None or min(end)-proof < floor:
+        return
+    pivot = max(proof,cutoff+common//2)
+    mid = [min(v[1:],key=lambda pair:abs(pair[0]-pivot)) for v in live]
+    if min(end)-max(t for t,_ in mid) < floor/2:
+        return
+    cut = [ch for _,ch in mid]
+    if _receiver(first,cut)==receiver and _receiver(cut,last)==receiver:
+        return late,sender,'pair_post_entry_wait'
+
+
+class PairCadence:
+    """One startup decision. Never change an active classification window."""
+    PERIOD_NS = 125_000_000
+    SAMPLES = 32
+
+    def __init__(self):
+        self.pending = []
+        self.last = None
+        self.enabled = False
+
+    def observe(self, op, states, hosts, profile, key, elapsed, cfg):
+        if self.pending is None:
+            return
+        first = states[0]
+        if (not 0 <= elapsed < self.PERIOD_NS or not key
+                or set(states) != {0, 1} or not isinstance(hosts.get(0), str)
+                or not hosts[0] or hosts[0] != hosts.get(1)
+                or first.get('op') != 'AllReduce' or first.get('algorithm') != 'Ring'
+                or first.get('protocol') != 'Simple'
+                or any(x.get('wait_probe') is not True or x.get('world_size') != 2
+                       for x in states.values())
+                or any(first.get(k) != states[1].get(k) for k in
+                       ('op','count','datatype','algorithm','protocol','reduction_op'))
+                or (self.last is not None and self.last != (key, op-1))):
+            self.pending = None
+            return
+        self.pending.append(max(x['duration_ns'] for x in states.values()) / 1e6)
+        self.last = key, op
+        if len(self.pending) < self.SAMPLES:
+            return
+        # Discard only the cold first operation, before a window has closed.
+        # A fluctuating or already anomalous prefix cannot train a new baseline.
+        values = self.pending[1:]
+        self.pending = None
+        if (profile.ready is None or not profile.count or min(values) <= 0 or
+                max(values) > (1 + cfg.slow_threshold) * min(
+                    statistics.median(values), profile.total_ms / profile.count)):
+            return
+        profile.total_ms = sum(values)
+        profile.count = len(values)
+        self.enabled = True
+        return self.PERIOD_NS
+
+
+class PairVotes:
+    def __init__(self):
+        self.last = None
+        self.hits = 0
+
+    def refine(self, item, vote, op, window, repeats):
+        if (not vote or not self.last or self.last[0] != vote or op <= self.last[1]
+                or not 0 < window-self.last[2] <= 2):
+            self.hits = 0
+        self.last = vote,op,window
+        self.hits += int(vote is not None)
+        if not item:
+            return
+        if vote and self.hits >= max(2,repeats) and item.get('detections',0) >= repeats:
+            late,sender,method = vote
+            comp = [] if late is None else [late]
+            out = dict(item, kind='S2' if late is None else 'S3',
+                       roots=sorted(set(comp+[sender])),compute_roots=comp,
+                       communication_roots=[sender],method=method,
+                       evidence_scope='two_rank_send_phase',pair_confirmations=self.hits)
+            out.pop('reason',None)
+            return out
+        if item.get('kind') in ('S2','S3') or (item.get('kind')=='undetermined' and not item.get('roots')):
+            return dict(item,kind='detected',roots=[],compute_roots=[],communication_roots=[],reason='two-rank send evidence incomplete')
+        return item
+
+
 class UniformRingRun:
     """Keep a bounded summary of consecutive, independently scored slow operations."""
 

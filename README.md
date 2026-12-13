@@ -61,6 +61,13 @@ The standalone Ring analyzer has no Dense dependency stream. The shared
 [decision module](ccld/analyzer/joint.py) requires verified source and
 wait evidence from a coordinator.
 
+For a same-host two-member DP group using Simple Ring AllReduce,
+the paired Dense observer can also emit `dp_phase_decision` after
+completion. Its compute and communication roots use global ranks.
+Discard a decision when `dp_phase_withdrawn` references the same
+`parent_verdict_id`. These events do not indicate detection before
+recovery. Keep `source_decision` as the primary alert stream.
+
 For mixed slowdowns, enable `NCCL_CCLD_WAIT_ENABLE=1` on the ranks and
 `--baseline-scope signature --ring-wait-phases` on the analyzer.
 Live agents on multiple hosts supply clock bounds. A single rank can now

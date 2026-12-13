@@ -3,10 +3,11 @@ import time
 from collections import Counter, deque
 from .ccld_analyze import Config, SlowWindows
 from .joint import JointDecision
+from .dp_phase import DpPhaseView
 
 
 class LiveJoint:
-    def __init__(self, epoch, groups, output):
+    def __init__(self, epoch, groups, output, *, dp_phase=False):
         self.groups = groups
         self.policy = JointDecision(epoch, groups)
         self.output = output
@@ -14,9 +15,10 @@ class LiveJoint:
         self.active = {}
         self.samples = {}
         self.hosts = {}
+        self.phase = DpPhaseView(self.policy, self.hosts, output) if dp_phase else None
         self.stats = Counter()
         self.cfg = Config(window_s=1., baseline_rounds=4, baseline_scope='signature',
-                          ring_wait_phases=True)
+                          ring_wait_phases=True, auto_pair_window=True, flush_last_window=True)
 
     def publish(self, row):
         # The Ring result remains an independent local classifier output.
@@ -25,6 +27,8 @@ class LiveJoint:
             row = dict(row, admission_component='S1')
         for item in self.policy.ingest(row, time.monotonic_ns(), self.policy.epoch):
             self.output(item)
+            if self.phase:
+                self.phase.observe(item, self.policy.now)
 
     def slow(self, row):
         c = row['comm_hash']
@@ -36,6 +40,10 @@ class LiveJoint:
     def native(self, row):
         c = row['comm_hash']
         if c not in self.groups or self.groups[c][0]!='dp':
+            return
+        if row.get('event') == 'input_fence':
+            if self.phase and 'enqueue_started_ns' in row:
+                self.phase.fence(row, time.monotonic_ns())
             return
         r = row['rank']
         size = len(self.groups[c][1])
@@ -66,7 +74,10 @@ class LiveJoint:
             return
         if row['event']=='snapshot':
             if key in self.samples or len(self.samples)<256:
-                self.samples.setdefault(key,{}).setdefault(r,deque(maxlen=128)).append(row.copy())
+                series = self.samples.setdefault(key,{}).setdefault(r,deque(maxlen=128))
+                if size == 2 and len(series) == series.maxlen:
+                    del series[8]
+                series.append(row.copy())
             self.stats['snapshots']+=1
             return
         states=self.active.setdefault(key,{})
