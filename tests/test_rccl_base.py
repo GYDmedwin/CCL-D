@@ -52,6 +52,10 @@ class SourceLock(unittest.TestCase):
             ("CMakeLists.txt", "host or CMake"),
             ("ccld/tools/decode_ccld_binary.py", "Dense source drift"),
             ("ccld/analyzer/live.py", "Dense source drift"),
+            ("ccld/analyzer/joint.py", "Dense source drift"),
+            ("ccld/analyzer/joint_live.py", "Dense source drift"),
+            ("ccld/tests/test_joint.py", "Dense source drift"),
+            ("ccld/tests/test_joint_live.py", "Dense source drift"),
             (base.TRANSPORT, "receiver drift"),
         ]:
             with self.subTest(path=name):

@@ -273,6 +273,32 @@ different member's stream and its own wait on the way to the DP bucket.
 Pin the first blocked TP ingress until PP completion. An advancing frontier
 during recovery cannot create another path on the same witness.
 
+### Ring evidence in the Dense adapter
+
+Enable `NCCL_CCLD_WAIT_ENABLE=1` on the training ranks and set
+`DENSE_RING_DP` on the node agents to the DP group size (default 2).
+The coordinator checks registered membership before evaluating a DP
+completion. It uses one-second windows per operation signature.
+For mixed delays the adapter obtains host identity from communicator
+initialization. Without a shared time base, it withholds the mixed
+classification. A two-member DP group cannot provide the independent
+neighbor votes needed to confirm a mixed sender slowdown.
+
+Route alerts from `source_decision`. Use `ring_verdict` for local inspection.
+Within a run and communicator lifetime, the coordinator requires an exact
+consumer communicator and operation count, a verified source, and a native
+`tp_dp_stream` or `pp_tp_dp_queue` edge. A match sets `presentation` to
+`downstream` and clears `roots`. Use `members` to translate `local_roots`
+to global ranks and `upstream_links` to follow the verified source.
+Independent local candidates alone cannot establish a cross-domain cause.
+
+Index the current view by `verdict_id`. Within 2.5 seconds, replace the
+entry identified by `supersedes` when `ring_downstream_attached` arrives.
+A coverage gap can retract an association with `ring_attachment_withdrawn`.
+Keep the original records for audit. The coordinator retains source and
+edge evidence for up to 65 seconds, with at most 4,096 entries per table.
+Use a new coordinator for a new registration generation.
+
 `operator_view` is advisory. In particular `isolated_dp` can occur during a
 healthy compute delay, and `dp_unresolved` refers to the grouping of DP
 symptoms. Count neither as a source alert. Keep coverage gaps, incomplete

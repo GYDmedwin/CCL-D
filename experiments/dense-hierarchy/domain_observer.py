@@ -8,6 +8,7 @@ import threading
 import time
 
 from ccld.analyzer.ccld_analyze import Config
+from ccld.analyzer.joint_live import LiveJoint
 from ccld.analyzer.admission_order import OrderCheck
 from ccld.analyzer.call_boundary import BoundaryJoin
 from ccld.analyzer.stream_chain import StreamChain
@@ -224,6 +225,8 @@ class PassiveRegion(Observer):
 class PassiveCoordinator(HierarchicalAnalysis):
     def __init__(self, observer, emit, workers):
         self.observer, self.output, self.n_roots = observer, emit, 0
+        self.joint=LiveJoint(str(time.monotonic_ns()), observer.groups, emit)
+        self.sealed=defaultdict(set)
         self.primed = set()
         self.registry_rows = {}
         self.initialized = False
@@ -270,6 +273,15 @@ class PassiveCoordinator(HierarchicalAnalysis):
         batches = [[] for _ in range(self.workers)]
         for channel, row in self.buffer + rows:
             if channel == 'native':
+                if row['event'] == 'comm_init':
+                    self.joint.native(row)
+                if 'ring_channels' in row:
+                    channels=row.pop('ring_channels')
+                    self.joint.native(dict(row,channels=channels))
+                if row['event'] in ('coverage_gap','rank_stream_lost','dropped'):
+                    self.joint.publish(dict(row,event='coverage_gap'))
+                if row['event']=='comm_end':
+                    self.sealed[row['comm_hash']].add(row['rank'])
                 if self.chain.ingest(row,now):
                     continue
                 if row['event'] == 'call_boundary':
@@ -301,6 +313,10 @@ class PassiveCoordinator(HierarchicalAnalysis):
                                lambda key:key in self.pipeline.roots and key not in self.pipeline.evidence.root_deadlines)
             self.rank_evidence.poll(now, self.pipeline.gapped)
             self.view.poll(now, self.pipeline.gapped)
+            for comm,members in list(self.sealed.items()):
+                if comm in obs.groups and len(members)==len(obs.groups[comm][1]):
+                    self.joint.close(comm)
+                    del self.sealed[comm]
 
     def publish_view(self, row):
         row = dict(self.order.resolve(row, self.pipeline.gapped),advisory=True)
@@ -324,11 +340,11 @@ class PassiveCoordinator(HierarchicalAnalysis):
             self.rank_evidence.notice(row, self.last_ns)
         self.chain.note(row,self.last_ns)
         self.view.accept(row, self.observer.first_op, self.last_ns)
-        self.output(row)
+        self.joint.publish(row)
         if row['event']=='boundary_evidence':
             # Separate source alerts from hypotheses and downstream symptoms.
             # Each keyed endpoint is independent, even in a single bucket.
-            self.output(dict(row,event='source_decision',category='diagnosis',
+            self.joint.publish(dict(row,event='source_decision',category='diagnosis',
                              roots=[row['rank']],observed_ns=time.monotonic_ns()))
 
 
@@ -432,7 +448,7 @@ async def run(obs):
                 raise ValueError('incomplete registration or stream drain')
             h.rank_evidence.poll(now, h.pipeline.gapped, drain=True)
             h.view.poll(now, h.pipeline.gapped, final=True)
-            result = dict(unmatched_comm={k:v for part in h.last for k,v in part['unmapped'].items()},
+            result = dict(joint=h.joint.finish(),unmatched_comm={k:v for part in h.last for k,v in part['unmapped'].items()},
                           roots=h.n_roots, linked_waits=sum(part['waits'] for part in h.last),
                           evicted_open=h.stats['open_evictions'], held=h.phases.held)
             result['dp_owner'] = {k:sum(part['events'].get(k, 0) for part in h.last)
