@@ -51,6 +51,16 @@ Use `roots` for the reported ranks. Ring reports reserve `compute_roots`
 and `communication_roots` for confirmed components. The corresponding
 `*_candidates` fields retain unconfirmed evidence for inspection.
 
+For Dense jobs using the paired HPDC coordinator, subscribe to
+`source_decision` for primary alerts. Each source names a global rank.
+A `ring_verdict` describes one communicator and uses local rank indices.
+Look up each index in `members`. A downstream verdict preserves the original
+classification and ranks in `local_kind` and `local_roots` and references
+the upstream source in `upstream_links`. Apply revisions by `supersedes`.
+The standalone Ring analyzer has no Dense dependency stream. The shared
+[decision module](ccld/analyzer/joint.py) requires verified source and
+wait evidence from a coordinator.
+
 For mixed slowdowns, enable `NCCL_CCLD_WAIT_ENABLE=1` on the ranks and
 `--baseline-scope signature --ring-wait-phases` on the analyzer.
 Live agents on multiple hosts supply clock bounds. A single rank can now
