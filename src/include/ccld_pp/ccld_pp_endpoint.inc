@@ -51,6 +51,12 @@ static void ccldPpPoll(CcldState* state, int& currentDevice, uint64_t now, bool 
         ccldPpDrop(state, endpoint, finishing ? "p2p_completion_unobserved" : "p2p_event_query_failed");
       }
     }
+    if (batch.fused) {
+      // All observer references retired above. Keep the last ordering
+      // event valid until the next stream has waited, even on query error.
+      state->launchFence.complete(batch.event, state->spareLaunchEvent);
+      batch.fused = false;
+    }
     if (batch.submitted) pp.inFlight.fetch_sub(1, std::memory_order_release);
     batch.count = 0;
     batch.submitted = false;

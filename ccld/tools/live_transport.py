@@ -106,7 +106,7 @@ class NodeBuffer:
         source = b'transparent_host' if host else b'transparent_device'
         # The edge becomes available at the consumer's real entry, including
         # for host waits whose earlier interval had no known consumer.
-        self.append(evidence_record(*fields, state=1, observed=observed, source=source))
+        self.append(evidence_record(*fields, state=1, observed=observed, source=source, began=began))
         if expired:
             self.append(evidence_record(*fields, state=2, source=source))
         else:

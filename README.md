@@ -9,7 +9,9 @@ CPU analyzer pulls those records over the job network.
 
 [Paper](https://doi.org/10.1145/3774934.3786429) · [NCCL version](https://github.com/GYDmedwin/CCL-D/tree/main) · [Validation results](RESULTS.md)
 
-## Dense diagnosis with the unified RCCL candidate
+## Dense diagnosis with the shared RCCL backend
+
+[DP batch matching and limits](HIERARCHY.md#first-dp-bucket-in-a-coalesced-submission)
 
 Use the same revision of the decoder, node agent and analyzer on every node.
 The `rccl` branch owns the native HIP implementation, including the
@@ -292,3 +294,50 @@ The branch preserves the history of
 [niheartent's RCCL port](https://github.com/niheartent/CCL-D-DCU/tree/486a4ced7fce37b41b6b60689d6c2143b34f0a28).
 See the [RCCL license](LICENSE.txt) and the
 [CCL-D license](ccld/LICENSE.txt).
+
+## Live waits and historical revisions
+
+A single missing participant in H1 has a communicator-local rank and, with a
+registered layout, a global identity in `missing_global_ranks`. A PP peer alert
+carries its exact source rank and witness. These observations remain separate
+until a measured wait links them. A provisional rank identifies where to
+inspect first. It cannot certify a cause in a different communicator.
+
+* Owners keep an unmatched PP witness and a diagnosed absence until the
+  corresponding operation changes. Matching the peer, completing an endpoint,
+  closing a wait, or losing coverage removes live support. A PP link can be
+  withdrawn independently of the remaining collective path. The coordinator
+  emits `pp_attribution_cleared` when a previously supported PP claim disappears.
+* Active scopes may produce `witnessed_wait`. Transparent bindings contain the
+  consumer key only after the capture layer has identified it. A binding
+  received before its entry record cannot establish an active absence.
+  A single-cut pulse can revise an earlier decision with `scope=history`.
+* A transparent wait open uses type 9, version 1, in the existing 2,088 bytes.
+  The marker 0x57425431 occupies frameBytes. The low and high 32 bits of the
+  rank-local monotonic wait start occupy frameChannels and frameGroups.
+  The binding time remains in nowNs. The producer identity stays in startNs,
+  count and bytes. The 16-byte device frame is unchanged. Use the matching
+  agent and analyzer. An older transparent record without this extension
+  can supply a binding hint only.
+* A prior single absence, its actual entry, and an exact producer proof on
+  the same global rank permit a `wait_history` event. The producer must
+  start by the wait start, and any available terminal must follow it.
+  The wait must start before entry. Times are compared only on that rank.
+  An open operation with no observed end has a null producer_end_ns. The
+  event has empty roots. It does not imply the wait lasted until entry or
+  identify how much time the consumer lost. A missing key, stream gap or
+  signature conflict prevents an upgrade. Keep the job membership fixed.
+* Observer time bounds each closed join window to three seconds. There are
+  4,096 absence tickets per owner, at most 32 sources per ticket and 4,096
+  pending historical joins at the coordinator. A separate limit of 256
+  distinct collective producer queries per cut and an exponential retry
+  interval from 25 to 800 ms leave live queries independent of this quota.
+  Historical PP lookups use the retained witness at the coordinator.
+  Inspect history_capacity, history_incomplete, history_queries,
+  history_pending and history_peak_deferred when interpreting partial results.
+  A missing proof cannot certify a healthy participant.
+
+Rebuild the optional dense_batch.cc extension with this checkout and
+recalibrate owner counts. The private materialized endpoint layout and
+calibration identity have changed. Discard old in-memory checkpoints.
+The raw node record size and CLI arguments remain unchanged.

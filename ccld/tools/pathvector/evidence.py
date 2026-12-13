@@ -24,6 +24,7 @@ MESSAGE_BYTES = struct.Struct("<Q")
 MESSAGE_BYTES_AT = 56
 OP_NAME_AT = 168
 OP_NAME_BYTES = 16
+REASON_AT = 232
 CHANNEL_COUNT = struct.Struct("<I")
 CHANNELS_AT = 296
 RING = struct.Struct("<ii3Q24x")
@@ -572,6 +573,10 @@ class Board:
                 state.progress = now
                 state.edge = None
         elif kind == 9:
+            # A transparent binding already knows the consumer. It is historical
+            # metadata for the coordinator and cannot establish a live local wait.
+            if raw[REASON_AT:REASON_AT+12] == b'transparent_':
+                return
             reserved, = CHANNEL_COUNT.unpack_from(raw, 12)
             producer_op, producer_rank, wait_id = struct.unpack_from("<QQQ", raw, 48)
             producer = self.registry.site(started, producer_op, producer_rank)

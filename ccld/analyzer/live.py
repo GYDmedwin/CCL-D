@@ -17,7 +17,8 @@ from .ccld_analyze import (acknowledged_exclusion, add_decision_arguments, add_l
                            completion_checkpoint, decision_config, exclusion_report, matches_fence_entry, result_common,
                            SlowWindows, UNOBSERVED_COLLECTIVE)
 from .clock_bounds import ClockBounds
-from .cross_domain import CrossDomainWaits
+from .cross_domain import CrossDomainWaits, missing_at
+from .wait_history import WaitHistory, TRANSPARENT
 from .tree_s1_vote import CLASSIFIED, vote
 from ..tools.decode_async_wait import RECORD_BYTES, WaitDecoder
 from ..tools.live_transport import connections, job_token, pull, sample_clock
@@ -144,6 +145,13 @@ class Communicator:
             if op < self.next_op:
                 self.mark_gap(op, 'telemetry arrived after the operation closed')
                 return
+            # Drain a complete prefix before declaring loss due to a large read.
+            # Do not evaluate partial hangs while the transport is catching up.
+            if (op not in self.pending and len(self.pending) + len(self.completed_by_time) >= self.MAX_PENDING
+                    and len(self.pending.get(self.next_op, ())) == self.world):
+                self.evaluate(False)
+                if self.gap:
+                    return
             states = self.pending[op]
             previous = states.get(rank)
             if previous is not None and previous['event'] == 'dropped':
@@ -231,7 +239,7 @@ class Communicator:
                             if peer not in self.ended and event['event'] == 'snapshot'})
         return samples
 
-    def evaluate_rank_losses(self, caught_up):
+    def evaluate_rank_losses(self, caught_up, observer_ns=None):
         shut_down = len(self.ended) == self.world
         if not caught_up and not shut_down:
             return
@@ -242,7 +250,7 @@ class Communicator:
                      self.last_hang[1] in ('H2', 'H3'))
         roots = []
         if verified and not shut_down and not diagnosed and len(self.observed) == self.world:
-            now = time.monotonic_ns()
+            now = time.monotonic_ns() if observer_ns is None else observer_ns
             current = {item['rank']: self.surviving_snapshots(item) for item in verified}
             if self.rank_loss_check is None:
                 self.rank_loss_check = now, current
@@ -264,9 +272,9 @@ class Communicator:
                       'rank process exited without evidence of an interrupted collective')
             self.mark_gap(None, reason, rank_streams=losses)
 
-    def evaluate(self, allow_partial_hang):
+    def evaluate(self, allow_partial_hang, observer_ns=None):
         if self.rank_losses:
-            self.evaluate_rank_losses(allow_partial_hang)
+            self.evaluate_rank_losses(allow_partial_hang, observer_ns)
             if self.rank_losses:
                 return
         if self.gap:
@@ -352,6 +360,8 @@ class LiveAnalysis:
         self.cfg, self.emit = cfg, self.pipeline.annotate if self.pipeline is not None else emit
         self.comms = {}
         self.cross_domain = CrossDomainWaits()
+        self.history = WaitHistory()
+        self.cut_time = None
         self.clocks = ClockBounds() if (cfg.tree_cross_host_phases or cfg.ring_wait_phases) else None
         self.events = Counter()
         self.completed = Counter()
@@ -366,8 +376,12 @@ class LiveAnalysis:
             if event['event'] == 'complete':
                 self.completed[event['op']] += 1
             return
+        if self.history.tickets and (event['event'] in ('entered', 'complete') or
+                                     event.get('wait_source') in TRANSPARENT):
+            self.history.observe(event, self.cut_time if self.cut_time is not None else time.monotonic_ns())
         if event['event'] == 'wait_observation':
-            self.cross_domain.add(event)
+            if self.pipeline is None or not (event['producer_op'] & (1 << 63)):
+                self.cross_domain.add(event)
             return
         if event['event'] == 'complete':
             self.completed[event['op']] += 1
@@ -384,11 +398,22 @@ class LiveAnalysis:
             if event is not None:
                 self.add(event)
 
-    def evaluate(self, allow_partial_hang=True):
+    def evaluate(self, allow_partial_hang=True, *, observer_ns=None, resolve=True):
+        self.absent = {}
+        now = time.monotonic_ns() if observer_ns is None else observer_ns
         if allow_partial_hang and self.pipeline is not None:
-            self.pipeline.evaluate()
+            self.pipeline.observe_tp(self.comms)
+            self.pipeline.evaluate(now, poll=False)
         for comm, state in list(self.comms.items()):
-            state.evaluate(allow_partial_hang)
+            state.evaluate(allow_partial_hang, observer_ns)
+            if state.admission_reported is not None:
+                self.history.invalidate(comm, state.admission_reported)
+            if allow_partial_hang and state.last_hang:
+                n, kind, ranks = state.last_hang
+                if kind == 'H1' and n != state.admission_reported and len(ranks) == 1 and missing_at(state, n, ranks[0]):
+                    self.absent[comm, n] = ranks[0]
+                if kind in ('H2', 'H3'):
+                    self.history.invalidate(comm, n)
             if len(state.ended) == state.world:
                 if state.pending:
                     state.mark_gap(state.next_op, 'rank streams closed with incomplete operations')
@@ -396,8 +421,16 @@ class LiveAnalysis:
                     state.window.flush()
                 self.gaps += int(state.gap)
                 del self.comms[comm]
-        if allow_partial_hang:
-            self.cross_domain.evaluate(self.comms, self.emit)
+        if allow_partial_hang and resolve:
+            if self.pipeline is not None:
+                self.pipeline.evidence.sync(self.pipeline.global_absent(self.absent), now)
+                self.pipeline.evidence.poll(now)
+                invalid = self.pipeline.gapped | {c for c, s in self.comms.items() if s.gap or s.ended}
+                ready = self.history.cut(self.absent, now, invalid, self.emit)
+                keys = self.history.request(ready, now, self.pipeline, self.emit)
+                proofs = {k:self.history.proof(k, now, self.comms) for k in keys}
+                self.history.commit(proofs, now, self.pipeline, self.emit)
+            self.cross_domain.evaluate(self.comms, self.emit, self.pipeline)
 
     async def process(self, allow_partial_hang):
         self.evaluate(allow_partial_hang)
@@ -445,6 +478,7 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
     while True:
         if stop.is_set() and shutdown_deadline is None:
             shutdown_deadline = time.monotonic() + 10
+        tick_start = time.monotonic()
         results = await asyncio.gather(*(pull(e.host, e.port, token, e.cursor, timeout, connection=stream)
                                          for e, stream in zip(endpoints, streams)),
                                        return_exceptions=True)
@@ -464,7 +498,11 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
                 print('CCL-D reached all node agents again', file=sys.stderr, flush=True)
         previous_unreachable = unreachable
         caught_up = complete and not unreachable
+        if getattr(analysis,'capture',None):
+            analysis.capture.record(results,caught_up)
         await analysis.process(allow_partial_hang=caught_up)
+        if getattr(analysis,'pressure',None):
+            analysis.pressure.add(1000*(time.monotonic()-tick_start),caught_up)
         if not unreachable:
             if not ready:
                 print('CCLD_ANALYZER_READY', file=sys.stderr, flush=True)
@@ -477,6 +515,8 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
             pending = ', '.join(unreachable) if unreachable else 'undrained rank streams'
             raise ValueError(f'could not establish complete telemetry from {pending}')
         delay = poll_s if unreachable or complete else 0
+        if complete and not unreachable and getattr(analysis,'pressure',None):
+            delay = max(0.,poll_s-(time.monotonic()-tick_start))
         if delay and not stop.is_set():
             try:
                 await asyncio.wait_for(stop.wait(), delay)
@@ -523,29 +563,78 @@ async def run(args, cfg):
     stop = asyncio.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(signum, stop.set)
-    analysis = make_analysis(cfg, emit, args.decode_workers, args.coalesce_completed,
-                             args.pipeline_layout, args.pipeline_warmup_pairs)
     token = job_token()
+    from .capacity import PressureWatch, budget, select_profile
+    auto = args.decode_workers == 'auto'
+    if auto or args.record_owner_cuts:
+        layout = json.loads(args.pipeline_layout.read_text())
+        if auto:
+            bound = budget(args.analysis_cores)
+            plan = select_profile(json.loads(args.owner_profile.read_text()),layout,
+                                  args.poll_s*1000,bound,cfg,args.pipeline_warmup_pairs) if args.owner_profile else dict(
+                                      workers=1,reason='uncalibrated_inline',feasible=None)
+            emit(dict(category='owner_plan', **plan))
+            from .hierarchy import HierarchicalAnalysis
+            analysis = HierarchicalAnalysis(cfg,emit,plan['workers'],layout,args.pipeline_warmup_pairs)
+            if 'elastic_v1' in layout and args.owner_profile:
+                options=[c['workers'] for c in plan['candidates'] if c['valid']]
+                try:
+                    costs={c['workers']:c['service_p95_ms'] for c in plan['candidates'] if c['valid']}
+                    analysis.enable_control(options,args.poll_s*1000,costs)
+                except BaseException:
+                    await analysis.close()
+                    raise
+        else:
+            analysis = make_analysis(cfg,emit,args.decode_workers,False,layout,args.pipeline_warmup_pairs)
+        analysis.pressure = PressureWatch(args.poll_s*1000,emit)
+    else:
+        analysis = make_analysis(cfg, emit, args.decode_workers, args.coalesce_completed,
+                                 args.pipeline_layout, args.pipeline_warmup_pairs)
     sampler = None
     if analysis.clocks is not None and len(args.node) > 1:
         sampler = asyncio.create_task(refresh_clocks(args.node, token, analysis.clocks, stop))
     try:
+        if args.record_owner_cuts:
+            from .calibrate import Capture
+            analysis.capture = Capture(args.record_owner_cuts,layout,args.poll_s*1000)
         await monitor(args.node, token, analysis, args.poll_s, args.timeout_s, stop)
     finally:
         if sampler is not None:
             stop.set()
             await sampler
+        if getattr(analysis,'capture',None):
+            analysis.capture.close()
         await analysis.close()
+    if hasattr(analysis, 'hierarchy_stats'):
+        emit(dict(category='hierarchy_summary', **analysis.hierarchy_stats()))
+        incomplete, gaps = analysis.incomplete, analysis.gaps
+    else:
+        incomplete = len(analysis.comms)
+        gaps = analysis.gaps + sum(comm.gap for comm in analysis.comms.values())
     emit({'category': 'summary', 'nodes': len(args.node), 'events': dict(analysis.events),
           'completed_operations': dict(analysis.completed),
           'first_complete_observer_mono_ns': analysis.first_complete_ns,
-          'incomplete_communicators': len(analysis.comms),
-          'communicators_with_gaps': analysis.gaps + sum(comm.gap for comm in analysis.comms.values())})
+          'incomplete_communicators': incomplete,
+          'communicators_with_gaps': gaps})
 
 
 def make_analysis(cfg, emit, workers, coalesce_completed=False, pipeline_layout=None, pipeline_warmup_pairs=0):
+    if pipeline_layout is not None:
+        layout = pipeline_layout if isinstance(pipeline_layout,dict) else json.loads(pipeline_layout.read_text())
+        if (layout.get('aggregate_concurrent_pp') or layout.get('pp_review_limit') or layout.get('pp_review_total')) and not layout.get('dense_batch_v1'):
+            raise ValueError('PP review controls require dense_batch_v1')
+        if layout.get('dense_batch_v1') or 'elastic_v1' in layout:
+            from .hierarchy import HierarchicalAnalysis
+            if coalesce_completed:
+                raise ValueError('hierarchical PP requires complete lifecycle records')
+            return HierarchicalAnalysis(cfg, emit, workers, layout, pipeline_warmup_pairs)
     if workers == 1:
         return LiveAnalysis(cfg, emit, pipeline_layout, pipeline_warmup_pairs)
+    if pipeline_layout is not None:
+        from .hierarchy import HierarchicalAnalysis
+        if coalesce_completed:
+            raise ValueError('hierarchical PP requires complete lifecycle records')
+        return HierarchicalAnalysis(cfg, emit, workers, pipeline_layout, pipeline_warmup_pairs)
     from .parallel import ParallelAnalysis
     return ParallelAnalysis(cfg, emit, workers, coalesce_completed)
 
@@ -555,8 +644,11 @@ def main():
     p.add_argument('--node', type=address, action='append', required=True, help='one HOST:PORT per training node')
     p.add_argument('--poll-s', type=float, default=.2)
     p.add_argument('--timeout-s', type=float, default=2.)
-    p.add_argument('--decode-workers', type=int, default=1,
-                   help='decode in this process (1) or use multiple rank-sharded CPU workers')
+    p.add_argument('--decode-workers', type=lambda s: s if s=='auto' else int(s), default=1,
+                   help='auto with a layout, 1 for serial, N for communicator owners with a pipeline layout or rank decoders without one')
+    p.add_argument('--owner-profile', type=Path, help='native measured replay profile for auto')
+    p.add_argument('--analysis-cores', type=int, help='CPU ceiling, including coordinator')
+    p.add_argument('--record-owner-cuts', type=Path, help='private raw sample for offline calibration')
     p.add_argument('--pipeline-layout', type=Path,
                    help='registered communicator membership for native point-to-point pairing')
     p.add_argument('--pipeline-warmup-pairs', type=int, default=0,
@@ -571,11 +663,15 @@ def main():
         p.error('poll and timeout intervals must be positive')
     if len({(e.host, e.port) for e in args.node}) != len(args.node):
         p.error('node endpoints must be distinct')
-    if args.pipeline_layout is not None and args.decode_workers != 1:
-        p.error('pipeline endpoint pairing uses a single shared decoder')
+    if args.pipeline_layout is not None and args.coalesce_completed:
+        p.error('hierarchical PP requires complete lifecycle records')
     if args.pipeline_warmup_pairs < 0 or (args.pipeline_warmup_pairs and args.pipeline_layout is None):
         p.error('--pipeline-warmup-pairs requires --pipeline-layout and a nonnegative pair count')
-    if args.decode_workers < 1:
+    if (args.decode_workers=='auto' or args.record_owner_cuts) and not args.pipeline_layout:
+        p.error('automatic planning and native capture require a pipeline layout')
+    if args.owner_profile and args.decode_workers!='auto':
+        p.error('--owner-profile requires --decode-workers auto')
+    if args.decode_workers != 'auto' and args.decode_workers < 1:
         p.error('--decode-workers must be positive')
     if args.coalesce_completed and args.decode_workers == 1:
         p.error('--coalesce-completed requires multiple decode workers')

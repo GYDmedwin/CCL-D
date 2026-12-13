@@ -60,7 +60,7 @@ void ccldPpCommit(ncclComm* comm, ncclKernelPlan* plan, hipStream_t stream) {
     auto& batch = pp.batches[plan->ccldReserved - 1];
     plan->ccldReserved = 0;
     auto status = batch.event ? hipSuccess : hipEventCreateWithFlags(&batch.event, hipEventDisableTiming);
-    if (status == hipSuccess) status = hipEventRecord(batch.event, stream);
+    if (!batch.fused && status == hipSuccess) status = hipEventRecord(batch.event, stream);
     if (status != hipSuccess) {
       for (unsigned i = 0; i < batch.count; ++i)
         ccldPpDrop(state, batch.endpoints[i], "p2p_event_record_failed");
@@ -72,10 +72,13 @@ void ccldPpCommit(ncclComm* comm, ncclKernelPlan* plan, hipStream_t stream) {
         ccldPassivePpLaunched(state->commHash, batch.endpoints[i].sequence,
                              state->rank, state->device, batch.event);
     }
+    if (batch.fused) ++pp.reused;
+    else ++pp.recorded;
     batch.submitted = true;
     pp.inFlight.fetch_add(1, std::memory_order_release);
   }
-  ccldProcessWorkers().wakeProbe();
+  // In clocked mode a wake cannot move the next due tick forward.
+  if (!pp.fuse || !state->clockedProbe) ccldProcessWorkers().wakeProbe();
 }
 
 void ccldPpAbandon(ncclComm* comm, ncclKernelPlan* plan) {

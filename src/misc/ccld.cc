@@ -125,11 +125,15 @@ struct CcldPpJournal {
     hipEvent_t event = nullptr;
     unsigned count = 0;
     bool submitted = false;
+    // Only set after a successful single-stream, pure PP kernel launch.
+    bool fused = false;
   };
   std::array<Batch, 32> batches{};
   std::vector<std::array<uint64_t, 2>> ordinals;
   uint64_t sequence = 0;
   std::atomic<unsigned> inFlight{0};
+  bool fuse = false;
+  uint64_t reused = 0, recorded = 0;
   std::mutex mutex;
 };
 
@@ -1201,6 +1205,9 @@ void ccldInit(struct ncclComm* comm) {
     else
       state->fuseLaunchEvent = false;
   }
+  if (state->pp)
+    state->pp->fuse = state->fuseLaunchEvent &&
+        ccldEnvNumber("NCCL_CCLD_PP_FUSED_END_EVENT", 0, 0, 1) == 1;
   if (fuseRequested && !state->fuseLaunchEvent)
     INFO(NCCL_INIT, "CCL-D rank %d retains original completion mode (fusion unavailable)", state->rank);
   if (markerRequested) {
@@ -1339,6 +1346,9 @@ void ccldFree(struct ncclComm* comm) {
   CcldState* state = ccldState(comm);
   if (state == nullptr) return;
   ccldProcessWorkers().detach(state);
+  if (state->pp && state->pp->fuse && (state->pp->reused || state->pp->recorded))
+    INFO(NCCL_INIT, "CCL-D PP end comm=%016" PRIx64 " rank=%d reused=%" PRIu64 " recorded=%" PRIu64,
+         state->commHash, state->rank, state->pp->reused, state->pp->recorded);
   if (state->fuseLaunchEvent) {
     INFO(NCCL_INIT, "CCL-D fused launch comm=%016" PRIx64 " rank=%d fused=%" PRIu64 " extra=%" PRIu64,
          state->commHash, state->rank, state->fusedLaunchEvents.load(), state->extraCompletionEvents.load());
@@ -1572,7 +1582,26 @@ ccldPassiveRecordPrivateCompletionEvent(hipEvent_t, hipStream_t);
 
 hipEvent_t ccldGetKernelEndEvent(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   CcldState* state = ccldState(comm);
-  if (!state->fuseLaunchEvent || plan->ccldSlotPlus1 == 0) return comm->doneEvent;
+  if (!state->fuseLaunchEvent) return comm->doneEvent;
+  if (plan->ccldSlotPlus1 == 0) {
+    // Mixed plans own their collective fence. Multi-stream and graph
+    // launches do not enter this path. A failed allocation leaves ordinary
+    // RCCL ordering and the standalone PP record available as fallback.
+    if (plan->ccldReserved && !plan->ccldTaskCount && state->pp && state->pp->fuse) {
+      auto& pp = *state->pp;
+      std::lock_guard<std::mutex> lock(pp.mutex);
+      auto& batch = pp.batches[plan->ccldReserved - 1];
+      if (batch.count && !batch.submitted) {
+        if (batch.event) return batch.event;
+        hipEvent_t event = nullptr;
+        if (hipEventCreateWithFlags(&event, hipEventDisableTiming) == hipSuccess) {
+          batch.event = event;
+          return event;
+        }
+      }
+    }
+    return comm->doneEvent;
+  }
   const auto claim = state->pool.locate(plan->ccldSlotPlus1 - 1, state->pool.segments());
   return claim.segment->slots[claim.local].completionEvent;
 }
@@ -1582,6 +1611,15 @@ void ccldCommitKernelEndEvent(struct ncclComm* comm, struct ncclKernelPlan* plan
   if (!state->fuseLaunchEvent) return;
   if (ending == comm->doneEvent) {
     state->launchFence.set(nullptr);
+    return;
+  }
+  if (plan->ccldSlotPlus1 == 0) {
+    // Exclusive ownership lasts until ccldPpCommit publishes submitted.
+    // Publish the ordering fence first. Neither lock nests inside the other.
+    state->launchFence.set(ending);
+    auto& pp = *state->pp;
+    std::lock_guard<std::mutex> lock(pp.mutex);
+    pp.batches[plan->ccldReserved - 1].fused = true;
     return;
   }
   const auto claim = state->pool.locate(plan->ccldSlotPlus1 - 1, state->pool.segments());

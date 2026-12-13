@@ -42,6 +42,8 @@ class Event(ctypes.LittleEndianStructure):
                 ('channels', Channel * RECORD_CHANNELS)]
 
 
+# Versioned use of otherwise unused fields, only on type 9 transparent opens.
+WAIT_BEGIN_V1 = 0x57425431
 RANK_STREAM_LOST = 11
 RECORD_BYTES = 2088
 assert ctypes.sizeof(Channel) == 56 and ctypes.sizeof(Event) == RECORD_BYTES
@@ -212,6 +214,12 @@ def decode_event(e, raw, allow_fragment=False):
                       producer_op=e.count, producer_rank=e.bytes)
         if e.reason:
             result['wait_source'] = text(e.reason)
+        if e.frameBytes == WAIT_BEGIN_V1:
+            began = (e.frameGroups << 32) | e.frameChannels
+            if (e.reserved != 1 or not 0 < began <= e.nowNs or
+                    e.reason not in (b'transparent_device', b'transparent_host')):
+                raise ValueError('invalid transparent wait interval')
+            result['wait_began_ns'] = began
     if e.type in (2, 3, 4) and e.mode & BUILTIN_REDUCTION:
         if not 1 <= e.frameGroups <= len(REDUCTIONS):
             raise ValueError('invalid builtin reduction')
