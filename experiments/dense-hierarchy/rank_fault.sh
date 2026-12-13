@@ -51,6 +51,15 @@ if [[ "$EDGE_ARM" == stock || "$EDGE_ARM" == off ]];then
     printf '%s\n' "$SCHEDULE" | taskset -c "$trainer_cpus" env LD_PRELOAD="$preload" "$FR_PYTHON" -Bu "$kit/fault_train.py" "$model" "$run"
     exit 0
 fi
+export CCLD_HANDOFF_ADMISSION="${CCLD_HANDOFF_ADMISSION:-1}"
+if [[ "${DENSE_DP_LIFETIME:-0}" == 1 ]]; then
+    export DENSE_DP_PAGE="${DENSE_DP_PAGE:-1}"
+    export DENSE_DP_PREBIND="${DENSE_DP_PREBIND:-1}"
+    export CCLD_DP_READER="${CCLD_DP_READER:-$(dirname -- "$HPDC_SHIM")/libccld_dp_reader.so}"
+    if [[ "$DENSE_DP_PAGE" == 1 && ! -r "$CCLD_DP_READER" && "$local_rank" == 0 ]]; then
+        printf '%s\n' 'DP status reader unavailable. Singleton live input evidence will be withheld.' >&2
+    fi
+fi
 if [[ "$local_rank" == 0 ]]; then
     mkdir -m700 "$CCLD_HANDOFF_DIR"
     taskset -c "$agent_cpu" "$FR_PYTHON" -Bu "$kit/fault_node.py" "$NCCL_CCLD_NODE_SOCKET" \
@@ -107,6 +116,9 @@ if [[ "$local_rank" == 0 ]]; then
     fi
     if test -f "$DENSE_DIAG_DIR/bind-$node.jsonl";then
         cp "$DENSE_DIAG_DIR/bind-$node.jsonl" "$save/"
+    fi
+    if test -f "$DENSE_DIAG_DIR/reserve-$node.jsonl";then
+        cp "$DENSE_DIAG_DIR/reserve-$node.jsonl" "$save/"
     fi
     cp "$DENSE_DIAG_DIR"/{phase,node}-$node.jsonl "$save/"
     if test -f "$DENSE_DIAG_DIR/node-$node.ccldbin";then

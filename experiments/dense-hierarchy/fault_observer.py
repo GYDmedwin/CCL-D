@@ -66,6 +66,9 @@ class Operation:
     all_entered_ns: int = 0
     first_done_ns: int = 0
     incomplete: bool = False
+    reviewed_service: bool = False
+    unsafe_review: bool = False
+    advancing: set = field(default_factory=set)
 
 
 class Observer:
@@ -107,6 +110,11 @@ class Observer:
         self.tp_owners = {r: members[0] for members in ranked_groups(armed_placement())["tp"] for r in members}
         self.startup_pairs = int(os.environ.get("DENSE_STARTUP_PAIRS",0))
         self.remote_alive_ns = {}
+        self.verify_admission = os.environ.get('CCLD_HANDOFF_ADMISSION') == '1'
+        self.admission_prefix = {}
+        self.pp_prefix = {}
+        if self.verify_admission:
+            self.p2p.admit_missing = self.confirmed_pp
         self.unmapped = defaultdict(list)
 
     def begin_cut(self, now, enabled):
@@ -116,6 +124,21 @@ class Observer:
             if not enabled:
                 for pair in self.p2p.open.values():
                     pair.review_ns = 0
+
+    def count_guard(self, which):
+        if hasattr(self, "events"):
+            self.events["guard_" + which] += 1
+
+    def record_review(self, op, answer):
+        if op.axis != "dp":
+            return
+        # A review is a request to check evidence. Only a progressing, fully
+        # admitted service interval may rejoin calibration after a review.
+        if (answer.get("reason") != "progress_plateau_unconfirmed" or answer.get("scope")
+                or answer.get("ranks") or not op.all_entered_ns or op.completed):
+            op.unsafe_review = True
+        else:
+            op.reviewed_service = True
 
     def learn_cut(self, enabled):
         if self.timing is not None:
@@ -127,13 +150,70 @@ class Observer:
                     continue
                 # Separate missing participants from a service delay after all entered.
                 if len(op.completed) == len(op.members):
-                    if (op.all_entered_ns and op.first_done_ns >= op.all_entered_ns
-                            and not op.reported and len(set(op.signatures.values())) == 1):
-                        self.timing.learn(('entry', op.timing_key), op.all_entered_ns - op.first_ns)
-                        self.timing.learn(('service', op.timing_key), op.first_done_ns - op.first_ns)
+                    if (not op.all_entered_ns or op.first_done_ns < op.all_entered_ns
+                            or len(op.signatures) != len(op.members)
+                            or len(set(op.signatures.values())) != 1):
+                        continue
+                    if op.unsafe_review or (op.reported and
+                            (not op.reviewed_service or op.advancing != set(op.members))):
+                        self.count_guard('excluded_review')
+                        continue
+                    if op.reported:
+                        self.count_guard('accepted_review')
+                    self.timing.learn(('entry', op.timing_key), op.all_entered_ns - op.first_ns)
+                    self.timing.learn(('service', op.timing_key), op.first_done_ns - op.first_ns)
                 elif not op.reported:
                     state = 'service' if op.all_entered_ns else 'entry'
                     op.review_ns = self.timing.age((state, op.timing_key), WAIT_NS, 200 * MS)
+
+    def due(self, operation, now):
+        age = now - operation.first_ns
+        if age >= operation.review_ns:
+            return True
+        # A slow but progressing transfer may need a long service profile.
+        # Independent stall or pending-input evidence keeps the cold deadline.
+        if operation.axis != "dp" or age < WAIT_NS or not operation.all_entered_ns:
+            return False
+        pending = any(r not in operation.progressed and s.state == "pending"
+                      and s.last_ns - s.first_ns >= DWELL_NS and 0 <= now - s.last_ns < FRESH_NS
+                      for r,s in operation.shadows.items())
+        if pending or operation.progress.stalled(operation.members, now):
+            operation.review_ns = WAIT_NS
+            self.count_guard("early_review")
+            return True
+        return False
+
+    def confirmed_missing(self, comm, op, rank, operation, now):
+        if self.latest[comm, rank] != op-1:
+            return False
+        if not getattr(self, "verify_admission", False):
+            return True
+        witness = self.admission_prefix.get((comm,rank))
+        if not witness or not (operation.first_ns <= witness[1] <= now
+                               and now - witness[1] <= 160*MS):
+            self.count_guard("unknown")
+            return False
+        ok = witness[0] == op-1
+        self.count_guard("confirmed" if ok else "log_behind")
+        return ok
+
+    def confirmed_pp(self, c, rank, first, now):
+        # Compare the contiguous endpoint prefix, not a per-peer ordinal.
+        witness = self.admission_prefix.get((c,rank))
+        if not witness or not first <= witness[1] <= now or now-witness[1] > 160*MS:
+            self.count_guard("pp_unknown")
+            return False
+        ok = witness[0] == self.pp_prefix.get((c,rank))
+        self.count_guard("pp_confirmed" if ok else "pp_behind")
+        return ok
+
+    def receive_pp(self, row, now, members):
+        if self.verify_admission and row["event"] == "entered":
+            key = row["comm_hash"], members[row["rank"]]
+            n = row["op_count"] - (1 << 63)
+            old = self.pp_prefix.get(key, 0)
+            self.pp_prefix[key] = n if old is not None and n == old+1 else None
+        self.p2p.add(row, now, members)
 
     def active_tp(self, rank):
         key = self.tp_waiters.get(rank)
@@ -142,7 +222,7 @@ class Observer:
             return None
         missing = set(op.members) - op.entered
         if (len(missing) != 1 or rank not in op.entered or
-                self.latest[key[0],next(iter(missing))] != key[1]-1 or
+                not self.confirmed_missing(key[0],key[1],next(iter(missing)),op,self.now) or
                 len(set(op.signatures.values())) != 1):
             return None
         return dict(comm_hash=key[0],op_count=key[1],missing=sorted(missing))
@@ -160,7 +240,7 @@ class Observer:
             comm = row["comm_hash"]
             group = self.groups.get(comm)
             if group and group[0] == "pp":
-                self.p2p.add(row, now, group[1])
+                self.receive_pp(row, now, group[1])
             else:
                 if len(self.unmapped[comm]) < 100:
                     self.unmapped[comm].append(row)
@@ -191,7 +271,7 @@ class Observer:
                 # All lanes must belong to the same sequence of TP groups.
                 self.p2p.families[comm] = ",".join(str(self.tp_owners[x]) for x in marker[1])
                 for endpoint in self.unmapped.pop(comm, ()):
-                    self.p2p.add(endpoint, now, marker[1])
+                    self.receive_pp(endpoint, now, marker[1])
         group = self.groups.get(comm)
         if group is None:
             return
@@ -231,10 +311,46 @@ class Observer:
         if row.get("primitive_progress", 0) > 0:
             operation.progressed.add(rank)
         if kind == "snapshot" and row.get("part")==0 and row.get("parts")==1:
-            operation.progress.ingest(rank, row.get("primitive_progress"), row["mono_ns"], now)
+            value = row.get("primitive_progress")
+            if axis == "dp" and self.timing is not None:
+                prev = operation.progress.members.get(rank)
+                if prev and type(value) is int:
+                    dt = row["mono_ns"] - prev.sampled_ns
+                    if dt <= 0 or dt > operation.progress.freshness_ns or value < prev.count:
+                        operation.unsafe_review = True
+                    elif value > prev.count:
+                        operation.advancing.add(rank)
+                    elif row["mono_ns"] - prev.since_ns >= operation.progress.dwell_ns:
+                        operation.unsafe_review = True
+            operation.progress.ingest(rank, value, row["mono_ns"], now)
+
+    def align_cursor(self, row, node):
+        if row.get("state") != "admission":
+            return
+        c, _, i = row["key"]
+        group = self.groups.get(c)
+        bounds = self.remote.bounds.get(node)
+        if (group and bounds and 0 <= i < len(group[1]) and group[1][i]//8 == node
+                and 0 <= bounds[1]-bounds[0] <= 10*MS):
+            row.update(verified_since=row['query_begin_ns']+bounds[0],verified_until=row['ns']+bounds[1])
 
     def probe(self, row, now):
         comm, op, local = row["key"]
+        if row.get("state") == "admission":
+            group = self.groups.get(comm)
+            if not self.verify_admission or not group or not 0 <= local < len(group[1]):
+                return
+            who = group[1][local]
+            lo, hi = row.get("verified_since"), row.get("verified_until")
+            if not (type(lo) is int and type(hi) is int and 0 <= hi-lo <= 75*MS
+                    and type(op) is int and op > 0):
+                return
+            previous = self.admission_prefix.get((comm,who))
+            if previous and (op < previous[0] or lo <= previous[1]):
+                return
+            self.admission_prefix[comm,who] = op, lo
+            self.count_guard("cursor")
+            return
         operation = self.operations.get((comm, op))
         if operation is None:
             return
@@ -261,7 +377,7 @@ class Observer:
                 state = "completed"
             elif rank in operation.entered:
                 state = "active"
-            elif self.latest[comm, rank] == op - 1:
+            elif self.confirmed_missing(comm, op, rank, operation, now):
                 state = "not_entered"
             else:
                 state = "unknown"
@@ -288,10 +404,12 @@ class Observer:
                 now = time.monotonic_ns()
                 self.loop_gaps_ns.append(now - last_loop_ns)
                 last_loop_ns = now
+                self.now = now
                 self.begin_cut(now, True)
                 for row in self.local_tp.update(self.native.raw(), now):
                     self.ingest(row, now)
                 for row in self.phase.read():
+                    self.align_cursor(row, 0)
                     self.probe(row, now)
                 while True:
                     try:
@@ -304,6 +422,7 @@ class Observer:
                     if kind == "native":
                         self.ingest(row, now)
                     elif kind == "phase":
+                        self.align_cursor(row, node)
                         self.probe(row, now)
                     elif kind == "sealed":
                         self.remote_done.add(node)
@@ -328,7 +447,7 @@ class Observer:
                         continue
                     if len(set(operation.signatures.values())) > 1:
                         continue
-                    if now - operation.first_ns < operation.review_ns or not operation.entered or operation.completed:
+                    if not operation.entered or operation.completed or not self.due(operation, now):
                         continue
                     meta = dict(comm=key[0], op=key[1], axis=operation.axis, count=operation.count,
                                 members=operation.members, earliest_observed_ns=operation.first_ns)
@@ -337,6 +456,7 @@ class Observer:
                         dump(out, dict(meta, event="candidate", review_ns=operation.review_ns, observed_ns=time.monotonic_ns(),
                                        entered=sorted(operation.entered)))
                     answer = await self.classify(*key, operation, now)
+                    self.record_review(operation, answer)
                     if operation.axis=="tp" and answer["scope"]=="host_pre_enqueue_late":
                         proof = answer["evidence"]
                         for waiting in confirmed_waiters(operation.members,proof.get("admission",{}),

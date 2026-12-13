@@ -145,6 +145,44 @@ replaces the evidence checks, phase progress gate or the independent hang
 timeout. Re-register for a new job or changed membership. A sustained
 out-of-gate change requires a trusted recalibration.
 
+### Confirmed DP2 alerts
+
+With matched input fences, ready snapshots and sustained Ring evidence,
+the Dense coordinator can identify a stalled endpoint (H3), a slow sender
+(S2), or both a late call and a slow sender (S3) before completion.
+Apply `supersedes` and `source_withdrawn` by source ID and display all
+global `roots`. See the [evidence and update rules](HIERARCHY.md#confirmed-dp2-execution-alerts).
+
+### Configuring slow detection
+
+| Setting | Default | Meaning |
+|---|---:|---|
+| `CCLD_SLOW_MULTIPLIER` or `--slow-multiplier M` | 4 | A completed operation enters slow detection when its longest duration strictly exceeds M times the baseline for its profile. M must be finite and greater than 1. |
+| `CCLD_SLOW_REPEATS` or `--repeats N` | 2 | Positive integer count of qualifying detections required for confirmation. Evidence requirements still apply. |
+| `CCLD_DP_LOCAL_LIVE_MULTIPLIER` | 4 | Same-host, two-member DP in-flight service floor relative to median shared service. A separate absolute floor and directional checks still apply. Cross-node in-flight checks use clock bounds and robust dispersion. |
+
+For example, set these variables in the analyzer environment before launch.
+This example keeps two confirmations and lowers the completed-operation gate to three times baseline.
+
+~~~sh
+export CCLD_SLOW_MULTIPLIER=3
+export CCLD_SLOW_REPEATS=2
+~~~
+
+At a 100 ms baseline this flags durations above 300 ms. The legacy
+`--slow-threshold 2` has the same effect as `--slow-multiplier 3`.
+Use only one of these flags. Explicit flags override the corresponding
+environment variable. Defaults apply when a setting is absent. The live,
+replay and calibration CLIs share these flags. The Dense coordinator reads
+the environment at startup. Keep the same settings across processes and
+recalibrate owner profiles after changes.
+
+The completed-operation multiplier also filters observations eligible for
+rolling baseline updates. It does not set PP or TP review ages, change hang
+timeouts or promote an advisory into a primary root. Completed DP2 direction
+still needs at least two consistent confirmations even with `--repeats 1`.
+Check both healthy and injected traces before changing the defaults.
+
 ### DP input identity and freshness
 
 With the Dense call observer, the input event and collective queue tracking
@@ -152,17 +190,26 @@ enabled, a single coalesced AllReduce can capture the native queue key
 at dispatch. No extra device event is required. A key is a receipt for the
 submission only. The observer checks the local member, communicator,
 operation, bucket, data type, count and submission interval against the
-independent native journal. Missing queue support retains the interval join.
-A conflicting key cannot fall back to an interval match.
+independent native journal. A conflicting key cannot fall back to an interval match.
 
-The live admission deadline remains 250 ms from input readiness. A delayed
-native journal can reconcile a pending singleton within the next 16 buckets
-and three seconds. A late match never produces a live input fence. Compare
-`dp_inputs_seen` with `bound_dp_inputs`, `dp_inputs_late_match`,
-`dp_inputs_expired_unbound` and `dp_inputs_unresolved`. The optional
-`dp_receipts_verified` count overlaps timely and late joins. It must not
-be added to either count. A timely local join alone cannot establish
-arrival at the owner before operation completion.
+The default legacy mode retains the 250 ms readiness window and a bounded
+16-bucket, three-second reconciliation history. The opt-in lifetime mode for
+single coalesced DP AllReduce uses the matched HPDC handoff, local page
+reader and Dense launcher. Set `DENSE_DP_LIFETIME=1`, `DENSE_DP_PAGE=1` and
+`DENSE_DP_PREBIND=1` on the participating processes. A stand-alone RCCL
+checkout does not install the HPDC handoff. Keep the legacy mode when these
+components are unavailable. Multi-item and unkeyed legacy paths still have
+time bounds. In lifetime mode a singleton that lacks a valid ticket is
+counted as unavailable, even when less than 250 ms old.
+
+The local worker may reserve a pending identity ahead of the native
+journal. Never use this alone to alert. A live input fence requires both a
+matching journal entry and a current operation status. A completed input
+goes to `late_after_terminal`. Missing proof increments
+`dp_identity_unavailable` or `dp_lifecycle_unknown`. Track capacity drops
+and unverified reservations separately. `dp_prebound` overlaps
+`bound_dp_inputs` and terminal counts. Do not add them. Compare local
+binding, owner receipt before completion and the final decision separately.
 
 ### Interpreting missing participants
 

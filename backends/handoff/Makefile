@@ -20,3 +20,7 @@ hip:
 	$(CXX) $(CXXFLAGS) -shared -fPIC -DHANDOFF_HIP -D__HIP_PLATFORM_AMD__=1 -I$(DTK_HOME)/hip/include shim.cc service.cc -ldl -o $(OUT)/libccld_passive_hip.so
 hip-production:
 	$(CXX) $(CXXFLAGS) -O3 -shared -fPIC -DHANDOFF_HIP -DHANDOFF_PRODUCTION -D__HIP_PLATFORM_AMD__=1 -I$(DTK_HOME)/hip/include shim.cc service.cc -ldl -o $(OUT)/libccld_passive_hip.so
+
+.PHONY: dp-reader
+dp-reader:
+	$(CXX) $(CXXFLAGS) -O3 -fPIC -shared dp_reader.cc -o $(OUT)/libccld_dp_reader.so

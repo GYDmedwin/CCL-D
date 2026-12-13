@@ -49,6 +49,9 @@ class SourceLock(unittest.TestCase):
     def test_reject_changed_source_and_receiver(self):
         for name, message in [
             ("src/enqueue.cc", "host or CMake"),
+            ("src/include/ccld_budget.h", "host or CMake"),
+            ("ccld/analyzer/dp_proof.py", "Dense source drift"),
+            ("ccld/tests/test_dp_proof.py", "Dense source drift"),
             ("CMakeLists.txt", "host or CMake"),
             ("ccld/tools/decode_ccld_binary.py", "Dense source drift"),
             ("ccld/analyzer/live.py", "Dense source drift"),

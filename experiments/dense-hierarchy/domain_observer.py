@@ -10,7 +10,7 @@ import time
 from ccld.analyzer.ccld_analyze import Config
 from ccld.analyzer.adaptive_wait import MS
 from ccld.analyzer.joint_live import LiveJoint
-from ccld.analyzer.dp_prefix import DpPrefix
+from ccld.analyzer.frame_coverage import Rejoin, HARD
 from ccld.analyzer.admission_order import OrderCheck
 from ccld.analyzer.call_boundary import BoundaryJoin
 from ccld.analyzer.stream_chain import StreamChain
@@ -69,6 +69,19 @@ class PassiveRegion(Observer):
                 self.events['probe'] += 1
                 continue
             self.events[row['event']] += 1
+            if row["event"] == "frame_loss":
+                # Drop only open work for this domain. Do not let a missing
+                # terminal grow into a late-admission diagnosis on a later cut.
+                for key in list(self.operations):
+                    if key[0] == c:
+                        self.links.forget(key)
+                        self.history.invalidate(*key)
+                        del self.operations[key]
+                self.tp_waiters = {r:k for r,k in self.tp_waiters.items() if k[0] != c}
+                for k,v in list(self.cross.active.items()):
+                    if c in (k[0], v[0]):
+                        del self.cross.active[k]
+                continue
             if row['event']=='linked_terminal':
                 if c in self.groups and self.groups[c][0]=='tp' and c not in self.links.gapped:
                     self.history.retain_linked((c,row['op_count'],row['rank']),
@@ -140,7 +153,7 @@ class PassiveRegion(Observer):
         for key, op in self.operations.items():
             c, n = key
             if (op.completed or not op.entered or c in self.links.gapped or
-                    len(set(op.signatures.values())) != 1 or now - op.first_ns < op.review_ns):
+                    len(set(op.signatures.values())) != 1 or not self.due(op, now)):
                 continue
             meta = dict(comm=c, op=n, comm_hash=c, op_count=n, axis=op.axis, count=op.count,
                         members=op.members, earliest_observed_ns=op.first_ns, observed_ns=now)
@@ -153,6 +166,7 @@ class PassiveRegion(Observer):
                 self.items.append(dict(meta, event='candidate', kind='candidate',
                                        entered=sorted(op.entered), roots=[]))
             answer = await self.classify(c, n, op, now)
+            self.record_review(op, answer)
             scope, ranks = answer['scope'], answer['ranks']
             if not cold and (op.axis=='tp' or (len(ranks)==1 and scope in ('compute_input_pending','gpu_start_not_observed','host_pre_enqueue_late'))):
                 self.live.append(dict(key=(c,n),axis=op.axis,scope=scope,ranks=list(ranks),entries=op.starts.copy()))
@@ -240,12 +254,40 @@ class PassiveCoordinator(HierarchicalAnalysis):
         self.buffer = []
         self.nworkers = workers
         self.order = OrderCheck()
-        self.prefix = DpPrefix(self.joint.policy, self.joint.hosts, emit)
+        self.prefix = self.joint.prefix
+        self.rejoin = Rejoin() if os.getenv("DENSE_FRAME_RECOVERY") == "1" else None
         self.node_clocks = getattr(getattr(observer, 'remote', None), 'bounds', {})
         self.boundary = BoundaryJoin()
         self.chain = StreamChain()
         self.rank_evidence = RankEvidence(self.publish)
         self.view = RankView(self.publish_view, aligned_dp=os.environ.get('DENSE_ALIGNED_DP_BUCKETS') == '1')
+
+    def pause_frame(self, row, now):
+        c = row["comm_hash"]
+        # Cross-domain edges can point into this communicator from another
+        # owner. Retire working joins on a loss, retain the published audit.
+        self.chain.invalidate(c)
+        self.rank_evidence.poll(now, {c})
+        self.view.poll(now, {c})
+        joint = self.joint
+        self.prefix.pause(c)
+        joint.windows.pop(c, None)
+        for table in (joint.active, joint.samples, self.prefix.live, self.prefix.issued,
+                      joint.phase.admission, self.boundary.pending, joint.policy.sources):
+            for k in tuple(table):
+                if k[0] == c:
+                    del table[k]
+        for uid, (_, record) in tuple(joint.policy.pending.items()):
+            if record["target"][0] == c:
+                del joint.policy.pending[uid]
+        for dst, (_, links) in tuple(joint.policy.edges.items()):
+            for k, (path, _) in tuple(links.items()):
+                if c in path:
+                    del links[k]
+            for revision in joint.policy._revise(dst):
+                self.output(revision)
+        self.output(dict(event="coverage_paused", category="telemetry_status", comm_hash=c,
+                         op_count=row["op_count"], reason=row["reason"], roots=[], observed_ns=now))
 
     def accept(self, now, rows, complete):
         obs = self.observer
@@ -281,9 +323,43 @@ class PassiveCoordinator(HierarchicalAnalysis):
                 self.pipeline.registry = Registry(layout)
         batches = [[] for _ in range(self.workers)]
         for channel, row in self.buffer + rows:
+            if self.rejoin:
+                guard = self.rejoin
+                if channel == "phase":
+                    if guard.stale(*row["key"][:2]):
+                        continue
+                else:
+                    kind, c = row["event"], row.get("comm_hash")
+                    if kind == "frame_loss":
+                        first_loss = c not in guard.pending
+                        if (c not in self.pipeline.gapped and c not in self.joint.policy.invalid
+                                and guard.pause(row, obs.groups.get(c))):
+                            if first_loss:
+                                self.pause_frame(row, now)
+                                batches[self.owner(c)].append((channel, row))
+                            continue
+                        row = dict(row, event="dropped")
+                        kind = "dropped"
+                    if kind in HARD:
+                        guard.permanent(c)
+                    elif guard.pending or guard.floor:
+                        if c in guard.pending:
+                            guard.observe(row, obs.groups[c][1])
+                            if c in guard.blocked:
+                                row = dict(row, event="coverage_gap", reason="invalid_rejoin")
+                            else:
+                                continue
+                        elif c in guard.floor and kind != "comm_init" and guard.stale(c, row.get("op_count")):
+                            continue
+                        if (guard.stale(row.get("producer_comm"), row.get("producer_op"))
+                                or any(isinstance(row.get(k), (tuple,list)) and len(row[k])>=2
+                                       and guard.stale(*row[k][:2]) for k in ("src","dst","key"))):
+                            continue
             if channel == 'native':
                 if row['event'] in ('comm_init', 'input_fence'):
                     self.joint.native(row)
+                    if row['event'] == 'input_fence':
+                        self.prefix.observe(row,now)
                     if row['event'] == 'comm_init':
                         node = row.get('_origin', 0)
                         self.prefix.register(row, node, self.node_clocks.get(node))
@@ -315,6 +391,20 @@ class PassiveCoordinator(HierarchicalAnalysis):
                         self.primed.add(obs.groups[c][1][row['rank']])
             else:
                 c = row['key'][0]
+                self.prefix.phase(row)
+                if row.get('state') == 'admission':
+                    group = obs.groups.get(c)
+                    node = row.get('_origin', 0)
+                    interval = self.node_clocks.get(node, (0, 0) if node == 0 else None)
+                    local = row['key'][2]
+                    if (not group or not interval or not 0 <= local < len(group[1])
+                            or group[1][local] // 8 != node):
+                        continue
+                    lo, hi = interval
+                    if not 0 <= hi-lo <= 10*MS:
+                        continue
+                    row = dict(row, verified_since=row['query_begin_ns']+lo,
+                               verified_until=row['ns']+hi)
             batches[self.owner(c)].append((channel, row))
         self.buffer.clear()
         self.stats['partial_cuts'] += int(not complete)
@@ -337,6 +427,20 @@ class PassiveCoordinator(HierarchicalAnalysis):
                     del self.sealed[comm]
 
         self.prefix.poll(now, complete, self.pipeline.gapped)
+        if self.rejoin and self.rejoin.pending:
+            for c in tuple(self.rejoin.pending):
+                if c in self.pipeline.gapped or c in self.joint.policy.invalid:
+                    self.rejoin.permanent(c)
+            for c, high in self.rejoin.seal(complete):
+                # During quarantine, DP completions feed only the rejoin
+                # verifier. Its full-member certificate also proves startup
+                # for downstream TP review. Do not replay old operations.
+                axis, members = obs.groups[c]
+                if axis == "dp" and high > obs.first_op[c]:
+                    self.primed.update(members)
+                self.prefix.latest[c] = high
+                self.output(dict(event="coverage_restored", category="telemetry_status", comm_hash=c,
+                                 through=high, first_eligible=high+1, roots=[], observed_ns=now))
 
     def publish_view(self, row):
         row = dict(self.order.resolve(row, self.pipeline.gapped),advisory=True)
@@ -344,6 +448,10 @@ class PassiveCoordinator(HierarchicalAnalysis):
 
     def publish(self, result):
         row = result.copy()
+        if self.rejoin and self.rejoin.stale(row.get('comm_hash', row.get('comm')),
+                                             row.get('op_count', row.get('op'))):
+            if row.get("category") not in ("coverage_gap","telemetry_status"):
+                return
         if row.get('kind') == 'pp_peer_late':
             self.n_roots += 1
             row['event'] = 'pp_root'
@@ -440,8 +548,7 @@ async def run(obs):
                         break
                     obs.remote_counts[kind] += 1
                     if kind in ('native','phase'):
-                        if kind == 'native' and row.get('event') in ('comm_init', 'call_boundary'):
-                            row['_origin'] = node
+                        row['_origin'] = node
                         buffered[node].append((kind, row))
                     elif kind in ('alive','sealed'):
                         rows.extend(buffered.pop(node, []))
@@ -473,11 +580,15 @@ async def run(obs):
             result = dict(joint=h.joint.finish(),unmatched_comm={k:v for part in h.last for k,v in part['unmapped'].items()},
                           roots=h.n_roots, linked_waits=sum(part['waits'] for part in h.last),
                           evicted_open=h.stats['open_evictions'], held=h.phases.held)
+            if h.rejoin:
+                result["recovery"] = dict(h.rejoin.stats, unresolved=len(h.rejoin.pending))
             result['dp_owner'] = {k:sum(part['events'].get(k, 0) for part in h.last)
                                   for k in ('input_fence','dp_at_owner','dp_before_any_completion',
                                             'dp_before_member_completion','dp_owner_miss')}
             result['review_ages'] = dict(sum((Counter({k:v for k,v in part['events'].items()
                                                        if '_review_' in k}) for part in h.last), Counter()))
+            result['safeguards'] = dict(sum((Counter({k:v for k,v in part['events'].items()
+                                                       if k.startswith('guard_')}) for part in h.last), Counter()))
             relay = dict(events=obs.remote_counts, sealed_remote_nodes=sorted(obs.remote_done),
                          local_tp=obs.local_tp.stats, loop_gaps_ns=sorted(obs.loop_gaps_ns)[-20:])
             groups = {c:dict(axis=a, members=r, prime_op=obs.first_op[c]) for c,(a,r) in obs.groups.items()}

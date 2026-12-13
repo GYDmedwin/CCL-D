@@ -52,6 +52,20 @@ async def query(directory, identity, generation):
         writer.close()
 
 
+async def frontier(directory, comm, member, pp):
+    reader, writer = await asyncio.open_unix_connection(str(directory / f"{comm}-{member}.sock"), limit=160)
+    try:
+        verb = "PP_PREFIX" if pp else "ADMISSION"
+        writer.write(f"{verb} {comm} {member}\n".encode("ascii"))
+        await writer.drain()
+        verb, seq = (await reader.readline()).decode("ascii").split()
+        if verb == "ADMISSION" and 0 < int(seq) < (1 << 63):
+            return int(seq)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
 async def samples(path, out, handoff):
     source, active = Journal(path), {}
     markers = {(tag("dp", members), len(members)) for members in ranked_groups(armed_placement())["dp"]}
@@ -59,7 +73,23 @@ async def samples(path, out, handoff):
     tp_markers = {(tag("tp",m), len(m)) for m in ranked_groups(armed_placement())["tp"]}
     tp=set()
     candidates={}
+    verify = os.environ.get("CCLD_HANDOFF_ADMISSION") == "1"
+    local = {}
+    last_poll = {}
+    prefix = {}
+    last_entry = {}
+    pp_lanes = set()
     with out.open("x", buffering=1) as output:
+        async def check(comm, member):
+            begin = time.monotonic_ns()
+            try:
+                n = await asyncio.wait_for(frontier(handoff, comm, member, (comm,member) in pp_lanes), .050)
+            except (OSError, ValueError, asyncio.TimeoutError):
+                return
+            if n:
+                output.write(json.dumps(dict(key=(comm,n,member), state="admission",
+                                             query_begin_ns=begin,ns=time.monotonic_ns()))+"\n")
+
         async def sample(identity, generation):
             try:
                 query_begin = time.monotonic_ns()
@@ -72,7 +102,16 @@ async def samples(path, out, handoff):
                       file=output, flush=True)
         while True:
             for row in source.read():
+                if verify and row["event"] == "entered" and row.get("native_p2p"):
+                    lane = row["comm_hash"], row["rank"]
+                    pp_lanes.add(lane)
+                    last_entry[lane] = row["receipt_ns"]
                 if row["event"] == "entered" and row["op"] == "AllReduce":
+                    if verify:
+                        lane = row["comm_hash"], row["rank"]
+                        local.setdefault(lane[0], set()).add(lane[1])
+                        prefix[lane] = row["op_count"]
+                        last_entry[lane] = row["receipt_ns"]
                     if row["datatype"]=="ncclFloat32" and (row["count"],row["world_size"]) in tp_markers:
                         tp.add(row["comm_hash"])
                     elif row["comm_hash"] in tp:
@@ -89,8 +128,22 @@ async def samples(path, out, handoff):
                 if now-start>=100_000_000:
                     active[ident]=0
                     del candidates[ident]
-            if active:
-                await asyncio.gather(*(sample(identity, generation) for identity, generation in tuple(active.items())))
+            checks = set()
+            if verify:
+                # TP members are local. Query only the missing lanes in a long
+                # operation. DP spans nodes, so also cover a fully silent node.
+                for comm, n, member in active:
+                    if comm in tp:
+                        for i in local[comm]:
+                            if prefix[comm,i] == n-1:
+                                checks.add((comm,i))
+                for lane in groups | pp_lanes:
+                    if now-last_entry.get(lane,now) >= 80_000_000 and now-last_poll.get(lane,0) >= 65_000_000:
+                        checks.add(lane)
+                        last_poll[lane]=now
+            if active or checks:
+                await asyncio.gather(*(sample(identity, generation) for identity, generation in tuple(active.items())),
+                                     *(check(c,i) for c,i in checks))
             await asyncio.sleep(.04)
 
 

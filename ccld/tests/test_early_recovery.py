@@ -392,3 +392,96 @@ class CoalescingScope(unittest.TestCase):
             with self.dist._coalescing_manager(self.pg):
                 self.enqueue()
         self.assertFalse(self.w.events or self.path.stat().st_size or self.w.pending or self.w.batch)
+
+
+class ExactLifetime(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / 'f'
+        self.p = LocalBoundary(self.path,0)
+        self.p.lifecycle = self.p.early = True
+        self.groups = {"dp": ("dp", (0,4))}
+        self.entry = dict(event="entered", comm_hash="dp", rank=0, op="AllReduce",
+                          count=2_000_000, datatype="ncclFloat32", op_count=2, mono_ns=30*MS)
+        self.p.observe(dict(self.entry,op_count=1,count=17,mono_ns=MS),self.groups)
+        self.row=dict(global_rank=0,serial=1,axis="dp",bucket=1,coalesced=True,pre_ready=True,
+                      count=2_000_000,batch_gen=1,batch_index=0,batch_size=1,
+                      dtype_name="torch.float32",started_ns=20*MS,returned_ns=35*MS,
+                      ready_ns=40*MS,dp_native=["dp",2,0,2,8],dp_ticket=[123,456,7])
+        self.state="live"
+
+    def poll(self, dt, *rows):
+        from json import dumps
+        with self.path.open('a') as f:
+            for r in rows:
+                print(dumps(r),file=f)
+        self.p._state=lambda r: (self.state,dt*MS)
+        return list(self.p.poll(dt*MS))
+
+    def test_no_age_cliff(self):
+        self.assertFalse(self.poll(100,self.row))
+        self.assertEqual(self.p.stats["dp_prebound"],1)
+        self.assertFalse(self.poll(4200))
+        self.p.observe(self.entry,self.groups)
+        result,=self.poll(6400)
+        self.assertEqual((result["op_count"],result["live_checked_ns"]),(2,6400*MS))
+        self.assertFalse(self.poll(6500,self.row))
+        self.assertEqual(self.p.stats["dp_prebind_verified"],1)
+
+    def test_completed_while_journal_delayed(self):
+        self.assertFalse(self.poll(60,self.row))
+        self.state="terminal"
+        self.p.observe(self.entry,self.groups)
+        self.assertFalse(self.poll(710))
+        self.assertEqual(self.p.stats["late_after_terminal"],1)
+        self.assertEqual(self.p.stats["dp_prebound_then_terminal"],1)
+
+    def test_terminal_wins_inside_legacy_window(self):
+        self.p.observe(self.entry,self.groups)
+        self.p.observe(dict(self.entry,event="complete"),self.groups)
+        self.assertFalse(self.poll(55,self.row))
+        self.assertEqual(self.p.stats["late_after_terminal"],1)
+
+    def test_missing_proof_never_uses_old_window(self):
+        self.p.observe(self.entry,self.groups)
+        self.state="unknown"
+        self.assertFalse(self.poll(51,self.row))
+        self.assertEqual(self.p.stats["dp_lifecycle_unknown"],1)
+
+    def test_invalid_generation_and_gap_cannot_bind(self):
+        self.assertFalse(self.poll(50,dict(self.row,dp_ticket=[1,1,0])))
+        self.p.gaps.add('dp')
+        self.assertFalse(self.poll(60,self.row))
+        self.assertFalse(self.p.stats['dp_prebound'])
+
+    def test_bad_bucket_and_signature(self):
+        self.assertFalse(self.poll(50,dict(self.row,dp_native=['dp',3,0,2,8])))
+        self.p.observe(dict(self.entry,count=3_000_000),self.groups)
+        self.assertFalse(self.poll(90,self.row))
+        self.assertEqual(self.p.stats["dp_gap_or_eviction"],1)
+
+    def test_gc_cannot_create_an_alert(self):
+        self.assertFalse(self.poll(50,self.row))
+        self.assertFalse(self.poll(32_000))
+        self.assertFalse(self.p.fences)
+        self.assertEqual(self.p.stats["dp_prebind_unverified"],1)
+
+    def test_wire_reply_fragmentation_and_broken_peer(self):
+        import time
+        from unittest.mock import patch
+        self.p.directory="/tmp"
+        c="0123456789abcdef"
+        for mode, expected in ((1,"live"),(2,"terminal"),(3,"unknown"),(-1,"unknown")):
+            with patch("socket.socket") as mock:
+                io=mock.return_value.__enter__.return_value
+                io.recv.side_effect=[b"DP_ST",f"ATE {mode} 7 ".encode(),b"1005\n"] if mode!=-1 else [b"short",b""]
+                self.p.deadline=0
+                with patch.object(time,"monotonic_ns",side_effect=[1000]+[1010]*24):
+                    state, _=self.p._state(dict(self.row,dp_native=[c,2,0,2,8]))
+                self.assertEqual(state,expected)
+
+    def test_row_appended_during_poll(self):
+        self.p.observe(self.entry,self.groups)
+        self.assertFalse(self.poll(39,self.row))
+        self.assertEqual(len(self.poll(41)),1)

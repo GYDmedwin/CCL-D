@@ -9,6 +9,7 @@ from ccld.analyzer.admission_order import AdmissionOrder
 import time
 from pathlib import Path
 from ccld.analyzer.call_boundary import LocalBoundary
+from ccld.analyzer.frame_coverage import located
 
 from placement import armed_placement, ranked_groups, tag
 
@@ -30,10 +31,12 @@ class TpFeed:
         self.timing = WaitProfiles() if os.getenv("DENSE_ADAPTIVE_WAIT", "1") == "1" else None
         self.tp_markers = {tag("tp", ranks) for ranks in ranked_groups(armed_placement())["tp"]}
         self.first_ops = {}
+        self.recovery = os.getenv("DENSE_FRAME_RECOVERY") == "1"
+        self.unfold = {}
         self.active = {}
         self.stats = Counter()
         self.schedule = None
-        self.binding_log = None
+        self.binding_log = self.prebind_log = None
         self.audit = os.getenv("DENSE_BIND_AUDIT") == "1"
         # O(local DP groups + local members). Only the closing watermark
         # and per-member serials survive a successful join.
@@ -42,9 +45,18 @@ class TpFeed:
         if os.getenv("DENSE_CALL_SCOPE")=="1":
             self.boundary=LocalBoundary(Path(os.environ['NCCL_CCLD_NODE_SOCKET']).parent/'calls.jsonl',
                                         int(os.environ['SLURM_NODEID']))
+        if self.boundary and self.audit and self.boundary.lifecycle:
+            self.boundary.audit_prebind = self.prebind
         if self.boundary or os.environ.get('DENSE_ORDER_HINTS') == '1':
             self.schedule = AdmissionOrder({tag(a, m):(a, m) for a, groups in
                 ranked_groups(armed_placement()).items() for m in groups})
+
+    def prebind(self, row, stamp):
+        if self.prebind_log is None:
+            path = Path(os.environ["DENSE_DIAG_DIR"]) / f"reserve-{self.boundary.node}.jsonl"
+            self.prebind_log = path.open("x", buffering=1)
+        c, n = row["dp_native"][:2]
+        print(json.dumps([row["global_rank"],c,n,stamp,time.monotonic_ns()]), file=self.prebind_log)
 
     def joined(self, item):
         c = item["comm_hash"]
@@ -73,6 +85,18 @@ class TpFeed:
             row = json.loads(source)
             self.stats["input"] += 1
             if self.schedule:
+                if self.recovery and row["event"] == "dropped" and located(row, self.schedule.groups, self.boundary):
+                    # Keep the original drop in the journal. Only the relay
+                    # envelope changes. No gap in the actual admission order.
+                    c, n = row["comm_hash"], row["op_count"]
+                    row["event"] = "frame_loss"
+                    self.stats["scoped_losses"] += 1
+                    if self.schedule.groups[c][0] == "tp":
+                        # Expose bounded raw successors for the central cut.
+                        self.unfold[c] = max(self.unfold.get(c, 0), n+32)
+                        for key in list(self.active):
+                            if key[0] == c:
+                                del self.active[key]
                 self.schedule.observe(row)
                 if self.boundary:
                     if row["event"] == "comm_end":
@@ -82,6 +106,9 @@ class TpFeed:
             if (kind == "entered" and row.get("op") == "AllReduce"
                     and row.get("datatype") == "ncclFloat32" and row.get("count") in self.tp_markers):
                 self.first_ops.setdefault(comm, op)
+            if comm in self.unfold and op <= self.unfold[comm]:
+                outgoing.append(row)
+                continue
             if (comm not in self.first_ops or op <= self.first_ops[comm]
                     or kind not in ("entered", "snapshot", "complete") or row.get("op") != "AllReduce"):
                 outgoing.append(row)

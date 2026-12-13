@@ -4,9 +4,12 @@ Times in native frames and framework samples are host-local. The coordinator
 clock is used for retention and for stamping the actual publication only.
 """
 from collections import OrderedDict, deque
+import os
 import time
 from statistics import median
 
+from .ccld_analyze import multiplier_threshold
+from .dp_proof import bind, direction_proof, positive, ready_after, shadow
 from .ring_wait import PairScale, _pair_row, _receiver
 
 MS = 1_000_000
@@ -56,10 +59,15 @@ def _direction(samples, service, error=0):
 
 
 class DpPrefix:
-    """An advisory stream independent of the primary and completed streams."""
+    """Keep advisory and confirmed evidence separate until the end of each cut."""
 
-    def __init__(self, policy, hosts, emit, clock=time.monotonic_ns):
+    def __init__(self, policy, hosts, emit, clock=time.monotonic_ns, *, publish=None):
+        self.publish = publish or emit
+        self.confirmed = {}  # key -> (source id, had an advisory)
         self.policy, self.hosts, self.emit, self.clock = policy, hosts, emit, clock
+        # Local in-flight service uses its own reference, independent of completed windows.
+        self.local_threshold = multiplier_threshold(
+            os.getenv('CCLD_DP_LOCAL_LIVE_MULTIPLIER', 4), 'CCLD_DP_LOCAL_LIVE_MULTIPLIER')
         self.live, self.scale, self.issued = OrderedDict(), OrderedDict(), OrderedDict()
         self.latest = {}
         self.origins = {}
@@ -156,12 +164,28 @@ class DpPrefix:
 
     def observe(self, row, now):
         c, n, r = row['comm_hash'], row.get('op_count'), row.get('rank')
+        if row['event']=='input_fence':
+            group = self.policy.groups.get(c)
+            who = row.get('global_rank')
+            if not group or type(who) is not int or who not in group[1] or not positive(n):
+                return
+            d = self._op(c,n,now)
+            if d and not d['done']:
+                bind(d,row,group[1].index(who))
+                if row.get('_origin',0) != who//8:
+                    d['conflict'] = True
+            return
         if type(r) is not int or r not in (0, 1):
             return
         d = self._op(c, n, now)
         if d is None:
             return
+        if row.get('_origin',0) != self.policy.groups[c][1][r]//8:
+            d['conflict'] = True
         if row['event'] == 'entered':
+            e = (row.get('mono_ns'),row.get('count'))
+            if d.setdefault('entries',{}).setdefault(r,e)!=e:
+                d['conflict'] = True
             d['entered'].add(r)
             return
         if row['event'] not in ('snapshot', 'complete'):
@@ -174,6 +198,13 @@ class DpPrefix:
                 or not 0 < start < t):
             d['bad'] = True
         if row['event'] == 'complete':
+            if (c,n) in self.confirmed:
+                counters = _pair_row(row,r,ref)
+                series = d['samples'][r]
+                if (not counters or d.get('bad') or d.get('conflict') or not series
+                        or t+self._offset(c,r)<series[-1][1]
+                        or not _progress(series[-1][2],counters)):
+                    self._retract((c,n),'conflicting_terminal')
             d['done'][r] = row
             if len(d['done']) == 2:
                 if not d.get('bad') and all(x.get('wait_probe') for x in d['done'].values()):
@@ -205,9 +236,7 @@ class DpPrefix:
 
     def _publish(self, key, d, phase, late, sender):
         c, n = key
-        self.issued[key] = d['created']
-        if len(self.issued) > self.policy.limit:
-            self.issued.popitem(last=False)
+        self._reserve(key, d)
         d[phase] = True
         roots = sorted({r for r in (late, sender) if r is not None})
         self.emit(dict(event='dp_live_decision', axis='dp', comm_hash=c, op_count=n,
@@ -220,13 +249,204 @@ class DpPrefix:
                                     for r, s in enumerate(d['samples'])],
                        observed_ns=self.clock()))
 
+    def phase(self, row):
+        if row.get('state') not in ('pending', 'ready'):
+            return
+        key = row.get('key')
+        if not isinstance(key, (list, tuple)) or len(key) != 3:
+            return
+        c, n, r = key
+        if not isinstance(c, str) or not positive(n) or type(r) is not int or r not in (0, 1):
+            return
+        d = self.live.get((c, n))
+        if d is None or d['done']:
+            return
+        if row.get('_origin', 0) != self.policy.groups[c][1][r] // 8:
+            d['conflict'] = True
+            return
+        shadow(d, row, r)
+
+
+    def admission_source(self, row):
+        """Accept only the coordinator's prior keyed framework decision."""
+        c, n = row.get('comm_hash'), row.get('op_count')
+        d = self.live.get((c, n))
+        if d is None:
+            return
+        r = row.get('rank')
+        proof = (r, row.get('call_id'), row.get('call_started_ns'), row.get('source_id'))
+        if (
+            row.get('basis') != 'open_framework_call_and_missing_native_endpoint'
+            or row.get('roots') != [r]
+            or not self.policy._active(c, 'dp', r)
+            or not positive(proof[1])
+            or not positive(proof[2])
+            or not proof[3]
+            or d.setdefault('admission_source', proof) != proof
+        ):
+            d['conflict'] = True
+
+
+    def _retract(self, key, reason):
+        c, n = key
+        advisory = True
+        if key in self.confirmed:
+            uid, advisory = self.confirmed.pop(key)
+            self.publish(
+                dict(
+                    event='source_withdrawn',
+                    supersedes=uid,
+                    axis='dp',
+                    comm_hash=c,
+                    op_count=n,
+                    reason=reason,
+                    roots=[],
+                    root_space='global',
+                    observed_ns=self.clock(),
+                )
+            )
+        if key in self.issued:
+            del self.issued[key]
+            if advisory:
+                self.emit(
+                    dict(
+                        event='dp_live_withdrawn',
+                        axis='dp',
+                        comm_hash=c,
+                        op_count=n,
+                        roots=[],
+                        reason=reason,
+                        observed_ns=self.clock(),
+                    )
+                )
+        if key in self.live:
+            self.live[key]['bad'] = True
+
+
+    def pause(self, c):
+        for key in list(self.issued):
+            if key[0] == c:
+                self._retract(key, 'coverage_paused')
+
+
+    def _check(self, key, d, service, error, sender, now):
+        if key in self.confirmed or d.get('conflict') or d.get('calls') or d.get('partial'):
+            return
+        c, n = key
+        members = self.policy.groups[c][1]
+        offsets = [self._offset(c, i) for i in (0, 1)]
+        ready = ready_after(d, offsets)
+        if ready is None:
+            return
+        both = d['samples']
+        if min(s[-1][1] for s in both) - ready < max(200 * MS, service) + error:
+            return
+        for i, side in enumerate(both):
+            # A same-host pair can reside on a non-coordinator host.
+            # Do the freshness check locally before converting to coordinator time.
+            stamp = side[-1][1] - offsets[i]
+            if abs(stamp - d['shadows'][i][1]) > 150 * MS:
+                return
+            registered = self.origins.get((c, i))
+            if registered:
+                _, mid, uncertainty = registered
+                if not -uncertainty <= now - (stamp + mid) <= 150 * MS + uncertainty:
+                    return
+        late = d.get('late')
+        prior = d.get('admission_source')
+        if late is not None:
+            i = members.index(late)
+            fence = d['fences'][i]
+            if (
+                not prior
+                or prior[:3] != (late, fence[2], fence[4])
+                or not positive(fence[5])
+                or not fence[4] < fence[5] <= fence[0]
+            ):
+                return
+        elif prior:
+            return
+        zero = sender is None
+        if zero:
+            if late is not None or d.get('direction'):
+                return
+            idle = [r for r in (0, 1) if all(not any(x) for x in both[r][-1][2].values())]
+            if len(idle) != 1:
+                return
+            sender = idle[0]
+        elif d.get('advised_sender') != sender:
+            return
+        proof = direction_proof(both, sender, zero, ready, error)
+        if not proof:
+            return
+        kind = 'H3' if zero else ('S3' if late is not None else 'S2')
+        stage = (kind, sender)
+        earlier = d.get('vote')
+        if (
+            not earlier
+            or earlier[0] != stage
+            or proof[0] - earlier[1][1] > 2 * (proof[1] - proof[0]) + error
+        ):
+            d['vote'] = stage, proof
+            return
+        if proof[0] <= earlier[1][1] + error:
+            return
+        if key not in self.issued:
+            self._reserve(key, d)
+        rank = members[sender]
+        uid = f'{self.policy.epoch}:dp:{c}:{n}:execution'
+        self.confirmed[key] = uid, not zero
+        comp = [] if late is None else [late]
+        roots = sorted(set(comp + [rank]))
+        result = dict(
+            event='source_decision',
+            source_id=uid,
+            axis='dp',
+            comm_hash=c,
+            op_count=n,
+            comm=c,
+            op=n,
+            rank=rank,
+            ranks=roots,
+            roots=roots,
+            root_space='global',
+            kind=kind,
+            category='diagnosis',
+            phase='in_flight',
+            compute_roots=comp,
+            communication_roots=[rank],
+            peer=members[1 - sender],
+            basis='ready_zero_send_peer_wait' if zero else 'ready_direction_confirmed',
+            ready_after_ns=ready,
+            confirmation_intervals_ns=[earlier[1], proof],
+            clock_error_ns=error,
+            observed_ns=self.clock(),
+            confirmed_channels=d['sig'][-1],
+        )
+        if prior:
+            result.update(supersedes=prior[3], call_id=prior[1])
+        if zero:
+            result.update(scope='zero_send_after_input_ready', kernel_started=None)
+        self.publish(result)
+
+
+    def _reserve(self, key, d):
+        if key not in self.issued and len(self.issued) >= self.policy.limit:
+            self._retract(next(iter(self.issued)), 'evidence_capacity')
+        self.issued[key] = d['created']
+
     def seal(self, c, gaps):
         """Normal end is a watermark, not a loss notification."""
         if c in gaps or c in self.policy.invalid:
+            self.pause(c)
             return
         for key in list(self.issued):
-            if key[0] == c and not self.policy._links(key):
-                del self.issued[key]
+            if key[0] == c:
+                if self.policy._links(key) or c in self.untrusted:
+                    self._retract(key,'upstream_or_clock')
+                else:
+                    del self.issued[key]
+                    self.confirmed.pop(key,None)
         for table in (self.scale, self.live):
             for key in list(table):
                 if key[0] == c:
@@ -239,14 +459,16 @@ class DpPrefix:
         # Called once after the whole cut, including all closes and wait edges.
         for key, created in list(self.issued.items()):
             c, n = key
-            if c in gaps or c in self.untrusted or c in self.policy.invalid or self.policy._links(key):
-                self.emit(dict(event='dp_live_withdrawn', axis='dp', comm_hash=c,
-                               op_count=n, roots=[], observed_ns=self.clock()))
-                del self.issued[key]
-                if key in self.live:
-                    self.live[key]['bad'] = True
+            d = self.live.get(key,{})
+            if c in gaps or c in self.untrusted or c in self.policy.invalid:
+                self._retract(key,'coverage_or_clock')
+            elif self.policy._links(key):
+                self._retract(key,'upstream_link')
+            elif d.get('bad') or (key in self.confirmed and d.get('conflict')):
+                self._retract(key,'evidence_conflict')
             elif now - created > self.policy.ttl:
                 del self.issued[key]
+                self.confirmed.pop(key,None)
         for key, d in list(self.live.items()):
             c, n = key
             if (now - d['created'] > self.policy.ttl or not self._eligible(c)
@@ -255,7 +477,10 @@ class DpPrefix:
                 continue
             if c in gaps or self.policy._links(key) or c in self.policy.invalid:
                 d['bad'] = True
-            if (not complete or d.get('bad') or d['done'] or d.get('direction')
+            if not complete:
+                d.pop('vote', None)
+                d['partial'] = True
+            if (not complete or d.get('bad') or d['done'] or key in self.confirmed
                     or n != self.latest.get(c, -2) + 1):
                 continue
             scale = self.scale.get((c, d.get('sig')))
@@ -265,7 +490,7 @@ class DpPrefix:
             # skew can instead be inherited from a previous TP/PP stall.
             # Apply the shared service floor to the two live witnesses.
             # Never train their threshold on that propagated skew.
-            _, service = scale.thresholds(0, 3)
+            _, service = scale.thresholds(0, self.local_threshold)
             members = self.policy.groups[c][1]
             error = self._error(c)
             call_floor = wait_floor = service
@@ -296,9 +521,11 @@ class DpPrefix:
                         self._publish(key, d, 'admission', k[0], None)
             if not all(both) or any(now - s[-1][3] > 150 * MS for s in both):
                 continue
-            sender = _direction(both, service, error)
-            if sender is None:
+            stamp = (both[0][-1][1],both[1][-1][1])
+            if d.get('examined')==stamp:
                 continue
+            d['examined']=stamp
+            sender = _direction(both, service, error)
             skew = both[1][-1][0] - both[0][-1][0]
             late = d.get('late')
             if late is not None:
@@ -306,4 +533,7 @@ class DpPrefix:
                     continue
             elif abs(skew) + error > max(10 * MS, service / 4) or d['calls']:
                 continue
-            self._publish(key, d, 'direction', late, members[sender])
+            if sender is not None and not d.get('direction'):
+                self._publish(key, d, 'direction', late, members[sender])
+                d['advised_sender'] = sender
+            self._check(key,d,service,error,sender,now)

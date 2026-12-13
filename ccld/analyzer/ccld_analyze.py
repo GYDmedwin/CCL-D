@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import socket
 import sys
 import time
@@ -1246,12 +1247,50 @@ def load_fault_markers(paths: list[Path]) -> list[dict]:
     return markers
 
 
+def multiplier_threshold(value, name):
+    """Public values are total durations. Config retains the historical excess ratio."""
+    try:
+        multiplier = float(value)
+    except (ValueError, TypeError):
+        multiplier = float('nan')
+    if not math.isfinite(multiplier) or multiplier <= 1:
+        raise ValueError(f'{name} must be a finite multiplier greater than 1')
+    return multiplier - 1.0
+
+
+def slow_settings(*, multiplier=None, threshold=None, repeats=None):
+    """Resolve once on startup, with explicit arguments winning per setting."""
+    if threshold is not None:
+        if multiplier is not None:
+            raise ValueError('choose only one of --slow-threshold and --slow-multiplier')
+        if not math.isfinite(threshold) or threshold < 0:
+            raise ValueError('--slow-threshold must be finite and nonnegative')
+    elif multiplier is not None:
+        threshold = multiplier_threshold(multiplier, '--slow-multiplier')
+    else:
+        threshold = multiplier_threshold(
+            os.getenv('CCLD_SLOW_MULTIPLIER', 1 + Config.slow_threshold), 'CCLD_SLOW_MULTIPLIER')
+    if repeats is None:
+        try:
+            repeats = int(os.getenv('CCLD_SLOW_REPEATS', Config.repeats))
+        except ValueError:
+            raise ValueError('CCLD_SLOW_REPEATS must be a positive integer') from None
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError('--repeats or CCLD_SLOW_REPEATS must be a positive integer')
+    return threshold, repeats
+
+
 def add_decision_arguments(p):
     p.add_argument('--hang-s', type=float, default=300)
     p.add_argument('--window-s', type=float, default=60)
     p.add_argument('--baseline-ms', type=float, required=True)
-    p.add_argument('--slow-threshold', type=float, default=3)
-    p.add_argument('--repeats', type=int, default=2)
+    slow = p.add_mutually_exclusive_group()
+    slow.add_argument('--slow-multiplier', type=float, metavar='M',
+                      help='completed operation must exceed M times its baseline (M > 1, CCLD_SLOW_MULTIPLIER, default 4)')
+    slow.add_argument('--slow-threshold', type=float, metavar='DELTA',
+                      help='legacy excess ratio, e.g. 3 means a total of 4 times baseline')
+    p.add_argument('--repeats', type=int,
+                   help='slow detections required (CCLD_SLOW_REPEATS, default 2). DP2 direction still requires two confirmations')
     p.add_argument('--alpha', type=float, default=.4)
     p.add_argument('--beta', type=float, default=.6)
     p.add_argument('--baseline-rounds', type=int, default=100)
@@ -1273,14 +1312,18 @@ def add_decision_arguments(p):
 
 
 def decision_config(p, args, flush_last_window=False):
+    try:
+        threshold, repeats = slow_settings(multiplier=getattr(args, 'slow_multiplier', None),
+                                           threshold=args.slow_threshold, repeats=args.repeats)
+    except ValueError as exc:
+        p.error(str(exc))
     if (any(not math.isfinite(x) or x <= 0 for x in
             (args.hang_s, args.window_s, args.baseline_ms, args.baseline_s, args.ring_wait_gap, args.tree_wait_gap)) or
-            not math.isfinite(args.slow_threshold) or args.slow_threshold < 0 or
-            args.repeats < 1 or args.baseline_rounds < 1 or args.baseline_skip < 0 or args.slow_warmup_ops < 0 or
+            args.baseline_rounds < 1 or args.baseline_skip < 0 or args.slow_warmup_ops < 0 or
             not (0 <= args.alpha < args.beta <= 1)):
         p.error('durations, baseline and counts must be positive; require 0 <= alpha < beta <= 1')
-    return Config(args.hang_s, args.window_s, args.baseline_ms, args.slow_threshold,
-                  args.repeats, args.alpha, args.beta, args.baseline_rounds, args.baseline_s,
+    return Config(args.hang_s, args.window_s, args.baseline_ms, threshold,
+                  repeats, args.alpha, args.beta, args.baseline_rounds, args.baseline_s,
                   args.rate_metric, flush_last_window, args.baseline_skip, args.ring_wait_gap,
                   args.slow_warmup_ops, args.baseline_scope, args.ring_wait_phases, args.tree_wait_gap,
                   getattr(args, 'tree_cross_host_phases', False), rolling_baseline=not getattr(args, 'freeze_baseline', False))

@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include "dp_page.hpp"
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -251,6 +252,46 @@ class Tracker {
     int member{-1};
     Ticket ticket{};
     bool present{}, active{};
+    uint64_t incarnation{};  // stable across completion, never reused on slot replacement
+    bool finished{};
+    std::atomic<uint64_t>* receipt{};
+    // Only the terminal transition of an already-published page entry can
+    // survive a slot conflict. Never copy an event handle or infer progress
+    // from a colliding operation. All accesses run under this slot's lock.
+    struct Receipt {
+      uint64_t comm{}, op{}, id{};
+      std::atomic<uint64_t>* target{};
+      void retire(bool completed) {
+        if (!target) return;
+        uint64_t expected=id;
+        target->compare_exchange_strong(expected,completed ? id|done_bit : 0);
+        target=nullptr;
+      }
+    };
+    std::array<Receipt,2> moved{};
+    void retire(bool completed) {
+      if (receipt) Receipt{comm,op,incarnation,receipt}.retire(completed);
+      receipt=nullptr;
+    }
+    bool retire_moved(uint64_t c,uint64_t n,bool completed) {
+      for (auto& r:moved) if (r.target && r.comm==c && r.op==n) {
+        r.retire(completed);
+        return true;
+      }
+      return false;
+    }
+    void move_receipt() {
+      if (!receipt) return;
+      auto* dst=&moved[0];
+      for (auto& r:moved) {
+        if (!r.target || r.target->load()!=r.id) { dst=&r; break; }
+        if (r.id<dst->id) dst=&r;
+      }
+      // Never invalidate a newer occupant of a recycled page cell.
+      dst->retire(false);
+      *dst={comm,op,incarnation,receipt};
+      receipt=nullptr;
+    }
     std::atomic<uint64_t> live{};
     std::array<Retained,2> displaced{};
     size_t next_displaced{};
@@ -435,9 +476,15 @@ public:
   std::array<DiagnosticCount,static_cast<size_t>(Why::count)> reasons{};
   // Only captures exactly one dynamic runtime/driver stack per process.
   // Graph capture or context teardown makes future live queries unsafe.
+  std::atomic<DpPage*> dp_page{nullptr};
+  void set_page(DpPage* page) {
+    dp_page.store(page);
+    if (unsupported.load()) page->valid=0;
+  }
   void disable_queries() {
     std::unique_lock<std::shared_mutex> g(query_gate);
-    unsupported.store(true,std::memory_order_relaxed);
+    unsupported.store(true);
+    if (auto* page=dp_page.load()) page->valid=0;
   }
   template<class Create,class Record> ShadowLease anchor(Scope sc,Create create,Record record) {
     if (unsupported.load(std::memory_order_relaxed)) return {};
@@ -746,8 +793,10 @@ public:
 #endif
     {
       std::lock_guard<std::mutex> g(o.lock);
-      if (o.matches(comm,op)) { t.reason=State::ambiguous; t.why=Why::duplicate_op; }
-      else if (o.present && o.ticket.reason==State::pending && (o.ticket.shadow || o.ticket.producer_ready)) {
+      const bool same=o.matches(comm,op);
+      const bool duplicate=o.retire_moved(comm,op,false);
+      if (same || duplicate) { t.reason=State::ambiguous; t.why=Why::duplicate_op; }
+      if (!same && o.present && o.ticket.reason==State::pending && (o.ticket.shadow || o.ticket.producer_ready)) {
         // Only immutable shadow evidence is safe to move out of the direct
         // slot. Original event handles can have been recorded again already.
         const bool retired=o.preserve();
@@ -759,8 +808,12 @@ public:
           if (retired) ++ordinary_collision_retirements;
         }
       }
+      if (!same && o.active) o.move_receipt();
+      else o.retire(false);
       o.comm=comm; o.op=op; o.member=member; o.ticket=t; o.present=true;
       o.active=t.why!=Why::duplicate_op;
+      o.incarnation=o.active ? epoch : 0;
+      o.finished=false;
       if (wait_enabled) o.live.store(o.active ? epoch : 0,std::memory_order_release);
     }
     if (wait_enabled && t.why!=Why::duplicate_op) {
@@ -787,26 +840,61 @@ public:
     }
 #endif
   }
+  // Metadata only. Never wait for a device query or inherit a displaced slot.
+  // 1 live, 2 completed, 0 ambiguous, busy, discarded, reset or evicted.
+  int inspect_ticket(OpKey key, uint64_t& id, const uint64_t* publish=nullptr) {
+    if (!key || !wait_enabled || unsupported.load(std::memory_order_relaxed)) return 0;
+    auto& o=operation(key.comm,key.op);
+    std::unique_lock<std::mutex> guard(o.lock,std::try_to_lock);
+    if (!guard.owns_lock() || !o.matches(key.comm,key.op) || o.member!=key.rank ||
+        !o.incarnation || (id && id!=o.incarnation)) return 0;
+    id=o.incarnation;
+    if (publish && id<done_bit && (o.active || o.finished)) {
+      auto* page=dp_page.load();
+      if (page && page->valid) {
+        auto& s=page->slots[key.op%63];
+        if (!s.busy.test_and_set()) {
+          uint64_t prev=s.id.exchange(0);
+          if (prev && !(prev&done_bit)) ++page->collisions;
+          s.comm=key.comm; s.op=key.op; s.member=key.rank;
+          s.first=publish[3]; s.stream=publish[4];
+          if (o.active) o.receipt=&s.id;
+          s.id.store(o.finished ? id|done_bit : id);
+          s.busy.clear();
+        }
+      }
+    }
+    if (o.finished) return 2;
+    return o.active && o.live.load(std::memory_order_acquire)==id ? 1 : 0;
+  }
   void discard(uint64_t comm, uint64_t op) {
     auto& o=operation(comm,op); std::lock_guard<std::mutex> g(o.lock);
     if (o.matches(comm,op)) {
+      o.finished=false;
+      o.retire(false);
       o.ticket.reason=State::unsupported;
       o.ticket.shadow.release();
       o.active=false;
       o.live.store(0,std::memory_order_release);
-    } else if (auto* ticket=o.retained(comm,op)) {
-      ticket->reason=State::unsupported;
-      ticket->shadow.release();
+    } else {
+      o.retire_moved(comm,op,false);
+      if (auto* ticket=o.retained(comm,op)) {
+        ticket->reason=State::unsupported;
+        ticket->shadow.release();
+      }
     }
   }
   void complete(uint64_t comm,uint64_t op) {
     auto& o=operation(comm,op); std::lock_guard<std::mutex> g(o.lock);
     Ticket* ticket=nullptr;
     if (o.matches(comm,op)) {
+      o.retire(true);
+      o.finished=o.active || o.finished;
       o.active=false;
       o.live.store(0,std::memory_order_release);
       ticket=&o.ticket;
     } else {
+      o.retire_moved(comm,op,true);
       ticket=o.retained(comm,op);
     }
     if (ticket && ticket->shadow) {

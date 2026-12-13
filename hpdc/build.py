@@ -134,6 +134,10 @@ def package_build(args, output, sdk, built, proof):
     manifest = dict(backend=args.backend, base_commit=selection["commit"], version=selection["version"],
                     arch=args.arch, library=f"lib/{library.name}", handoff=f"lib/{sidecar}")
     files = [output / manifest["library"], output / manifest["handoff"]]
+    if args.backend == "rccl":
+        run("make", "-C", HANDOFF, "dp-reader", f"OUT={lib}")
+        manifest["dp_reader"] = "lib/libccld_dp_reader.so"
+        files.append(output / manifest["dp_reader"])
     files.extend(sorted(python_dir.rglob("*.so")))
     manifest["sha256"] = {str(path.relative_to(output)): file_sha(path) for path in files}
     if args.backend == "rccl":

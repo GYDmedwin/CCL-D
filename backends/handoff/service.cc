@@ -1,4 +1,8 @@
 #include "service.hpp"
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <new>
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -84,6 +88,8 @@ static std::string details() {
      <<",\"mixed_collision_relocations\":"<<t.mixed_collision_relocations
      <<",\"mixed_collision_retirements\":"<<t.mixed_collision_retirements
      <<",\"wait_edges_dropped\":"<<t.wait_edges_dropped<<",\"wait_relay_batches\":"<<t.wait_relay_batches<<',';
+  auto* dp=t.dp_page.load();
+  if (dp) out<<"\"dp_page_collisions\":"<<dp->collisions.load()<<',';
   const auto fast_wait=fast_work_wait_flags();
   out<<"\"fast_work_wait_flags\":"<<fast_wait<<',';
 #ifdef HANDOFF_HIP
@@ -120,6 +126,81 @@ static std::string details() {
 #endif
   return out.str();
 }
+// Independent of the asynchronous transport. A skipped, duplicate or
+// out-of-order admission makes this prefix unusable for absence claims.
+template<bool PointToPoint> class AdmissionPrefix {
+  using Key=std::pair<uint64_t,int>;
+  struct Lane {
+    std::atomic<uint64_t> last{0};
+    void mark(uint64_t n,bool valid) {
+      uint64_t expected=n-1;
+      if (!valid || !n || n==UINT64_MAX ||
+          !last.compare_exchange_strong(expected,n,std::memory_order_release,std::memory_order_relaxed))
+        last.store(UINT64_MAX,std::memory_order_release);
+    }
+  };
+  std::mutex lock;
+  std::map<Key,Lane> lanes;
+public:
+  void enter(uint64_t c,int r,uint64_t n,bool valid) {
+    struct Cached { Key key{}; Lane* lane{}; };
+    static thread_local std::array<Cached,8> cache{};
+    auto& slot=cache[hash(c^hash(static_cast<uint32_t>(r)))%cache.size()];
+    Key key{c,r};
+    if (!slot.lane || slot.key!=key) {
+      std::lock_guard<std::mutex> g(lock);
+      if (lanes.size()>=4096 && !lanes.count(key)) return;
+      slot={key,&lanes[key]};
+    }
+    slot.lane->mark(n,valid);
+  }
+  uint64_t read(uint64_t c,int r) {
+    std::lock_guard<std::mutex> g(lock);
+    auto i=lanes.find({c,r});
+    if (i==lanes.end()) return 0;
+    auto n=i->second.last.load(std::memory_order_acquire);
+    return n==UINT64_MAX ? 0 : n;
+  }
+};
+template<bool PointToPoint=false> static AdmissionPrefix<PointToPoint>& admissions() {
+  static auto* prefixes=new AdmissionPrefix<PointToPoint>;
+  return *prefixes;
+}
+// This spans one bounded dispatch, not a global last-op hint.
+struct Capture { unsigned count{}; bool valid{true}; OpKey key{}; uintptr_t stream{}; int device{}; };
+static thread_local Capture capture;
+static thread_local bool capturing;
+static uint64_t process_instance() {
+  static const uint64_t boot=monotonic_ns();
+  return boot;
+}
+static DpPage* create_page() {
+  auto* dir=getenv("CCLD_HANDOFF_DIR");
+  if (!dir || !*dir || !enabled("DENSE_DP_PAGE")) return nullptr;
+  auto file=std::string(dir)+"/dp-"+std::to_string(getpid())+"-"+std::to_string(process_instance())+".page";
+  // Allocate before publishing a ticket. Never truncate a page an old reader may hold.
+  int fd=open(file.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+  if (fd<0) return nullptr;
+  // A process record lock expires with this publisher even if a forked
+  // data loader keeps a duplicate of the descriptor open.
+  struct flock owner{};
+  owner.l_type=F_WRLCK;
+  owner.l_whence=SEEK_SET;
+  if (fcntl(fd,F_SETLK,&owner)<0 || posix_fallocate(fd,0,sizeof(DpPage))) {
+    close(fd); unlink(file.c_str()); return nullptr;
+  }
+  void* mem=mmap(nullptr,sizeof(DpPage),PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+  if (mem==MAP_FAILED) { close(fd); unlink(file.c_str());return nullptr; }
+  auto* page=new(mem) DpPage{};
+  page->version=page_version;page->pid=getpid();page->boot=process_instance();page->valid=1;
+  tracker().set_page(page);
+  // Keep both descriptor and mapping alive until process exit.
+  return page;
+}
+static DpPage* page() {
+  static DpPage* p=create_page();
+  return p;
+}
 static void reply(int fd) {
   char buf[192];
   size_t used=0;
@@ -138,6 +219,19 @@ static void reply(int fd) {
   if (verb=="DETAILS" && !(request>>extra)) out<<details();
   else if (verb=="STATS" && !(request>>extra)) {
     out<<"STATS "<<t.records<<' '<<t.waits<<' '<<t.enters<<' '<<t.bound<<' '<<t.queries<<' '<<t.native_queries<<'\n';
+  } else if (verb=="ADMISSION" || verb=="PP_PREFIX") {
+    uint64_t comm; int member;
+    if (!(request>>std::hex>>comm>>std::dec>>member) || (request>>extra) || member<0) return;
+    out<<"ADMISSION "<<(verb=="PP_PREFIX" ? admissions<true>().read(comm,member) : admissions().read(comm,member))<<'\n';
+  } else if (verb=="DP_STATE") {
+    uint64_t comm,op,id,boot,pid; int member;
+    if (!(request>>std::hex>>comm>>std::dec>>op>>member>>pid>>boot>>id) ||
+        (request>>extra) || !op || member<0 || !id) return;
+    int state=0;
+    if (pid==static_cast<uint64_t>(getpid()) && boot==process_instance() &&
+        admissions().read(comm,member)>=op)
+      state=t.inspect_ticket({comm,op,member},id);
+    out<<"DP_STATE "<<state<<' '<<id<<' '<<monotonic_ns()<<'\n';
   } else if (verb=="FINISHED") {
     // Compatibility for a private node collector receiving an actual native
     // completion record from a backend built before the weak completion hook.
@@ -175,6 +269,7 @@ class Service {
   std::set<std::pair<uint64_t,int>> registered;
 public:
   Service() {
+    (void)page();
     std::atexit(final_stats);
     const char* p=getenv("CCLD_HANDOFF_DIR");
     if (!p || !*p) return;
@@ -233,6 +328,15 @@ extern "C" void ccldPassiveEnter(uint64_t c,uint64_t op,int rank,int device,uint
 #ifdef HANDOFF_HIP
   if (valid) handoff::collect_pp_device_barrier({c,op,rank}, device);
 #endif
+  static const bool trace_admission=handoff::enabled("CCLD_HANDOFF_ADMISSION");
+  if (trace_admission) handoff::admissions().enter(c,rank,op,valid!=0);
+  if (handoff::capturing) {
+    auto& d=handoff::capture;
+    if (d.count && (d.key.comm!=c || d.key.rank!=rank || d.device!=device ||
+                    d.stream!=stream || !op || d.key.op+1!=op)) d.valid=false;
+    d.valid=d.valid && valid && trace_admission && d.count<16;
+    ++d.count; d.key={c,op,rank}; d.stream=stream; d.device=device;
+  }
   handoff::tracker().enter(c,op,rank,device,stream,valid!=0,handoff::submission_id());
   handoff::native_seen=true;
   if (handoff::submission_depth && valid) {
@@ -243,6 +347,9 @@ extern "C" void ccldPassiveEnter(uint64_t c,uint64_t op,int rank,int device,uint
 }
 extern "C" void ccldPassivePpEndpoint(uint64_t c,uint64_t op,int rank,int device,uintptr_t stream,
                                        int receive) {
+  static const bool trace_pp=handoff::enabled("CCLD_HANDOFF_ADMISSION");
+  if (handoff::capturing) { handoff::capture.valid=false; ++handoff::capture.count; }
+  if (trace_pp) handoff::admissions<true>().enter(c,rank,op & ~(uint64_t(1)<<63),handoff::pp_sequence(op));
   if (!handoff::submission_depth) return;
   if (!receive && handoff::pp_receives) return;
   auto& count=receive ? handoff::pp_receives : handoff::pp_sends;
@@ -294,3 +401,33 @@ extern "C" size_t ccldPassiveWaitEdges(handoff::WaitEdge* output,size_t capacity
   return handoff::tracker().wait_for_edges(output,capacity);
 }
 extern "C" void ccldPassiveCloseWaitRelay() { handoff::tracker().close_edge_relay(); }
+
+extern "C" void ccldPassiveBeginDpReceipt() {
+  handoff::capture={};
+  if (handoff::capturing) handoff::capture.valid=false;
+  handoff::capturing=true;
+}
+// Each result occupies eight words. On failure ignore the entire output.
+extern "C" int ccldPassiveEndDpBatch(uint64_t* result, unsigned count) {
+  auto d=handoff::capture;
+  const bool armed=handoff::capturing;
+  handoff::capturing=false;
+  uint64_t q[5]{};
+  if (!result || !armed || !d.valid || !count || count>16 || d.count!=count ||
+      !handoff::tracker().last_queue(q) || q[0]!=d.key.comm || q[1]!=d.key.op ||
+      q[2]!=static_cast<uint64_t>(d.key.rank) || q[1]<count-1 ||
+      q[3]>q[1]-(count-1) || !q[4]) return 0;
+  for (unsigned i=0;i<count;++i) {
+    auto* r=result+8*i;
+    uint64_t id=0;
+    r[0]=q[0]; r[1]=q[1]-(count-1-i); r[2]=q[2]; r[3]=q[3]; r[4]=q[4];
+    if (!handoff::tracker().inspect_ticket({r[0],r[1],d.key.rank},id,r)) return 0;
+    r[5]=static_cast<uint64_t>(getpid());
+    r[6]=handoff::process_instance();
+    r[7]=id;
+  }
+  return 1;
+}
+extern "C" int ccldPassiveEndDpReceipt(uint64_t* result) {
+  return ccldPassiveEndDpBatch(result,1);
+}

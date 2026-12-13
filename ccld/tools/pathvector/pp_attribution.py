@@ -55,6 +55,7 @@ class PpPairs:
         self.by_endpoint = {}
         self.finished = OrderedDict()
         self.retire_terminal = False
+        self.admit_missing = None
         self.open = {}
         self.released = set()
         self.ends = {}
@@ -224,6 +225,8 @@ class PpPairs:
                     pair.phase, now, pair.first_arrival_ns, self.minimum_age_ns):
                 continue
             if self._occupied(key, pair, late, seen, now):
+                continue
+            if self.admit_missing and not self.admit_missing(key[0], late, pair.first_arrival_ns, now):
                 continue
             pair.reported = True
             yield dict(comm=key[0], source_rank=late, peer=seen, direction=direction.lower(),

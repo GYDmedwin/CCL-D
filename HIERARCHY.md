@@ -342,6 +342,38 @@ the sender, which can be the same rank. Remove the entry on
 `dp_live_withdrawn`. Continue to route primary alerts from
 `source_decision`.
 
+### Confirmed DP2 execution alerts
+
+Use the matching Dense observer and both input probes. Enable the Ring wait
+probe, call scopes, DP pre-events and coalesced input binding on all ranks.
+The observer joins a one-item input fence and a stable ready generation for
+**each** member to the same communicator, native operation, entry time and
+element count. An incomplete observation cut disables promotion for that
+operation. The coordinator requires a warm, signature-specific reference
+and two disjoint sets of three snapshots after both inputs are ready.
+Keep earlier advisory and local Ring records for inspection.
+
+| Primary kind | Evidence and interpretation |
+|---|---|
+| H3 | One endpoint has no send, receive or wait activity while every peer channel has sent and keeps waiting for data. The stalled endpoint is localized. `kernel_started` is unknown. GPU scheduling and a stall inside the kernel remain possible. |
+| S2 | The sender continues to make progress and the peer receives while waiting for data on every channel. |
+| S3 | The same operation also has a separately proven late framework call. Its global rank, call ID and enqueue start must match the bound input. |
+
+For `source_decision` with `phase=in_flight`, route the full global `roots`
+set. The singular `rank` indicates the sending endpoint. Preserve
+`compute_roots` and `communication_roots` even when they share a rank.
+Index by run, communicator lifetime and `source_id`. A `supersedes` field
+replaces the earlier decision for this operation. For example, an admission
+of rank 43 followed by slow sending on rank 35 produces one updated S3
+alert with roots [35, 43]. Count the operation once. Retain the timestamp of
+the first component separately from the time the complete set was known.
+
+Remove the referenced decision on `source_withdrawn`. A verified upstream
+edge, invalid clock registration, conflicting telemetry or a gap can revoke
+the execution claim during evidence retention. A clean end seals it.
+A completed Ring window and in-flight evidence have separate gates. A
+window with empty roots does not erase an in-flight decision.
+
 ## First DP bucket in a coalesced submission
 
 For registered DP AllReduce calls, set `DENSE_CALL_SCOPE=1` and

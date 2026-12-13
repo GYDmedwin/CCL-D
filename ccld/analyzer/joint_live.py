@@ -2,9 +2,10 @@
 import os
 import time
 from collections import Counter, deque
-from .ccld_analyze import Config, SlowWindows
+from .ccld_analyze import Config, SlowWindows, slow_settings
 from .joint import JointDecision
 from .dp_phase import DpPhaseView
+from .dp_prefix import DpPrefix
 
 
 class LiveJoint:
@@ -17,8 +18,11 @@ class LiveJoint:
         self.samples = {}
         self.hosts = {}
         self.phase = DpPhaseView(self.policy, self.hosts, output) if dp_phase else None
+        self.prefix = DpPrefix(self.policy, self.hosts, output, publish=self.publish) if dp_phase else None
         self.stats = Counter()
-        self.cfg = Config(window_s=1., baseline_rounds=4, baseline_scope='signature',
+        threshold, repeats = slow_settings()
+        self.cfg = Config(slow_threshold=threshold, repeats=repeats,
+                          window_s=1., baseline_rounds=4, baseline_scope='signature',
                           ring_wait_phases=True, auto_pair_window=True, flush_last_window=True,
                           rolling_baseline=os.environ.get("DENSE_ROLLING_BASELINE", "1") == "1")
 
@@ -27,6 +31,11 @@ class LiveJoint:
         # Only a separately verified source can create a Dense primary alert.
         if row.get('event')=='source_decision' and row.get('basis')=='open_framework_call_and_missing_native_endpoint':
             row = dict(row, admission_component='S1')
+            if self.prefix and row.get('axis')=='dp' and 'comm_hash' in row and 'op_count' in row:
+                row['source_id'] = f"{self.policy.epoch}:dp:{row['comm_hash']}:{row['op_count']}:admission"
+        if (self.prefix and row.get('event')=='source_decision' and row.get('axis')=='dp'
+                and row.get('phase')!='in_flight'):
+            self.prefix.admission_source(row)
         for item in self.policy.ingest(row, time.monotonic_ns(), self.policy.epoch):
             self.output(item)
             if self.phase:

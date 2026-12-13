@@ -59,9 +59,18 @@ class DpPhaseView:
         event = item.get('event')
         if event == 'source_decision' and item.get('axis') == 'dp':
             dst = item.get('comm_hash'), item.get('op_count')
-            if (not positive(dst[1]) or type(item.get('rank')) is not int
-                    or item.get('roots') != [item['rank']]
-                    or not self.policy._active(dst[0], 'dp', item.get('rank'))):
+            rank = item.get('rank')
+            roots = item.get('roots')
+            if (not positive(dst[1]) or type(rank) is not int
+                    or not self.policy._active(dst[0], 'dp', rank)):
+                return
+            if item.get('phase')=='in_flight' and item.get('kind')=='S3':
+                comp = item.get('compute_roots')
+                if (not item.get('supersedes') or not isinstance(comp,list) or len(comp)!=1
+                        or type(comp[0]) is not int or not self.policy._active(dst[0],'dp',comp[0])
+                        or item.get('communication_roots')!=[rank] or roots!=sorted(set(comp+[rank]))):
+                    return
+            elif roots!=[rank]:
                 return
             self._put(self.primary, dst, True, now)
             for uid, (_, record) in self.policy.pending.items():

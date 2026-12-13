@@ -19,7 +19,7 @@ COMMON = tuple(
             "ring_wait", "tree_wait", "tree_hang", "tree_s1_vote", "clock_bounds",
             "wait_history", "elastic", "capacity", "calibrate", "admission_order", "dense_batch",
             "online_ring_wait", "hierarchy", "call_boundary", "stream_chain", "owner_pool", "rank_evidence",
-            "joint", "joint_live", "dp_phase", "dp_prefix", "adaptive_wait",
+            "joint", "joint_live", "dp_phase", "dp_prefix", "dp_proof", "adaptive_wait", "frame_coverage",
         )),
         ("tools", (
             "decode_async_wait", "decode_ccld_binary", "pipeline_trace", "wait_memory",
@@ -30,7 +30,7 @@ COMMON = tuple(
         ("tests", (
             "test_early_recovery", "test_stream_chain", "test_wait_lifetime", "test_dense_parity", "test_broadcast_sequence", "test_dense_pipeline",
             "test_native_pipeline", "test_pipeline_evidence", "test_hierarchy", "test_adaptive",
-            "test_joint", "test_joint_live", "test_pair_wait", "test_dp_phase", "test_dp_prefix", "test_adaptive_wait",
+            "test_joint", "test_joint_live", "test_pair_wait", "test_dp_phase", "test_dp_prefix", "test_dp_proof", "test_adaptive_wait", "test_frame_production", "test_slow_settings",
         )),
     )
     for module in modules
@@ -38,6 +38,7 @@ COMMON = tuple(
 NATIVE = (
     "CMakeLists.txt", "src/misc/ccld.cc", "src/enqueue.cc",
     "src/include/ccld_launch_fence.h", "src/include/ccld_pending.h",
+    "src/include/ccld_frame_pool.h", "src/include/ccld_budget.h", "src/include/ccld_queue.h",
     "src/include/ccld_log.h", "src/include/ccld_plan.h",
     "src/include/ccld_pp/ccld_pp_endpoint.h",
     "src/include/ccld_pp/ccld_pp_endpoint.inc",
