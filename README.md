@@ -68,6 +68,17 @@ Discard a decision when `dp_phase_withdrawn` references the same
 `parent_verdict_id`. These events do not indicate detection before
 recovery. Keep `source_decision` as the primary alert stream.
 
+For live DP2 evidence, use the matching HPDC Dense observer with the
+same version of the node feed. The shared `ccld.analyzer.dp_prefix`
+module supplies provisional `dp_live_decision` records for same-host
+and cross-host Simple Ring AllReduce. The standalone RCCL library does
+not emit these records. Within a run and communicator lifetime, update
+the entry for `(comm_hash, op_count)` on each phase and remove it on
+`dp_live_withdrawn`. An admission record identifies a late global rank.
+A later direction record can identify a slow sender on either rank.
+See [Dense observer requirements](https://github.com/GYDmedwin/CCL-D/blob/hpdc/HIERARCHY.md#live-dp2-evidence)
+for the eight-ranks-per-node layout and clock requirements.
+
 For mixed slowdowns, enable `NCCL_CCLD_WAIT_ENABLE=1` on the ranks and
 `--baseline-scope signature --ring-wait-phases` on the analyzer.
 Live agents on multiple hosts supply clock bounds. A single rank can now
