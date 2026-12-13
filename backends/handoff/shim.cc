@@ -463,6 +463,22 @@ struct ObservedPpBarrier {
   size_t count{}, used{};
 };
 thread_local ObservedPpBarrier pp_barrier;
+struct ActiveBarriers {
+  std::mutex lock;
+  size_t count{};
+  ObservedPpBarrier current{};
+};
+ActiveBarriers& barriers() {
+  static auto* live = new ActiveBarriers;
+  return *live;
+}
+bool sample_barrier() {
+  static const bool on=[] {
+    const char* value=std::getenv("CCLD_HANDOFF_KEEP_COLLECTIVE_WAIT");
+    return value && value[0]=='1' && !value[1];
+  }();
+  return on;
+}
 
 bool pp_barrier_enabled() {
   static const bool enabled=[] {
@@ -511,6 +527,21 @@ void collect_pp_device_barrier(OpKey consumer, int device) {
 }
 }
 
+// A device synchronize has no known future consumer. Expose only the
+// single native pending endpoint while the original call is outstanding.
+extern "C" int ccldPassiveLastQueue(uint64_t* result) {
+  return handoff::tracker().last_queue(result);
+}
+extern "C" int ccldPassivePendingPp(uint64_t* result) {
+  if (!result || !sample_barrier()) return 0;
+  auto& live=barriers();
+  std::lock_guard<std::mutex> guard(live.lock);
+  auto& current=live.current;
+  if (live.count!=1 || current.count!=1 || !current.start) return 0;
+  result[0]=current.waiting[0].comm; result[1]=current.waiting[0].op;
+  result[2]=current.waiting[0].rank; result[3]=current.start;
+  return 1;
+}
 extern "C" hipError_t hipDeviceSynchronize() {
   static auto original=next<decltype(&hipDeviceSynchronize)>("hipDeviceSynchronize");
   if (!original) return static_cast<hipError_t>(801);
@@ -530,7 +561,17 @@ extern "C" hipError_t hipDeviceSynchronize() {
       sample.waiting[sample.count++]=item.key;
     }
   }
+  const bool sample_live=sample_barrier() && sample.count;
+  if (sample_live) {
+    auto& live=barriers(); std::lock_guard<std::mutex> lock(live.lock);
+    if (++live.count==1) live.current=sample;
+    else live.current={};
+  }
   auto rc=original();
+  if (sample_live) {
+    auto& live=barriers(); std::lock_guard<std::mutex> lock(live.lock);
+    if (--live.count==0) live.current={};
+  }
   pp_barrier=rc==hipSuccess ? sample : ObservedPpBarrier{};
   return rc;
 }

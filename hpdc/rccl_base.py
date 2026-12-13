@@ -17,21 +17,22 @@ COMMON = tuple(
         ("analyzer", (
             "ccld_analyze", "live", "parallel", "cross_domain", "admission",
             "ring_wait", "tree_wait", "tree_hang", "tree_s1_vote", "clock_bounds",
-            "online_ring_wait",
+            "wait_history", "elastic", "capacity", "calibrate", "admission_order", "dense_batch",
+            "online_ring_wait", "hierarchy", "call_boundary", "stream_chain", "owner_pool", "rank_evidence",
         )),
         ("tools", (
             "decode_async_wait", "decode_ccld_binary", "pipeline_trace", "wait_memory",
             "wait_observation", "trace_storage", "trace_agent", "pathvector/__init__",
-            "pathvector/pp_attribution", "pathvector/evidence",
+            "pathvector/pp_attribution", "pathvector/pp_evidence", "pathvector/evidence",
             "pathvector/passive_decision", "pathvector/protocol",
         )),
         ("tests", (
-            "test_dense_parity", "test_broadcast_sequence", "test_dense_pipeline",
-            "test_native_pipeline",
+            "test_early_recovery", "test_stream_chain", "test_wait_lifetime", "test_dense_parity", "test_broadcast_sequence", "test_dense_pipeline",
+            "test_native_pipeline", "test_pipeline_evidence", "test_hierarchy", "test_adaptive",
         )),
     )
     for module in modules
-)
+) + ("ccld/analyzer/dense_batch.cc",)
 NATIVE = (
     "CMakeLists.txt", "src/misc/ccld.cc", "src/enqueue.cc",
     "src/include/ccld_launch_fence.h", "src/include/ccld_pending.h",

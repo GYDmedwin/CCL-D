@@ -13,7 +13,7 @@ import struct
 import threading
 import time
 
-from .decode_ccld_binary import Event
+from .decode_ccld_binary import Event, WAIT_BEGIN_V1
 from .wait_memory import WaitPage, WaitWriter, new_page_fd
 
 LIMIT = 4096
@@ -72,7 +72,7 @@ def parse_operation(raw):
     return operation_reference(*raw)
 
 
-def evidence_record(consumer, producer, world, wait_id, state, *, observed=None, source=None):
+def evidence_record(consumer, producer, world, wait_id, state, *, observed=None, source=None, began=None):
     event = Event()
     event.magic, event.version, event.type, event.reserved = 0x444c4343, 1, 9, state
     event.hash, event.seq, event.rank = consumer
@@ -81,6 +81,12 @@ def evidence_record(consumer, producer, world, wait_id, state, *, observed=None,
     event.nowNs = time.monotonic_ns() if observed is None else observed
     if source is not None:
         event.reason = source
+    if began is not None:
+        if (state != 1 or source not in (b'transparent_host', b'transparent_device')
+                or not 0 < began <= event.nowNs):
+            raise ValueError('invalid transparent wait interval')
+        event.frameBytes = WAIT_BEGIN_V1
+        event.frameChannels, event.frameGroups = began & 0xffffffff, began >> 32
     return bytes(event)
 
 

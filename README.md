@@ -6,6 +6,16 @@ CPU observer reads compact summaries and verifies the training or
 communication boundary using targeted runtime queries. Both paths use the
 same registration, notice protocol, and scorer across NCCL and RCCL.
 
+### Hierarchical Dense attribution
+
+Use the [domain-owner design and operating contract](HIERARCHY.md) for
+registered TP, PP and DP jobs. The native pull analyzer supports multiple
+communicator owners with a pipeline layout. The Dense experiment adapter also
+accepts passive handoff observations. These two inputs have different evidence
+coverage. The original single-process mode remains available.
+See [owner sizing and PP review](ADAPTIVE.md) for the optional native backend,
+offline calibration, observed overload and review coverage metrics.
+
 | Accelerator | Collective library | Source branch | Example target |
 | --- | --- | --- | --- |
 | NVIDIA H100 | NCCL 2.24.3 | `main` | `sm_90` |
@@ -15,7 +25,9 @@ The builder exports one pinned base into a private directory. RCCL already
 contains the host hooks. For NCCL the builder adds the hook to the export.
 Each build produces the collective library and its CUDA or HIP handoff sidecar. [Backend revisions](backends/versions.json)
 
-## Dense diagnosis with the unified RCCL candidate
+## Dense diagnosis with the shared RCCL backend
+
+[DP batch matching and limits](HIERARCHY.md#first-dp-bucket-in-a-coalesced-submission) · [Dense experiment prerequisites](experiments/dense-hierarchy/README.md)
 
 Use the same revision of the decoder, node agent and analyzer on every node.
 The `rccl` branch owns the native HIP implementation, including the

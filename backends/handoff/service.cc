@@ -67,7 +67,8 @@ static uint64_t begin_submission(ShadowScope scope) {
 Tracker& tracker() {
   static auto* state = new Tracker(enabled("CCLD_HANDOFF_SHADOW_EVENTS"),
                                    enabled("CCLD_HANDOFF_TRANSPARENT_WAITS"),
-                                   enabled("CCLD_HANDOFF_MIXED_SHADOW_EVENTS"));
+                                   enabled("CCLD_HANDOFF_MIXED_SHADOW_EVENTS"),
+                                   enabled("CCLD_HANDOFF_KEEP_COLLECTIVE_WAIT"));
   return *state;
 }
 static std::string details() {

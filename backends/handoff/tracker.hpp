@@ -132,11 +132,11 @@ struct WaitSource {
   bool ambiguous{};
   const std::atomic<uint64_t>* live{};
   uint64_t generation{};
-  bool pp_wait_observed{};
+  bool pending_wait_observed{};
   bool active() const { return key && (!live || live->load(std::memory_order_acquire)==generation); }
   bool usable() const {
     if (active()) return true;
-    return key && pp_wait_observed && started && monotonic_ns()-started <= 2000000000ull;
+    return key && pending_wait_observed && started && monotonic_ns()-started <= 2000000000ull;
   }
   void merge(WaitSource next) {
     if (key && !usable()) *this={};
@@ -236,6 +236,7 @@ class Tracker {
     uint64_t epoch{};
     bool waited{}, communication{};
     WaitSource last_collective{};
+    uint64_t first_on_stream{};
     WaitSource incoming{};
     std::thread::id wait_owner{};
     bool vacant() const { return !handle; }
@@ -313,7 +314,7 @@ class Tracker {
   std::atomic<uint64_t> serial{1};
   std::shared_mutex query_gate;
   std::atomic<bool> unsupported{};
-  const bool shadow_enabled, wait_enabled, mixed_shadow_enabled;
+  const bool shadow_enabled, wait_enabled, mixed_shadow_enabled, retain_collective_wait;
   std::mutex edge_lock;
   std::condition_variable edge_ready;
   std::array<WaitEdge,256> edges{};
@@ -325,6 +326,14 @@ class Tracker {
     Scope implicit_scope{};
     Handle implicit_stream{};
     WaitSource implicit{};
+    // A successful Work.wait has a precise op even if other generic
+    // stream events could not be disambiguated. Use it once, on this thread.
+    WaitSource work{};
+    Handle work_stream{}, work_event{};
+    Scope work_scope{};
+    uint64_t work_generation{}, work_stream_epoch{};
+    OpKey tail{};
+    uint64_t first{}, epoch{};
   };
   auto& event(Handle h) { return events[hash(h)%events.size()]; }
   auto& stream(Handle h) { return streams[hash(h)%streams.size()]; }
@@ -362,7 +371,7 @@ class Tracker {
   }
   void report(WaitSource source,OpKey consumer,bool host) {
     if (unsupported.load(std::memory_order_relaxed) || !source.key || source.ambiguous ||
-        source.key.comm==consumer.comm || (!host && !(source.pp_wait_observed && source.usable()) &&
+        source.key.comm==consumer.comm || (!host && !(source.pending_wait_observed && source.usable()) &&
                                              (!source.active() || !active(source.key)))) return;
     {
       std::lock_guard<std::mutex> g(edge_lock);
@@ -383,8 +392,10 @@ class Tracker {
     return count;
   }
 public:
-  explicit Tracker(bool enable_shadow=false,bool enable_wait=false,bool enable_mixed_shadow=false)
-      : shadow_enabled(enable_shadow),wait_enabled(enable_wait),mixed_shadow_enabled(enable_mixed_shadow) {}
+  explicit Tracker(bool enable_shadow=false,bool enable_wait=false,bool enable_mixed_shadow=false,
+                   bool keep_collective=false)
+      : shadow_enabled(enable_shadow),wait_enabled(enable_wait),mixed_shadow_enabled(enable_mixed_shadow),
+        retain_collective_wait(keep_collective) {}
   HotCount records{}, waits{}, enters{}, bound{};
   std::atomic<uint64_t> queries{}, native_queries{};
   std::atomic<uint64_t> actual_native_queries{};
@@ -541,6 +552,15 @@ public:
         }
       }
       e.source={};
+      if (retain_collective_wait && armed && (e.recorded ||
+          (submission && submission==e.mixed_submission && e.shadow && e.why==Why::producer_is_communication))) {
+        auto& caller=thread_state();
+        if (caller.work.key && caller.work_stream==producer && caller.work_scope==e.scope &&
+            caller.work_stream_epoch==epoch && caller.work.usable()) {
+          caller.work_generation=e.generation;
+          caller.work_event=h;
+        }
+      }
     };
     if (producer>2) {
       auto& sb=stream(producer); std::lock_guard<std::mutex> event_guard(eb.lock), stream_guard(sb.lock);
@@ -588,9 +608,10 @@ public:
         || (!e.source.key && !e.source.ambiguous) || e.producer==consumer) return;
     auto source=e.source;
     if (!source.started) source.started=monotonic_ns();
-    // Keep only a concrete HIP wait captured while the point-to-point source
-    // was pending. Subsequent compute can submit its consumer after completion.
-    if (pp_sequence(source.key.op) && source.active()) source.pp_wait_observed=true;
+    // A completed operation is never reactivated. Preserve a wait observed
+    // during its live generation across the subsequent compute-to-CCL bridge.
+    if ((retain_collective_wait || pp_sequence(source.key.op)) && source.active())
+      source.pending_wait_observed=true;
     if (consumer<=2) {
       auto& caller=thread_state();
       if (!(caller.implicit_scope==e.scope) || caller.implicit_stream!=consumer) {
@@ -661,6 +682,7 @@ public:
     WaitSource host_wait;
     if (wait_enabled) {
       auto& caller=thread_state();
+      if (retain_collective_wait) caller.tail={};
       host_wait=caller.host;
       caller.host={};
     }
@@ -672,6 +694,15 @@ public:
       if (s.handle==consumer && s.scope.device==device) {
         s.communication=true;
         if (wait_enabled) {
+          if (retain_collective_wait && published && consumer>2 && s.epoch && !pp_sequence(op)) {
+            auto& caller=thread_state();
+            auto prev=s.last_collective.key;
+            if (!prev || prev.comm!=comm || prev.rank!=member || prev.op+1!=op)
+              s.first_on_stream=op;
+            caller.first=s.first_on_stream;
+            caller.epoch=s.epoch;
+            caller.tail=key;
+          }
           s.last_collective=published ? WaitSource{key,0,false,&o.live,epoch} : WaitSource{};
           if (s.wait_owner==std::this_thread::get_id()) device_wait=s.incoming;
           s.incoming={};
@@ -686,6 +717,17 @@ public:
         s.waited=false; // Also clear on dropped or unmatched submissions.
         s.pending={};
       }
+    }
+    WaitSource direct;
+    if (wait_enabled && retain_collective_wait) {
+      auto& caller=thread_state();
+      if (caller.work.key && !caller.work.ambiguous && caller.work_event &&
+          (t.why==Why::bound || (submission && submission==t.mixed_submission &&
+                                 t.shadow && t.why==Why::producer_is_communication)) &&
+          t.event==caller.work_event && t.generation==caller.work_generation &&
+          t.producer==caller.work_stream && t.scope==caller.work_scope && caller.work.usable())
+        direct=caller.work;
+      caller.work={}; caller.work_event=0;
     }
     if (!published) return;
     if (t.mixed_submission && t.mixed_submission!=submission) t={};
@@ -722,6 +764,7 @@ public:
       if (wait_enabled) o.live.store(o.active ? epoch : 0,std::memory_order_release);
     }
     if (wait_enabled && t.why!=Why::duplicate_op) {
+      if (direct.key && (!device_wait.key || direct.key==device_wait.key)) device_wait=direct;
       if (host_wait.key && device_wait.key && !(host_wait.key==device_wait.key)) {
         // Both events exist, but this bounded witness cannot separate the
         // two independent sources. Do not emit an assumed primary edge.
@@ -805,6 +848,24 @@ public:
     merge_implicit(source,consumer,sc,started,slot,generation);
     return true;
   }
+  // Receipt for a consecutive run on one explicit communication stream.
+  bool last_queue(uint64_t* result) {
+    if (!result || !retain_collective_wait || unsupported.load(std::memory_order_relaxed)) return false;
+    const auto& caller=thread_state();
+    if (!caller.tail) return false;
+    result[0]=caller.tail.comm; result[1]=caller.tail.op; result[2]=caller.tail.rank;
+    result[3]=caller.first; result[4]=caller.epoch;
+    return true;
+  }
+  void remember_work(WaitSource proof,Handle stream,Scope scope,uint64_t epoch) {
+    if (!retain_collective_wait || pp_sequence(proof.key.op)) return;
+    auto& caller=thread_state();
+    caller.work.merge(proof);
+    caller.work_stream=stream;
+    caller.work_scope=scope;
+    caller.work_stream_epoch=epoch;
+    caller.work_event=0;
+  }
   void merge_implicit(OpKey source,Handle consumer,Scope scope,uint64_t started,
                       Operation& slot,uint64_t generation) {
     auto& caller=thread_state();
@@ -813,7 +874,9 @@ public:
       caller.implicit_stream=consumer;
       caller.implicit={};
     }
-    caller.implicit.merge({source,started,false,&slot.live,generation,pp_sequence(source.op)});
+    WaitSource proof{source,started,false,&slot.live,generation,retain_collective_wait || pp_sequence(source.op)};
+    caller.implicit.merge(proof);
+    remember_work(proof,consumer,scope,0);
   }
   template<class ResolveConsumer>
   WorkWaitResult work_waited_target(OpKey source,ResolveConsumer resolve_consumer,uint64_t started,bool host,
@@ -832,13 +895,14 @@ public:
       merge_implicit(source,consumer,scope,started,operation_state,generation);
       return WorkWaitResult::observed;
     }
-    WaitSource proof{source,started,false,&operation_state.live,generation,pp_sequence(source.op)};
+    WaitSource proof{source,started,false,&operation_state.live,generation,retain_collective_wait || pp_sequence(source.op)};
     auto& bucket=stream(consumer); std::lock_guard<std::mutex> g(bucket.lock);
     auto& s=bucket.lookup(consumer);
     if (s.handle!=consumer || !(s.scope==scope)) return WorkWaitResult::unbound;
     if (s.wait_owner!=std::this_thread::get_id()) s.incoming={};
     s.wait_owner=std::this_thread::get_id();
     s.incoming.merge(proof);
+    remember_work(proof,consumer,scope,s.epoch);
     return WorkWaitResult::observed;
   }
   template<class ResolveScope>

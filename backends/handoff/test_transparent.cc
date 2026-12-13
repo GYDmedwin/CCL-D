@@ -353,7 +353,58 @@ static void ordinary_shadow_collision(bool complete_first) {
   assert(tracker.query(comm,first_op,0,should_not_probe,true).state==State::unsupported);
 }
 
+static void collective_history(bool retain, bool late, bool implicit) {
+  Tracker tracker(false,true,false,retain);
+  for (Handle stream:{11,12,13}) tracker.stream_created(stream,device);
+  tracker.event_created(21,device);
+  tracker.event_created(22,device);
+  tracker.enter(1,1,0,0,11);
+  tracker.record_deferred(21,11,true,ok,[]{return device;});
+  if (late) tracker.complete(1,1);
+  if (implicit) tracker.work_waited({1,1,0},0,device,monotonic_ns(),false);
+  else tracker.wait(13,21,true,ok);
+  if (!late) tracker.complete(1,1);
+  tracker.record_deferred(22,implicit ? 0 : 13,true,ok,[]{return device;},NoAnchor{},true);
+  tracker.wait(12,22,true,ok);
+  tracker.enter(2,9,1,0,12);
+  WaitEdge edges[2];
+  auto n=tracker.drain(edges,2);
+  assert(n==unsigned(retain && !late));
+  if (n) assert(edges[0].producer.op==1 && edges[0].consumer.op==9 && !edges[0].host);
+  tracker.enter(2,10,1,0,12);
+  assert(tracker.drain(edges,2)==0);
+}
+
+static void mixed_wait_receipt(int mode) {
+  Tracker tracker(true,true,true,true);
+  tracker.stream_created(11,device);
+  tracker.stream_created(12,device);
+  tracker.event_created(21,device);
+  tracker.enter(3,1,0,0,0);
+  tracker.enter(1,2,0,0,11);
+  tracker.enter(1,3,0,0,11);
+  uint64_t receipt[5]{};
+  assert(tracker.last_queue(receipt) && receipt[3]==2 && receipt[1]==3 && receipt[4]);
+  tracker.enter(1,5,0,0,11);
+  assert(tracker.last_queue(receipt) && receipt[3]==5);
+  if (mode==1) tracker.complete(1,5);
+  tracker.work_waited({1,5,0},mode==4 ? 1 : 0,device,monotonic_ns(),false);
+  auto anchor=[&](Scope sc) {
+    return tracker.anchor(sc,[](Scope){ return 1001; },[](Handle){ return true; });
+  };
+  tracker.record_deferred(21,0,true,ok,[]{return device;},anchor,true,41);
+  tracker.wait(12,21,true,ok,mode==2 ? 42 : 41);
+  tracker.enter(2,9,1,0,12,true,mode==3 ? 42 : 41);
+  WaitEdge edges[2];
+  assert(tracker.drain(edges,2)==unsigned(mode==0));
+  if (!mode) assert(edges[0].producer.op==5 && edges[0].consumer.op==9);
+  tracker.enter(1,6,0,0,11,false);
+  assert(!tracker.last_queue(receipt));
+}
 int main() {
+  for(int i=0;i<5;i++) mixed_wait_receipt(i);
+  for (bool keep:{false,true}) for (bool late:{false,true})
+    for (bool implicit:{false,true}) collective_history(keep,late,implicit);
   retained_generations();
   bounded_pool();
   observed_waits();
