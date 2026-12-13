@@ -82,7 +82,8 @@ def main(model, run):
             nonlocal rate, scratch
             placement = armed_placement()
             if placement == "cross":
-                kwargs["order"] = "tp-cp-ep-dp-pp"
+                kwargs["order"] = ("tp-cp-ep-pp-dp" if os.getenv("DENSE_DP_PLACEMENT") == "inter"
+                                   else "tp-cp-ep-dp-pp")
             result = initialize(*args, **kwargs)
             groups.update(tp=mpu.get_tensor_model_parallel_group(),
                           dp=mpu.get_data_parallel_group(with_context_parallel=True),

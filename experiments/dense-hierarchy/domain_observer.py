@@ -9,6 +9,7 @@ import time
 
 from ccld.analyzer.ccld_analyze import Config
 from ccld.analyzer.joint_live import LiveJoint
+from ccld.analyzer.dp_prefix import DpPrefix
 from ccld.analyzer.admission_order import OrderCheck
 from ccld.analyzer.call_boundary import BoundaryJoin
 from ccld.analyzer.stream_chain import StreamChain
@@ -233,6 +234,8 @@ class PassiveCoordinator(HierarchicalAnalysis):
         self.buffer = []
         self.nworkers = workers
         self.order = OrderCheck()
+        self.prefix = DpPrefix(self.joint.policy, self.joint.hosts, emit)
+        self.node_clocks = getattr(getattr(observer, 'remote', None), 'bounds', {})
         self.boundary = BoundaryJoin()
         self.chain = StreamChain()
         self.rank_evidence = RankEvidence(self.publish)
@@ -275,9 +278,16 @@ class PassiveCoordinator(HierarchicalAnalysis):
             if channel == 'native':
                 if row['event'] in ('comm_init', 'input_fence'):
                     self.joint.native(row)
+                    if row['event'] == 'comm_init':
+                        node = row.get('_origin', 0)
+                        self.prefix.register(row, node, self.node_clocks.get(node))
+                if row['event'] == 'entered' and row.get('world_size') == 2:
+                    self.prefix.observe(row, now)
                 if 'ring_channels' in row:
                     channels=row.pop('ring_channels')
-                    self.joint.native(dict(row,channels=channels))
+                    native = dict(row, channels=channels)
+                    self.joint.native(native)
+                    self.prefix.observe(native, now)
                 if row['event'] in ('coverage_gap','rank_stream_lost','dropped'):
                     self.joint.publish(dict(row,event='coverage_gap'))
                 if row['event']=='comm_end':
@@ -285,6 +295,7 @@ class PassiveCoordinator(HierarchicalAnalysis):
                 if self.chain.ingest(row,now):
                     continue
                 if row['event'] == 'call_boundary':
+                    self.prefix.call(row, now)
                     self.boundary.update(row, now)
                     continue
                 if row['event'] == 'schedule_cursor':
@@ -315,8 +326,11 @@ class PassiveCoordinator(HierarchicalAnalysis):
             self.view.poll(now, self.pipeline.gapped)
             for comm,members in list(self.sealed.items()):
                 if comm in obs.groups and len(members)==len(obs.groups[comm][1]):
+                    self.prefix.seal(comm, self.pipeline.gapped)
                     self.joint.close(comm)
                     del self.sealed[comm]
+
+        self.prefix.poll(now, complete, self.pipeline.gapped)
 
     def publish_view(self, row):
         row = dict(self.order.resolve(row, self.pipeline.gapped),advisory=True)
@@ -420,6 +434,8 @@ async def run(obs):
                         break
                     obs.remote_counts[kind] += 1
                     if kind in ('native','phase'):
+                        if kind == 'native' and row.get('event') in ('comm_init', 'call_boundary'):
+                            row['_origin'] = node
                         buffered[node].append((kind, row))
                     elif kind in ('alive','sealed'):
                         rows.extend(buffered.pop(node, []))

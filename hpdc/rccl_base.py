@@ -19,7 +19,7 @@ COMMON = tuple(
             "ring_wait", "tree_wait", "tree_hang", "tree_s1_vote", "clock_bounds",
             "wait_history", "elastic", "capacity", "calibrate", "admission_order", "dense_batch",
             "online_ring_wait", "hierarchy", "call_boundary", "stream_chain", "owner_pool", "rank_evidence",
-            "joint", "joint_live", "dp_phase",
+            "joint", "joint_live", "dp_phase", "dp_prefix",
         )),
         ("tools", (
             "decode_async_wait", "decode_ccld_binary", "pipeline_trace", "wait_memory",
@@ -30,7 +30,7 @@ COMMON = tuple(
         ("tests", (
             "test_early_recovery", "test_stream_chain", "test_wait_lifetime", "test_dense_parity", "test_broadcast_sequence", "test_dense_pipeline",
             "test_native_pipeline", "test_pipeline_evidence", "test_hierarchy", "test_adaptive",
-            "test_joint", "test_joint_live", "test_pair_wait", "test_dp_phase",
+            "test_joint", "test_joint_live", "test_pair_wait", "test_dp_phase", "test_dp_prefix",
         )),
     )
     for module in modules

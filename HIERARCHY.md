@@ -313,6 +313,35 @@ history, unbound inputs and terminal matches visible. The HIP test does not
 establish support for arbitrary schedules, multiple overlapping buckets, MoE,
 the standalone JSON analyzer, or CUDA.
 
+### Live DP2 evidence
+
+Run the Dense observer and all node feeds from the same revision.
+The feed now exchanges clock samples both at startup and at shutdown.
+The tested layout places eight consecutive global ranks on each node,
+with node index `global_rank // 8`. In the `cross` experiment, set
+`DENSE_DP_PLACEMENT=inter` consistently for training and registration
+to use Megatron order `tp-cp-ep-pp-dp`. For TP4, PP16 and DP2, the two
+members then differ by 64 global ranks. Leaving the variable unset
+preserves the previous order.
+
+Enable the Ring and framework probes described above, including
+`DENSE_CALL_SCOPE=1` and `DENSE_DP_PRE_EVENT=1`. Cross-host attribution
+requires a consistent node registration and a clock offset interval
+no wider than 1 ms on each participant. The observer allows another
+10 ms of uncertainty per remote node. Missing or inconsistent clock
+evidence suppresses cross-host decisions.
+
+Treat `dp_live_decision` as provisional. Within a run and communicator
+lifetime, index it by `(comm_hash, op_count)` and replace the entry on
+each update. The fields `compute_roots` and `communication_roots` contain
+global ranks. An `admission` update reports a late rank while its peer
+waits. It cannot rule out a second delay. A `direction` update requires
+two consistent intervals of sender progress and receiver waiting after
+both members enter. For a mixed delay it retains the late rank and adds
+the sender, which can be the same rank. Remove the entry on
+`dp_live_withdrawn`. Continue to route primary alerts from
+`source_decision`.
+
 ## First DP bucket in a coalesced submission
 
 For registered DP AllReduce calls, set `DENSE_CALL_SCOPE=1` and

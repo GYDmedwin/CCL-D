@@ -1,4 +1,4 @@
-"""Non-interleaved Dense layout with TP lanes adjacent and PP as the outer axis."""
+"""Non-interleaved Dense layout with adjacent TP lanes and selectable PP or DP outer axis."""
 import os
 
 def ranked_groups(placement):
@@ -7,6 +7,14 @@ def ranked_groups(placement):
     p = int(os.environ.get("DENSE_PP", 2))
     if placement != "cross" or min(t,p)<2 or world%(t*p) or world//(t*p)<2:
         raise ValueError("invalid Dense registration geometry")
+    if os.getenv("DENSE_DP_PLACEMENT") == "inter":
+        # Megatron tp-cp-ep-pp-dp: each consecutive slab is one DP replica.
+        width = t * p
+        return {
+            "tp": [tuple(range(i, i+t)) for i in range(0, world, t)],
+            "dp": [tuple(range(i, world, width)) for i in range(width)],
+            "pp": [tuple(range(s+l, s+width, t))
+                   for s in range(0, world, width) for l in range(t)]}
     stride = world // p
     return {
         "tp": [tuple(range(i, i+t)) for i in range(0,world,t)],

@@ -28,6 +28,7 @@ class Receiver:
         self.listener = socket.create_server(address(), backlog=nodes)
         self.nodes = nodes
         self.claimed = set()
+        self.bounds = {0: (0, 0)}
         self.lock = threading.Lock()
         threading.Thread(target=self.accept, daemon=True).start()
 
@@ -53,21 +54,27 @@ class Receiver:
                     if not 0 < node < self.nodes or node in self.claimed:
                         raise ValueError(f"unexpected node identifier {node}")
                     self.claimed.add(node)
-                bounds=[]
-                for _ in range(8):
-                    t0=time.monotonic_ns()
-                    peer.sendall(b"C\n")
-                    a,b=map(int,stream.readline(80).split())
-                    t1=time.monotonic_ns()
-                    bounds.append((t0-a,t1-b))
-                low,high=max(lo for lo,_ in bounds),min(hi for _,hi in bounds)
+                def measure():
+                    bounds=[]
+                    for _ in range(8):
+                        t0=time.monotonic_ns()
+                        peer.sendall(b"C\n")
+                        a,b=map(int,stream.readline(80).split())
+                        t1=time.monotonic_ns()
+                        bounds.append((t0-a,t1-b))
+                    return max(lo for lo,_ in bounds), min(hi for _,hi in bounds)
+                low,high=measure()
                 with self.lock:
+                    self.bounds[node] = (low, high)
                     print(f"CLOCK_BOUND {node} {low} {high}",flush=True)
                 peer.settimeout(None)
                 for line in stream:
                     if line == b"A\n":
                         self.rows.put((node, "alive", None))
                     elif line == b"S\n":
+                        peer.settimeout(5)
+                        low,high=measure()
+                        print(f"CLOCK_END {node} {low} {high}",flush=True)
                         self.rows.put((node, "sealed", None))
                         peer.sendall(b"ok\n")
                         return
@@ -96,11 +103,13 @@ def send(run, stop, node):
     with peer, peer.makefile("rb") as replies:
         peer.settimeout(20)
         peer.sendall(credential() + f" {node}\n".encode("ascii"))
-        for _ in range(8):
-            if replies.readline(8)!=b"C\n":
-                raise RuntimeError("missing clock sample")
-            a=time.monotonic_ns()
-            peer.sendall(("%d %d\n"%(a,time.monotonic_ns())).encode())
+        def respond():
+            for _ in range(8):
+                if replies.readline(8)!=b"C\n":
+                    raise RuntimeError("missing clock sample")
+                a=time.monotonic_ns()
+                peer.sendall(("%d %d\n"%(a,time.monotonic_ns())).encode())
+        respond()
         while True:
             closing = stop.exists()
             for kind, journal in streams:
@@ -113,6 +122,7 @@ def send(run, stop, node):
                     peer.sendall(batch)
             if closing:
                 peer.sendall(b"S\n")
+                respond()
                 if replies.readline(20) != b"ok\n":
                     raise RuntimeError("observer did not acknowledge the final batch")
                 print(json.dumps(fold.stats), flush=True)
