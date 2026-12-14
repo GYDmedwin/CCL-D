@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <memory>
+#include <cstdlib>
+#include <string_view>
 #pragma once
 #include <array>
 #include <atomic>
@@ -82,31 +86,92 @@ public:
   Handle handle() const { return slot->handle; }
 };
 
+struct KeepSlots { bool operator()(Scope,Handle) const { return false; } };
 class ShadowPool {
+  // Lease addresses are permanent. Only the small directory is allocated per active GPU.
   struct Device {
     std::mutex lock;
-    std::array<ShadowSlot,32> slots{};
+    std::unique_ptr<ShadowSlot[]> slots;
+    unsigned limit=0,window=0,high=0,low_windows=0,trim=0;
   };
   std::array<Device,256> devices{};
+  static unsigned budget() {
+    auto v=std::getenv("CCLD_SHADOW_PROCESS_LIMIT");
+    if(!v || !*v)return 256;
+    char* end=nullptr; unsigned long k=std::strtoul(v,&end,10);
+    return *end || k<1 || k>4096 ? 256 : unsigned(k);
+  }
+  bool take() {
+    auto old=allocated.load();
+    while(old<cap)if(allocated.compare_exchange_weak(old,old+1))return true;
+    return false;
+  }
+  template<class Create> bool prepare(ShadowSlot& slot, Scope s, Create create) {
+    if(!take())return false;
+    auto handle=create(s);
+    if(!handle){--allocated;++failed;return false;}
+    slot.handle=handle;slot.scope=s;
+    auto n=allocated.load();auto prior=peak.load();
+    while(n>prior && !peak.compare_exchange_weak(prior,n)){}
+    return true;
+  }
 public:
-  template<class Create, class Record> ShadowLease anchor(Scope scope,Create create,Record record) {
-    if (!scope.known() || static_cast<size_t>(scope.device)>=devices.size()) return {};
-    auto& device=devices[scope.device];
-    std::lock_guard<std::mutex> lock(device.lock);
-    for (auto& slot:device.slots) {
-      if (slot.references.load(std::memory_order_acquire) || (slot.handle && !(slot.scope==scope))) continue;
-      if (!slot.handle) {
-        slot.handle=create(scope);
-        if (!slot.handle) return {};
-        slot.scope=scope;
-      }
-      if (!record(slot.handle)) return {};
-      return ShadowLease(&slot);
+  const unsigned cap;
+  std::atomic<unsigned> allocated{},peak{},grow{},trimmed{},full{},failed{},prewarm{};
+  explicit ShadowPool(unsigned limit=budget()):cap(limit) {}
+  template<class Create,class Record,class Reclaim=KeepSlots>
+  ShadowLease anchor(Scope s,Create create,Record record,Reclaim reclaim={}) {
+    if(!s.known() || static_cast<size_t>(s.device)>=devices.size() || !cap)return {};
+    auto& d=devices[s.device];
+    std::lock_guard<std::mutex> lock(d.lock);
+    if(!d.slots) {
+      d.slots.reset(new(std::nothrow) ShadowSlot[cap]);
+      if(!d.slots){++failed;return {};}
+      d.limit=std::min(16u,cap);
     }
-    return {};
+    const unsigned floor=std::min(16u,cap);
+    unsigned live=0,free=cap,empty=cap;
+    for(unsigned i=0;i<d.limit;++i){
+      auto& slot=d.slots[i];
+      if(slot.references.load(std::memory_order_acquire)){++live;continue;}
+      if(!slot.handle){if(empty==cap)empty=i;}
+      else if(free==cap && slot.scope==s)free=i;
+    }
+    // Grow in advance, without touching any live generation, or immediately on a miss.
+    if(d.limit<cap && ((live+1)*4>=d.limit*3 || (free==cap && empty==cap))){
+      if(empty==cap)empty=d.limit;
+      d.limit=std::min(cap,d.limit*2);++grow;d.trim=0;
+    }
+    if(free==cap){
+      if(empty==cap || !prepare(d.slots[empty],s,create)){++full;return {};}
+      free=empty;empty=cap;
+    }
+    auto& chosen=d.slots[free];
+    if(!record(chosen.handle)){++failed;return {};}
+    ShadowLease result(&chosen);
+    if(empty<d.limit && live+1>=8 && empty<=live+3 && allocated.load()+1<cap)
+      if(prepare(d.slots[empty],s,create))++prewarm;
+    d.high=std::max(d.high,live+1);
+    if(++d.window==128){
+      d.low_windows=(d.limit>floor && d.high*4<=d.limit)?d.low_windows+1:0;
+      if(d.low_windows>=2)d.trim=std::max(floor,d.limit/2);
+      d.high=0;d.window=0;
+    }
+    // Reclaim at most one ready event per record on its owning device. Never wait for it.
+    if(d.trim && (live+1)*4>=d.trim*3)d.trim=0;
+    while(d.trim && d.limit>d.trim) {
+      auto& tail=d.slots[d.limit-1];
+      if(tail.references.load(std::memory_order_acquire))break;
+      if(tail.handle){
+        if(!(tail.scope==s) || !reclaim(s,tail.handle))break;
+        tail.handle=0;--allocated;++trimmed;--d.limit;break;
+      }
+      --d.limit;
+    }
+    if(d.trim && d.limit==d.trim){d.trim=0;d.low_windows=0;}
+    return result;
   }
 };
-
 struct NoAnchor {
   ShadowLease operator()(Scope) const { return {}; }
 };
@@ -134,10 +199,12 @@ struct WaitSource {
   const std::atomic<uint64_t>* live{};
   uint64_t generation{};
   bool pending_wait_observed{};
+  // Historical dependency only. Never treat this flag as a pending wait.
+  bool event_link{};
   bool active() const { return key && (!live || live->load(std::memory_order_acquire)==generation); }
   bool usable() const {
     if (active()) return true;
-    return key && pending_wait_observed && started && monotonic_ns()-started <= 2000000000ull;
+    return key && (pending_wait_observed || event_link) && started && monotonic_ns()-started <= 2000000000ull;
   }
   void merge(WaitSource next) {
     if (key && !usable()) *this={};
@@ -373,12 +440,31 @@ class Tracker {
     Handle work_stream{}, work_event{};
     Scope work_scope{};
     uint64_t work_generation{}, work_stream_epoch{};
+    // Fan-out only to a following P2P consumer, on the original stream
+    // epoch and only if a new event generation is explicitly waited on.
+    WaitSource branch{};
+    Scope branch_scope{};
+    Handle branch_stream{},branch_event{};
+    uint64_t branch_epoch{},branch_generation{},branch_submission{};
     OpKey tail{};
     uint64_t first{}, epoch{};
   };
   auto& event(Handle h) { return events[hash(h)%events.size()]; }
   auto& stream(Handle h) { return streams[hash(h)%streams.size()]; }
   std::array<std::atomic<bool>,256> default_communication{};
+  // Only the legacy null stream has shared order across autograd and
+  // scheduler threads. Never transfer through a per-thread default stream.
+  struct SharedBranch {
+    std::mutex mutex;
+    WaitSource wait{};
+    Scope scope{};
+    uint64_t submit{};
+  };
+  std::array<SharedBranch,256> shared_branches{};
+  const bool raw_links=std::getenv("CCLD_HANDOFF_NATIVE_LINKS") &&
+    std::string_view(std::getenv("CCLD_HANDOFF_NATIVE_LINKS"))=="1";
+  const bool shared_null=std::getenv("CCLD_HANDOFF_SHARED_NULL") &&
+    std::string_view(std::getenv("CCLD_HANDOFF_SHARED_NULL"))=="1";
   // Stream creation exposes actual handles, not the reserved HIP aliases.
   // Preserve the generic path if an unexpected 1/2 is ever registered.
   std::atomic<unsigned> registered_implicit_handles{};
@@ -412,7 +498,7 @@ class Tracker {
   }
   void report(WaitSource source,OpKey consumer,bool host) {
     if (unsupported.load(std::memory_order_relaxed) || !source.key || source.ambiguous ||
-        source.key.comm==consumer.comm || (!host && !(source.pending_wait_observed && source.usable()) &&
+        source.key.comm==consumer.comm || (!host && !((source.pending_wait_observed || source.event_link) && source.usable()) &&
                                              (!source.active() || !active(source.key)))) return;
     {
       std::lock_guard<std::mutex> g(edge_lock);
@@ -486,9 +572,10 @@ public:
     unsupported.store(true);
     if (auto* page=dp_page.load()) page->valid=0;
   }
-  template<class Create,class Record> ShadowLease anchor(Scope sc,Create create,Record record) {
+  ShadowPool& pool(){return shadows;}
+  template<class Create,class Record,class Reclaim=KeepSlots> ShadowLease anchor(Scope sc,Create create,Record record,Reclaim reclaim={}) {
     if (unsupported.load(std::memory_order_relaxed)) return {};
-    auto lease=shadows.anchor(sc,create,record);
+    auto lease=shadows.anchor(sc,create,record,reclaim);
     if (lease) ++shadow_recorded;
     else ++shadow_unavailable;
     return lease;
@@ -565,7 +652,7 @@ public:
     auto& eb=event(h);
     auto owned_event=[&](int rc) -> Event& {
       auto& old=eb.lookup(h);
-      if (h && (!old.alive || old.handle!=h) && rc==0 && ordinary && armed && (shadow_enabled || wait_enabled)) {
+      if (h && (!old.alive || old.handle!=h) && rc==0 && ordinary && (armed || (raw_links && producer>2)) && (shadow_enabled || wait_enabled)) {
         if (auto* learned=eb.reserve(h)) {
           *learned={};
           learned->handle=h;
@@ -602,6 +689,24 @@ public:
       if (retain_collective_wait && armed && (e.recorded ||
           (submission && submission==e.mixed_submission && e.shadow && e.why==Why::producer_is_communication))) {
         auto& caller=thread_state();
+        if (shared_null && !producer && submission && e.scope.known() &&
+            e.scope.device>=0 && size_t(e.scope.device)<shared_branches.size()) {
+          auto& slot=shared_branches[e.scope.device];
+          std::lock_guard<std::mutex> guard(slot.mutex);
+          if (slot.submit && submission>slot.submit) {
+            if (submission-slot.submit==1 && slot.scope==e.scope && slot.wait.active() &&
+                !caller.branch.key && !caller.work.key && !caller.work.ambiguous) {
+              caller.branch=slot.wait;caller.branch_stream=0;
+              caller.branch_epoch=0;caller.branch_scope=slot.scope;
+            }
+            slot.wait={};slot.submit=0;
+          }
+        }
+        if (caller.branch.key && submission && caller.branch_stream==producer &&
+            caller.branch_scope==e.scope && caller.branch_epoch==epoch && caller.branch.active()) {
+          caller.branch_event=h; caller.branch_generation=e.generation;
+          caller.branch_submission=submission;
+        }
         if (caller.work.key && caller.work_stream==producer && caller.work_scope==e.scope &&
             caller.work_stream_epoch==epoch && caller.work.usable()) {
           caller.work_generation=e.generation;
@@ -665,6 +770,23 @@ public:
         caller.implicit_scope=e.scope;
         caller.implicit_stream=consumer;
         caller.implicit={};
+      }
+      if (raw_links && e.producer>2 && retain_collective_wait &&
+          source.key && !source.ambiguous && source.generation &&
+          e.producer_epoch && !pp_sequence(source.key.op)) {
+        // Real EventRecord on the producer stream followed by a successful
+        // wait on this thread. Keep historical identity if completion raced
+        // ahead. Do not synthesize pending evidence from completed work.
+        auto& slot=operation(source.key.comm,source.key.op);
+        if (source.active()) {
+          source.event_link=true;
+        } else {
+          std::lock_guard<std::mutex> guard(slot.lock);
+          if (slot.matches(source.key.comm,source.key.op) && slot.finished &&
+              slot.member==source.key.rank && slot.incarnation==source.generation)
+              source.event_link=true;
+        }
+        if (source.event_link) remember_work(source,consumer,e.scope,0);
       }
       caller.implicit.merge(source);
     } else if (stream->handle==consumer && stream->scope==e.scope) {
@@ -768,12 +890,47 @@ public:
     WaitSource direct;
     if (wait_enabled && retain_collective_wait) {
       auto& caller=thread_state();
+      if (raw_links && submission) {
+         ++bridges;
+         if (!caller.work.key) ++no_work;
+         if (caller.work.ambiguous) ++amb_work;
+         if (caller.work.key && !caller.work_event) ++no_event;
+      }
       if (caller.work.key && !caller.work.ambiguous && caller.work_event &&
           (t.why==Why::bound || (submission && submission==t.mixed_submission &&
                                  t.shadow && t.why==Why::producer_is_communication)) &&
           t.event==caller.work_event && t.generation==caller.work_generation &&
           t.producer==caller.work_stream && t.scope==caller.work_scope && caller.work.usable())
         direct=caller.work;
+      if (raw_links && direct.key && direct.key.comm!=comm) {
+        ++native_bound;
+        if (!direct.active()) ++already_done;
+      }
+      const bool p2p=pp_sequence(op);
+      if (p2p && !direct.key && !caller.work.key && !caller.work.ambiguous &&
+          caller.branch.key && caller.branch.active() && !caller.branch.ambiguous &&
+          caller.branch_event && caller.branch_submission==submission && submission &&
+          (t.why==Why::bound || (t.mixed_submission==submission && t.shadow &&
+              t.why==Why::producer_is_communication)) &&
+          t.event==caller.branch_event && t.generation==caller.branch_generation &&
+          t.producer==caller.branch_stream && t.scope==caller.branch_scope)
+        direct=caller.branch;
+      caller.branch={};caller.branch_event=0;caller.branch_submission=0;
+      if (!p2p && published && direct.active() && !pp_sequence(direct.key.op) &&
+          direct.key.comm!=comm && !host_wait.key && !device_wait.ambiguous &&
+          (!device_wait.key || device_wait.key==direct.key)) {
+        caller.branch=direct; caller.branch_scope=caller.work_scope;
+        caller.branch_stream=caller.work_stream;caller.branch_epoch=caller.work_stream_epoch;
+        if (shared_null && !caller.work_stream && submission && t.scope.known() &&
+            t.scope.device==device && device>=0 && size_t(device)<shared_branches.size()) {
+          auto& slot=shared_branches[device];
+          std::lock_guard<std::mutex> guard(slot.mutex);
+          if (slot.submit<submission) {
+            slot.wait=direct; slot.scope=t.scope; slot.submit=submission;
+          }
+          caller.branch={};
+        }
+      }
       caller.work={}; caller.work_event=0;
     }
     if (!published) return;
@@ -884,6 +1041,7 @@ public:
       }
     }
   }
+  std::atomic<uint64_t> bridges{},no_work{},amb_work{},no_event{},native_bound{},already_done{};
   void complete(uint64_t comm,uint64_t op) {
     auto& o=operation(comm,op); std::lock_guard<std::mutex> g(o.lock);
     Ticket* ticket=nullptr;

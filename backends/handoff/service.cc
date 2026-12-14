@@ -88,6 +88,10 @@ static std::string details() {
      <<",\"mixed_collision_relocations\":"<<t.mixed_collision_relocations
      <<",\"mixed_collision_retirements\":"<<t.mixed_collision_retirements
      <<",\"wait_edges_dropped\":"<<t.wait_edges_dropped<<",\"wait_relay_batches\":"<<t.wait_relay_batches<<',';
+  auto& pool=t.pool();
+  out<<"\"pool_cap\":"<<pool.cap<<",\"pool_peak\":"<<pool.peak<<",\"pool_live_handles\":"<<pool.allocated
+     <<",\"pool_expansions\":"<<pool.grow<<",\"pool_prepared\":"<<pool.prewarm<<",\"pool_shrunk\":"<<pool.trimmed
+     <<",\"pool_full\":"<<pool.full<<",\"pool_failed\":"<<pool.failed<<',';
   auto* dp=t.dp_page.load();
   if (dp) out<<"\"dp_page_collisions\":"<<dp->collisions.load()<<',';
   const auto fast_wait=fast_work_wait_flags();
@@ -255,6 +259,7 @@ static void final_stats() {
   auto& t=tracker();
   const auto path=std::string(dir)+"/rank-"+rank+"-"+std::to_string(getpid())+".stats";
   std::ofstream out(path+".tmp");
+  out<<"LINK "<<t.bridges<<' '<<t.no_work<<' '<<t.amb_work<<' '<<t.no_event<<' '<<t.native_bound<<' '<<t.already_done<<'\n';
   out<<"STATS "<<t.records<<' '<<t.waits<<' '<<t.enters<<' '<<t.bound<<' '<<t.queries<<' '<<t.native_queries<<'\n';
   out.close();
   if (out) rename((path+".tmp").c_str(),path.c_str());

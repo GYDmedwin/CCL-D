@@ -26,7 +26,7 @@ class SourceLock(unittest.TestCase):
             target.parent.mkdir(exist_ok=True, parents=True)
             target.write_text(name)
         self.lock = self.hp / "backends/versions.json"
-        self.lock.parent.mkdir(parents=True)
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
         self.pin = "a" * 40
         self.versions = {
             "repository": "unused",
@@ -50,6 +50,11 @@ class SourceLock(unittest.TestCase):
         for name, message in [
             ("src/enqueue.cc", "host or CMake"),
             ("src/include/ccld_budget.h", "host or CMake"),
+            ("src/include/ccld_witness.hpp", "host or CMake"),
+            ("src/include/ccld_cadence.hpp", "host or CMake"),
+            ("ccld/analyzer/dense_runtime/chain.py", "Dense source drift"),
+            ("backends/handoff/tracker.hpp", "Dense source drift"),
+            ("experiments/dense-online/run.sh", "Dense source drift"),
             ("ccld/analyzer/dp_proof.py", "Dense source drift"),
             ("ccld/analyzer/cp_admission.py", "Dense source drift"),
             ("ccld/analyzer/pipeline_tail.py", "Dense source drift"),

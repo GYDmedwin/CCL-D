@@ -6,6 +6,13 @@ CPU observer reads compact summaries and verifies the training or
 communication boundary using targeted runtime queries. Both paths use the
 same registration, notice protocol, and scorer across NCCL and RCCL.
 
+### Online Dense diagnostics on RCCL
+
+The [opt-in GPT example](experiments/dense-online/README.md) tracks wait
+dependencies through TP, PP and DP. It includes a bounded pool of shadow
+events, adaptive progress reports and separate framework and RCCL fault
+checks. See the example for the 64-device GPT-70B results and limits.
+
 ### Context parallelism in Dense training
 
 The [Dense adapter](experiments/dense-hierarchy/README.md#context-parallel-training)

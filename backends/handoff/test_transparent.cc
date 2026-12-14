@@ -51,7 +51,7 @@ static void retained_generations() {
 }
 
 static void bounded_pool() {
-  ShadowPool pool;
+  ShadowPool pool(32);
   std::array<ShadowLease,32> held;
   Handle next=0;
   auto create=[&](Scope) { return ++next; };

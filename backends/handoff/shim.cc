@@ -223,9 +223,23 @@ handoff::Handle create_shadow(handoff::Scope expected) {
   return create && create(&shadow,CU_EVENT_DISABLE_TIMING)==CUDA_SUCCESS ? id(shadow) : 0;
 #endif
 }
+bool reclaim_shadow(handoff::Scope s,handoff::Handle h) {
+  if(!(scope(0)==s))return false;
+#ifdef HANDOFF_HIP
+  static auto query=next<decltype(&hipEventQuery)>("hipEventQuery");
+  static auto destroy=next<decltype(&hipEventDestroy)>("hipEventDestroy");
+  auto e=reinterpret_cast<hipEvent_t>(h);
+  return query && destroy && query(e)==hipSuccess && destroy(e)==hipSuccess;
+#else
+  static auto query=driver<decltype(&cuEventQuery)>("cuEventQuery");
+  static auto destroy=driver<decltype(&cuEventDestroy)>("cuEventDestroy_v2");
+  auto e=reinterpret_cast<CUevent>(h);
+  return query && destroy && query(e)==CUDA_SUCCESS && destroy(e)==CUDA_SUCCESS;
+#endif
+}
 template<class F,class R> auto note_record(uintptr_t event,uintptr_t producer,bool ordinary,F call,R record_shadow) {
   auto& t=handoff::tracker();
-  auto anchor=[&](handoff::Scope sc) { return t.anchor(sc,create_shadow,record_shadow); };
+  auto anchor=[&](handoff::Scope sc) { return t.anchor(sc,create_shadow,record_shadow,reclaim_shadow); };
 #if defined(HANDOFF_HIP) && defined(HANDOFF_PRODUCTION)
   const auto policy=handoff::record_policy();
   return t.record_deferred(event,producer,ordinary,call,[]{ return scope(0); },
