@@ -491,12 +491,13 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
       }
 
       NCCLCHECK(getAlgoInfo(comm, &agg, collNetSupport, nvlsSupport, nTasksPerChannel, simInfo));
-      agg.devFuncId = ncclDevFuncId(agg.func, agg.opDev.op, agg.datatype, agg.algorithm, agg.protocol);
-      comm->devComm->funcindex = (((agg.func*ncclNumDevRedOps + agg.opDev.op) * ncclNumTypes + agg.datatype) * NCCL_NUM_ALGORITHMS + agg.algorithm) * NCCL_NUM_PROTOCOLS + agg.protocol;
-      if (agg.devFuncId < 0) {
+      int devFuncId = ncclDevFuncId(agg.func, agg.opDev.op, agg.datatype, agg.algorithm, agg.protocol);
+      if (devFuncId < 0) {
         WARN("%s: unsupported collective. Please ensure the collective has been enabled in build.", __func__);
         return ncclInvalidUsage;
       }
+      agg.devFuncId = devFuncId;
+      comm->devComm->funcindex = (((agg.func*ncclNumDevRedOps + agg.opDev.op) * ncclNumTypes + agg.datatype) * NCCL_NUM_ALGORITHMS + agg.algorithm) * NCCL_NUM_PROTOCOLS + agg.protocol;
 
       int isCollnet=0, isNvls=0;
       switch (agg.algorithm) {
@@ -1056,13 +1057,13 @@ static ncclResult_t addP2pToPlan(
   for (int part=0; part < nChannelsMax; part++) {
     int channelId = ncclP2pChannelForPart(comm->p2pnChannels, base, part, comm->p2pnChannelsPerPeer, comm->nNodes);
     plan->channelMask.masks[channelId/64] |= uint64_t(1)<<(channelId%64);
-    // Add batch first.
+    // Validate the signed dispatch result before creating a work batch.
     int funcIdx = ncclDevFuncId_P2p();
-    addWorkBatchToPlan(comm, plan, channelId, ncclDevWorkTypeP2p, funcIdx, workOffset, p2pRound);
     if (funcIdx < 0) {
       WARN("%s: unsupported collective. Please ensure the collective has been enabled in build.", __func__);
       return ncclInvalidUsage;
     }
+    addWorkBatchToPlan(comm, plan, channelId, ncclDevWorkTypeP2p, funcIdx, workOffset, p2pRound);
     // Add proxy ops.
     for (int dir=0; dir < nProxyOps; dir++) {
       // Partition steps across channels.

@@ -116,6 +116,8 @@ class AdmissionOrder:
         if c not in self.groups:
             return
         axis, members = self.groups[c]
+        if axis in ('cp','dp_only'):
+            return
         if not 0 <= row['rank'] < len(members):
             self.observe(dict(row,event='coverage_gap'))
             return

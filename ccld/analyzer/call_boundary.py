@@ -173,6 +173,8 @@ class LocalBoundary:
         if kind != "entered" or c not in groups:
             return
         axis, members = groups[c]
+        if axis in ('cp','dp_only'):
+            return
         rank = members[row["rank"]]
         if (rank, axis) not in self.groups:
             self.register(c, axis, members)

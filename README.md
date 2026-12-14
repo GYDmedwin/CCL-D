@@ -9,6 +9,17 @@ CPU analyzer pulls those records over the job network.
 
 [Paper](https://doi.org/10.1145/3774934.3786429) · [NCCL version](https://github.com/GYDmedwin/CCL-D/tree/main) · [Validation results](RESULTS.md)
 
+### Dense context parallelism
+
+The shared analyzer includes CP endpoint matching, live host-call evidence,
+and same-thread PP send dependencies. For the complete training driver,
+node relay and distributed observer, use the
+[HPDC Dense adapter](https://github.com/GYDmedwin/CCL-D/blob/hpdc/experiments/dense-hierarchy/README.md#context-parallel-training)
+at a revision whose backend lock points to this RCCL commit.
+Enabling RCCL telemetry alone does not install the training hooks.
+The native planner now checks signed dispatch IDs before updating the
+device index or appending a P2P batch. Rebuild RCCL to pick up this guard.
+
 ## Dense diagnosis with the shared RCCL backend
 
 [DP batch matching and limits](HIERARCHY.md#first-dp-bucket-in-a-coalesced-submission)

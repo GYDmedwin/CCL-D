@@ -59,6 +59,10 @@ class CallScope:
                     self.batch_ticket = finish
             except AttributeError:
                 pass  # The observer records unavailability, never implies activity.
+        self.cp_slot=None
+        if os.getenv('DENSE_CP_LONG_ONLY')=='1' and os.getenv('DENSE_CP_CALLS')=='1':
+            from ccld.analyzer.cp_admission import LongScope
+            self.cp_slot=LongScope(rank)
         self.fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         self.worker = threading.Thread(target=self.sample, daemon=True)
         self.worker.start()
@@ -71,6 +75,8 @@ class CallScope:
         self.wake.set()
         self.worker.join()
         os.close(self.fd)
+        if self.cp_slot:
+            print('scope-audit',self.rank,*self.cp_slot.counters,flush=True)
 
     def sample(self):
         sent = None
@@ -81,6 +87,7 @@ class CallScope:
             self.wake.clear()
             closing = self.stop.is_set()
             delay = self.interval
+            if self.cp_slot:self.cp_slot.poll()
             if self.poll_pp:
                 value = (ctypes.c_uint64 * 4)()
                 if self.poll_pp(value) and time.monotonic_ns() - value[3] >= 120_000_000:
