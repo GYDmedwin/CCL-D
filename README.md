@@ -9,6 +9,13 @@ CPU analyzer pulls those records over the job network.
 
 [Paper](https://doi.org/10.1145/3774934.3786429) · [NCCL version](https://github.com/GYDmedwin/CCL-D/tree/main) · [Validation results](RESULTS.md)
 
+### Online Dense diagnostics on RCCL
+
+The [opt-in GPT example](experiments/dense-online/README.md) tracks wait
+dependencies through TP, PP and DP. It includes a bounded pool of shadow
+events, adaptive progress reports and separate framework and RCCL fault
+checks. See the example for the 64-device GPT-70B results and limits.
+
 ### Dense context parallelism
 
 The shared analyzer includes CP endpoint matching, live host-call evidence,

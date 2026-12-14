@@ -1,3 +1,5 @@
+#include "ccld_witness.hpp"
+#include "ccld_cadence.hpp"
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -225,6 +227,7 @@ struct CcldState : public CcldCacheAligned {
     const char* protocol = nullptr;
     int channelLo = 0, channelHi = -1;
     unsigned activeGroups = 0;
+    ccld21::Watch watch;
     const CcldWaitChannel* ringWait = nullptr;
     ChannelSample* channels = nullptr;
     const CcldTreeWaitChannel* treeWait = nullptr;
@@ -318,6 +321,8 @@ struct CcldState : public CcldCacheAligned {
   FILE* output = nullptr;
   uint64_t commHash = 0;
   uint64_t pollUs = 200;
+  ccld21::Policy witness;
+  ccld19::Cadence cadence;
   uint64_t dumpNs = 1000000000ull, treeDumpNs = 1000000000ull;
   int rank = 0, nranks = 0, device = -1;
   bool useEvent = true;
@@ -636,9 +641,10 @@ static uint64_t ccldLoad(const uint64_t* value) {
   return __atomic_load_n(value, __ATOMIC_RELAXED);
 }
 
-static void ccldSample(CcldState* state, CcldState::Segment& segment, unsigned local, bool done) {
+static bool ccldSample(CcldState* state, CcldState::Segment& segment, unsigned local, bool done) {
   CcldState::Slot& slot = segment.slots[local];
   const CcldChannel* channels = segment.counts(local, false);
+  bool changed=false;
   uint64_t progress = 0;
   for (int channel = slot.channelLo; channel <= slot.channelHi; ++channel) {
     CcldState::ChannelSample& sample = slot.channels[channel];
@@ -648,6 +654,7 @@ static void ccldSample(CcldState* state, CcldState::Segment& segment, unsigned l
       send += ccldLoad(&counts.send);
       recv += ccldLoad(&counts.recv);
     }
+    changed |= (send != sample.lastSend || recv != sample.lastRecv);
     if (send != sample.lastSend) ++sample.changesSend;
     if (recv != sample.lastRecv) ++sample.changesRecv;
     sample.lastSend = send;
@@ -656,6 +663,7 @@ static void ccldSample(CcldState* state, CcldState::Segment& segment, unsigned l
   }
   if (!done && slot.firstProgressNs == 0 && progress != 0)
     slot.firstProgressNs = ccldNow();
+  return changed;
 }
 
 static size_t ccldEmitPart(CcldState* state, CcldState::Slot& slot, CcldLogType type,
@@ -817,10 +825,12 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
     ccldCancelFollowers(state,slot.followers);
   const bool done = slot.done.load(std::memory_order_acquire);
   const bool completionOnly = slot.root >= 0 || slot.mixedPlan;
-  if (!completionOnly) ccldSample(state, segment, local, done);
+  const bool moved = !completionOnly && ccldSample(state, segment, local, done);
   if (done) {
     const uint64_t endNs = slot.endNs.load(std::memory_order_relaxed);
     if (!completionOnly) {
+      if (state->witness.fresh && slot.ringWait && endNs>slot.startNs)
+        state->witness.learn(slot.watch,slot.startNs,endNs);
       ccldEmit(state, slot, true, endNs);
     } else if (state->abortFlag && __atomic_load_n(state->abortFlag, __ATOMIC_ACQUIRE)) {
       ccldDropped(state, slot.seq, "completion_only_aborted");
@@ -859,8 +869,12 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
       state->launchFence.complete(slot.completionEvent, state->spareLaunchEvent);
     slot.phase.store(0, std::memory_order_release);
     segment.available.retire(local);
-  } else if (!completionOnly && (finishing || (now >= slot.lastDumpNs &&
-             now - slot.lastDumpNs >= (slot.treeWait ? state->treeDumpNs : state->dumpNs)))) {
+  } else if (!completionOnly && ((state->witness.fresh && slot.ringWait && !slot.treeWait) ?
+            state->witness.due(slot.watch,now,slot.startNs,slot.lastDumpNs,moved,
+                               state->cadence.interval(state->dumpNs),finishing) :
+            (finishing || (now >= slot.lastDumpNs &&
+             now - slot.lastDumpNs >= (slot.treeWait ? state->treeDumpNs : state->cadence.interval(state->dumpNs)))))) {
+    if (!slot.treeWait) state->cadence.snapshot();
     ccldEmit(state, slot, false, ccldNow());
   }
 }
@@ -868,6 +882,7 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
 #include "ccld_pp_endpoint.inc"
 
 static void ccldPoll(CcldState* state, int& currentDevice, uint64_t now, bool finishing) {
+  state->cadence.refresh(now);
   ccldPpPoll(state, currentDevice, now, finishing);
   const unsigned visible = state->pool.segments();
   for (unsigned i = 0; i < visible; ++i) {
@@ -1421,6 +1436,11 @@ void ccldInit(struct ncclComm* comm) {
   state->clockedProbe = ccldEnvNumber("NCCL_CCLD_COMMON_PROBE", 0, 0, 1) == 1;
   state->coalesceProbeWake = !state->clockedProbe && ccldEnvNumber("NCCL_CCLD_COALESCE_WAKE", 0, 0, 1) == 1;
   state->dumpNs = ccldEnvNumber("NCCL_CCLD_DUMP_MS", 1000, 1, 60000) * 1000000ull;
+  if (ccldEnvNumber("CCLD_EVENT21",0,0,1))
+    state->witness.init(state->commHash, ccldEnvNumber("CCLD_BACKGROUND_MS",0,0,60000),
+                        ccldEnvNumber("CCLD_PROOF_MS",150,24,150),comm->nNodes>1,
+                        ccldEnvNumber("CCLD_DEADLINE_MS",1000,300,60000));
+  state->cadence.attach(state->commHash,state->nranks,unsigned(state->dumpNs/1000000));
   state->treeDumpNs = ccldEnvNumber("NCCL_CCLD_TREE_SNAPSHOT_MS", state->dumpNs / 1000000ull, 1, 60000) * 1000000ull;
   const char* completion = ncclGetEnv("NCCL_CCLD_COMPLETION");
   state->useEvent = completion == nullptr || strcmp(completion, "hostfunc") != 0;
@@ -1829,6 +1849,9 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
         plan->ccldSeq >= state->faultOp && plan->ccldSeq - state->faultOp < state->faultRepeats) {
       work->ccldFaultKind = static_cast<uint32_t>(state->faultKind);
       work->ccldFaultCycles = state->faultCycles;
+      fprintf(stderr,"TESTONLY_RCCL_INJECT comm=%016" PRIx64 " op=%" PRIu64 " rank=%d world=%d kind=%u cycles=%" PRIu64 " ns=%" PRIu64 "\n",
+              state->commHash,uint64_t(plan->ccldSeq),state->rank,state->nranks,unsigned(work->ccldFaultKind),
+              uint64_t(work->ccldFaultCycles),uint64_t(ccldNow()));
     }
 #endif
     auto* frame = static_cast<CcldFrame*>(segment.frame.host);
@@ -1842,6 +1865,7 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
       reinterpret_cast<const CcldTreeWaitChannel*>(waits) : nullptr;
   slot.activeGroups = ringCollective ? 1 : state->frameGroups;
   slot.ringWait = ringCollective && state->ringWaitEnabled ? waits : nullptr;
+  slot.watch = {};
   slot.firstProgressNs = 0;
   slot.count = start.count;
   slot.bytes = start.bytes;
@@ -1872,6 +1896,13 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   unsigned peak = state->peakFrames.load(std::memory_order_relaxed);
   while (peak <= previous && !state->peakFrames.compare_exchange_weak(
       peak, previous + 1, std::memory_order_release, std::memory_order_relaxed)) {}
+  // Reuse the existing depth counter, before the release to the probe worker.
+  if (state->witness.fresh && state->witness.remote && slot.ringWait) {
+    slot.watch.key.bytes=slot.bytes;
+    slot.watch.key.op=unsigned(plan->ccldFunc);
+    slot.watch.key.proto=unsigned(plan->ccldProtocol);
+    slot.watch.key.depth=std::min(previous,7u);
+  }
   slot.phase.store(2, std::memory_order_release);
   if (!completionOnly) {
     work->ccldChannels = segment.counts(claim.local, true);

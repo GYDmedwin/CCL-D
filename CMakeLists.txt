@@ -468,6 +468,8 @@ set(SRC_FILES
   src/include/ccld.h
   src/include/ccld_alloc.h
   src/include/ccld_budget.h
+  src/include/ccld_cadence.hpp
+  src/include/ccld_witness.hpp
   src/include/ccld_frame_pool.h
   src/include/ccld_log.h
   src/include/ccld_pending.h
