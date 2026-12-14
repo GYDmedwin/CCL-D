@@ -88,6 +88,14 @@ def main(model, run):
             groups.update(tp=mpu.get_tensor_model_parallel_group(),
                           dp=mpu.get_data_parallel_group(with_context_parallel=True),
                           pp=mpu.get_pipeline_model_parallel_group())
+            cp_size=int(os.getenv("DENSE_CP","1"))
+            if cp_size>1:
+                cp=mpu.get_context_parallel_group()
+                if dist.get_world_size(group=cp)!=cp_size:
+                    raise ValueError("CP registration disagrees with the model")
+                groups["cp"]=cp
+                if "dp_only" in ranked_groups(placement):
+                    groups["dp_only"]=mpu.get_data_parallel_group(with_context_parallel=False)
             for axis, group in groups.items():
                 members = dist.get_process_group_ranks(group)
                 membership[axis] = members
@@ -175,7 +183,7 @@ def main(model, run):
 
         @wraps(batch)
         def batch_p2p(ops):
-            if step < 0:
+            if step < 0 or any(x.group is not groups.get("pp") for x in ops):
                 return batch(ops)
             endpoints = []
             for operation in ops:

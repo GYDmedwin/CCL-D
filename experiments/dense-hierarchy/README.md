@@ -206,3 +206,60 @@ export NCCL_CCLD_GROW_HSA_MAPPING=1 NCCL_CCLD_QUEUE_SLOTS=1024
 This profile trades host memory for burst tolerance. Queue cells alone
 use about 2.12 MiB per communicator per process. A sustained backlog still
 requires a coverage warning. Never use a gap to diagnose a missing rank.
+
+## Context parallel training
+
+The 70B example runs a non-interleaved, single-threaded pipeline on 128
+ranks with eight ranks per host. Each stage has TP8, CP2 and DP2. The DP
+gradient communicator has four members because gradients also span CP.
+The implementation splits queries into mirrored sequence blocks, gathers
+BF16 keys and values, and uses reduce-scatter in the backward pass.
+Gradient buckets use FP32. It uses synthetic inputs and real AdamW updates.
+
+Use the launcher, private node scratch, rendezvous, matched libraries,
+and DP lifetime configuration described above. Set these values before
+the rank processes start. Run from the checkout root.
+
+```bash
+kit="$PWD/experiments/dense-hierarchy"
+export DENSE_TRAINER="$kit/train70_cp.py"
+export MODEL_WIDTH=8192 MODEL_HEADS=64 MODEL_LAYERS=80 MODEL_SEQ=1024 MICROBATCHES=4
+export DENSE_TP=8 DENSE_PP=4 DENSE_CP=2 DENSE_RING_DP=4 HPDC_PP_PLACEMENT=cross
+unset DENSE_DP_PLACEMENT
+export DENSE_DOMAIN_OWNERS=3 DENSE_RECOVERY_SPARE=1 DENSE_STARTUP_PAIRS=6
+export DENSE_ORDER_HINTS=1 DENSE_ALIGNED_DP_BUCKETS=1 DENSE_PP_DIRECTIONAL_PERIOD=1
+export DENSE_ADAPTIVE_WAIT=1 DENSE_ROLLING_BASELINE=1 DENSE_FRAME_RECOVERY=1
+export DENSE_DP_MULTI=1 DENSE_CALL_SCOPE=1 DENSE_DP_PRE_EVENT=1
+export DENSE_RELAY_VECTOR=1 DENSE_CP_CALLS=1 DENSE_CP_LONG_ONLY=1
+export SCHEDULE="4 14" EDGE_ARM=on DENSE_BIND_AUDIT=0
+```
+
+Use a new run directory for each launch. Have the controller create
+`diagnosis/`, `truth/` and `stats/` below it. Run
+`python3 "$kit/plans70_cp.py" "$run"` once on the controller.
+A basename starting with `fault` selects a six-step, seven-endpoint
+host-delay plan. Use `SCHEDULE="4 13"`, `EDGE_ARM=on` and
+`DENSE_BIND_AUDIT=1` for that plan. Other basenames select healthy runs.
+Keep the plan out of the observer. Use the same private per-run
+`CCLD_PULL_TOKEN` on all nodes.
+
+The rank launcher selects `fault_train70_cp.py` for this trainer and
+`control70_cp.py` for its Stock and Off controls. Set `DENSE_CP_CALLS=0`
+and use a fresh process group for either control. Other trainers retain
+the original entry point. Turn on `DENSE_RELAY_VECTOR` only with matching
+node and coordinator code. Each message preserves CP entry and terminal
+identity and order within a communicator. Node journals retain the raw
+snapshots.
+
+With `DENSE_CP_LONG_ONLY=1`, the public-call worker checks whether a CP
+call is still open after 25 ms. This controls publication cost. A root
+also requires fresh samples and the exact missing native endpoint.
+Use `source_decision` for primary alerts. A `cp_incident` can close
+without a diagnosis. A `pp_local_wait` retains the downstream waiter and
+references its CP predecessor without adding another root. The send
+dependency requires a verified native prefix, a matching next peer and
+ordinal, and the non-interleaved schedule on the same thread. Do not
+infer this relation from timestamps or membership alone.
+
+Run the host-only publication and dependency checks with
+`PYTHONPATH="$PWD:$kit" python3 "$kit/check_long_scope.py"`.

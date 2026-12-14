@@ -6,6 +6,15 @@ CPU observer reads compact summaries and verifies the training or
 communication boundary using targeted runtime queries. Both paths use the
 same registration, notice protocol, and scorer across NCCL and RCCL.
 
+### Context parallelism in Dense training
+
+The [Dense adapter](experiments/dense-hierarchy/README.md#context-parallel-training)
+now tracks CP endpoints, batches node reports, and distinguishes a live
+upstream CP admission from dependent PP sends. The 70B example uses
+Megatron-Core, sharded queries, gathered keys and values, and gradient
+reduce-scatter. Use the RCCL revision in
+[the backend lock](backends/versions.json) with the matching handoff library.
+
 ### Hierarchical Dense attribution
 
 Use the [domain-owner design and operating contract](HIERARCHY.md) for

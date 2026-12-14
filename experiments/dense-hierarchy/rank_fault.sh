@@ -4,6 +4,13 @@ umask 077
 run=$1
 kit=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 model=${DENSE_TRAINER:-"$kit/train_wide.py"}
+driver="$kit/fault_train.py"
+if [[ ${model##*/} == train70_cp.py ]]; then
+    case "$EDGE_ARM" in
+        stock|off) driver="$kit/control70_cp.py" ;;
+        *)         driver="$kit/fault_train70_cp.py" ;;
+    esac
+fi
 save="$run/diagnosis"
 rank=$SLURM_PROCID local_rank=$SLURM_LOCALID node=$SLURM_NODEID
 export RANK=$rank LOCAL_RANK=$local_rank WORLD_SIZE=$SLURM_NTASKS
@@ -48,7 +55,7 @@ if [[ "$EDGE_ARM" == stock || "$EDGE_ARM" == off ]];then
     export DENSE_DP_PRE_EVENT=0 DENSE_CALL_SCOPE=0 NCCL_CCLD_ENABLE=0
     preload=$HPDC_RCCL
     if [[ "$EDGE_ARM" == stock ]];then preload=;unset NCCL_CCLD_ENABLE;fi
-    printf '%s\n' "$SCHEDULE" | taskset -c "$trainer_cpus" env LD_PRELOAD="$preload" "$FR_PYTHON" -Bu "$kit/fault_train.py" "$model" "$run"
+    printf '%s\n' "$SCHEDULE" | taskset -c "$trainer_cpus" env LD_PRELOAD="$preload" "$FR_PYTHON" -Bu "$driver" "$model" "$run"
     exit 0
 fi
 export CCLD_HANDOFF_ADMISSION="${CCLD_HANDOFF_ADMISSION:-1}"
@@ -89,7 +96,7 @@ if [[ "$EDGE_ARM" == raw ]]; then
 fi
 printf '%s\n' "$SCHEDULE" | taskset -c "$trainer_cpus" env \
     PYTHONPATH="${adapter}$PYTHONPATH" LD_PRELOAD="$libs" \
-    "$FR_PYTHON" -Bu "$kit/fault_train.py" "$model" "$run"
+    "$FR_PYTHON" -Bu "$driver" "$model" "$run"
 touch "$scratch/done-$local_rank"
 if [[ "$local_rank" == 0 ]]; then
     for ((i=0;i<190;i++)); do

@@ -14,7 +14,18 @@ class RankEvidence:
     def notice(self, item, now):
         if item.get('scope') != 'host_pre_enqueue_late' or item.get('presentation') == 'downstream':
             return
-        if item['event'] == 'pp_root':
+        if item['event']=='boundary_evidence' and item.get('axis')=='cp':
+            rank=item['rank']
+            endpoints=item.get('endpoint',())
+            if item.get('cp_operation')=='SendRecv' and len(endpoints)==2 and rank in endpoints:
+                src,dst=endpoints
+                direction,other=('send',dst) if rank==src else ('recv',src)
+                endpoint=(item['comm_hash'],direction,other,item['op_count'])
+            elif item.get('cp_operation')=='AllGather':
+                endpoint=(item['comm_hash'],item['op_count'])
+            else:
+                return
+        elif item['event'] == 'pp_root':
             rank = item['source_rank']
             endpoint = (item['comm'], item['direction'], item['peer'], item['ordinal'])
         elif item['event'] == 'classification' and len(item.get('ranks', [])) == 1:

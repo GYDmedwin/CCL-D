@@ -11,6 +11,7 @@ from pathlib import Path
 from ccld.analyzer.call_boundary import LocalBoundary
 from ccld.analyzer.frame_coverage import located
 
+from ccld.analyzer.cp_admission import ScopeSampler
 from placement import armed_placement, ranked_groups, tag
 
 
@@ -41,6 +42,10 @@ class TpFeed:
         # O(local DP groups + local members). Only the closing watermark
         # and per-member serials survive a successful join.
         self.pending_close = {}
+        self.cp_sampler = None
+        if os.getenv("DENSE_CP_CALLS") == "1" and int(os.getenv('DENSE_CP','1'))>1:
+            self.cp_sampler = ScopeSampler(Path(os.environ['NCCL_CCLD_NODE_SOCKET']).parent,
+                                           int(os.environ['SLURM_NODEID']))
         self.boundary = None
         if os.getenv("DENSE_CALL_SCOPE")=="1":
             self.boundary=LocalBoundary(Path(os.environ['NCCL_CCLD_NODE_SOCKET']).parent/'calls.jsonl',
@@ -180,5 +185,35 @@ class TpFeed:
             for name, count in self.boundary.stats.items():
                 self.stats[name] = count
             self.stats['dp_inputs_unresolved'] = len(self.boundary.fences)
+        if self.cp_sampler:
+            outgoing.extend(self.cp_sampler.poll(now))
+        if self.cp_sampler and self.schedule and os.getenv('DENSE_RELAY_VECTOR')=='1':
+            outgoing = self.cp_pack(outgoing)
         self.stats["forwarded"] += len(outgoing)
         return outgoing
+
+    def cp_pack(self, rows):
+        # Same sequence per communicator. Markers, failures, P2P and metadata
+        # travel verbatim. No CP terminal is inferred from a later operation.
+        segments, out = {}, []
+        for row in rows:
+            c, e = row.get('comm_hash'), row['event']
+            if (e in ('entered','complete','snapshot') and
+                    row.get('op') in ('AllGather','ReduceScatter') and
+                    self.schedule.groups.get(c,('',))[0]=='cp' and
+                    not row.get('native_p2p') and 'ring_channels' not in row):
+                if e=='snapshot':
+                    # ContextTracker consumes only entries and terminals.
+                    self.stats['cp_snapshot_local']+=1
+                    continue
+                vec=segments.get(c)
+                if vec is None or len(vec)>=256:
+                    vec=segments[c]=[]
+                    out.append(dict(event='cp_vector',comm_hash=c,items=vec))
+                vec.append([e,row['op'],row['rank'],row['world_size'],row['op_count'],
+                            row.get('count'),row.get('datatype'),row['mono_ns']])
+                self.stats['cp_vector_'+e]+=1
+            else:
+                if c:segments.pop(c,None)
+                out.append(row)
+        return out

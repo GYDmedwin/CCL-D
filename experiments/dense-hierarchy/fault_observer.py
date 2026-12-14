@@ -16,6 +16,7 @@ from ccld.tools.pathvector.pp_evidence import Evidence, confirmed_waiters
 from placement import armed_placement, ranked_groups, tag
 from tp_feed import TpFeed
 from ccld.analyzer.adaptive_wait import WaitProfiles, MS
+from ccld.analyzer.context_parallel import ContextTracker
 
 
 WAIT_NS = 500_000_000
@@ -116,6 +117,7 @@ class Observer:
         if self.verify_admission:
             self.p2p.admit_missing = self.confirmed_pp
         self.unmapped = defaultdict(list)
+        self.cp = ContextTracker(self.notices.append,limit=cap)
 
     def begin_cut(self, now, enabled):
         self.p2p.timing = self.timing if enabled else None
@@ -236,6 +238,12 @@ class Observer:
                 self.latest[comm, group[1][row["rank"]]] = max(
                     self.latest[comm, group[1][row["rank"]]], row["op_count"])
             return
+        c=row.get("comm_hash")
+        axis,members=self.groups.get(c,(None,()))
+        if axis in ("cp","dp_only"):
+            if (axis=="cp" and not (row.get("op")=="AllReduce" and row.get("op_count")==self.first_op.get(c))):
+                self.cp.ingest(row,now,members)
+            return
         if row.get("native_p2p"):
             comm = row["comm_hash"]
             group = self.groups.get(comm)
@@ -267,6 +275,10 @@ class Observer:
             if existing != marker:
                 raise ValueError("conflicting calibration collective")
             self.first_op.setdefault(comm, op)
+            if marker[0] == "cp":
+                for endpoint in self.unmapped.pop(comm,()):
+                    self.cp.ingest(endpoint,now,marker[1])
+                return
             if marker[0] == "pp":
                 # All lanes must belong to the same sequence of TP groups.
                 self.p2p.families[comm] = ",".join(str(self.tp_owners[x]) for x in marker[1])

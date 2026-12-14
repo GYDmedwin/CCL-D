@@ -71,6 +71,10 @@ class Receiver:
                 for line in stream:
                     if line == b"A\n":
                         self.rows.put((node, "alive", None))
+                    elif line[:1]==b"V":
+                        if len(line)>16*1024*1024:raise ValueError("oversized relay frame")
+                        native,phase=json.loads(line[1:])
+                        self.rows.put((node,"vector",(native,phase,time.monotonic_ns())))
                     elif line == b"S\n":
                         peer.settimeout(5)
                         low,high=measure()
@@ -110,16 +114,27 @@ def send(run, stop, node):
                 a=time.monotonic_ns()
                 peer.sendall(("%d %d\n"%(a,time.monotonic_ns())).encode())
         respond()
+        next_beat=0
         while True:
             closing = stop.exists()
-            for kind, journal in streams:
-                if kind == b"N":
-                    batch = b"".join(kind + json.dumps(row, separators=(",", ":")).encode() + b"\n"
-                                     for row in fold.update(journal.raw()))
-                else:
-                    batch = b"".join(kind + line for line in journal.raw())
-                if batch:
-                    peer.sendall(batch)
+            if os.getenv('DENSE_RELAY_VECTOR')=='1':
+                native=fold.update(streams[0][1].raw())
+                phase=list(streams[1][1].raw())
+                if native or phase or time.monotonic_ns()>=next_beat or closing:
+                    # One ordered, complete cut per node read, no per-row queue locks.
+                    msg=b'V['+json.dumps(native,separators=(',',':')).encode()+b',['+b','.join(x.rstrip() for x in phase)+b']]\n'
+                    peer.sendall(msg)
+                    next_beat=time.monotonic_ns()+30_000_000
+            else:
+                for kind, journal in streams:
+                    if kind == b"N":
+                        batch = b"".join(kind + json.dumps(row, separators=(",", ":")).encode() + b"\n"
+                                         for row in fold.update(journal.raw()))
+                    else:
+                        batch = b"".join(kind + line for line in journal.raw())
+                    if batch:
+                        peer.sendall(batch)
+                if not closing:peer.sendall(b"A\n")
             if closing:
                 peer.sendall(b"S\n")
                 respond()
@@ -127,7 +142,6 @@ def send(run, stop, node):
                     raise RuntimeError("observer did not acknowledge the final batch")
                 print(json.dumps(fold.stats), flush=True)
                 return
-            peer.sendall(b"A\n")
             time.sleep(.005 if fold.boundary else .02)
 
 

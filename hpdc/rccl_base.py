@@ -20,6 +20,8 @@ COMMON = tuple(
             "wait_history", "elastic", "capacity", "calibrate", "admission_order", "dense_batch",
             "online_ring_wait", "hierarchy", "call_boundary", "stream_chain", "owner_pool", "rank_evidence",
             "joint", "joint_live", "dp_phase", "dp_prefix", "dp_proof", "adaptive_wait", "frame_coverage",
+            "communicator_bindings", "context_parallel", "cp_admission", "cp_path",
+            "dense_lifecycle", "pipeline_tail",
         )),
         ("tools", (
             "decode_async_wait", "decode_ccld_binary", "pipeline_trace", "wait_memory",
@@ -34,7 +36,8 @@ COMMON = tuple(
         )),
     )
     for module in modules
-) + ("ccld/analyzer/dense_batch.cc", "experiments/dense-hierarchy/call_scope.py")
+) + ("ccld/analyzer/dense_batch.cc", "experiments/dense-hierarchy/call_scope.py",
+     "experiments/dense-hierarchy/placement.py")
 NATIVE = (
     "CMakeLists.txt", "src/misc/ccld.cc", "src/enqueue.cc",
     "src/include/ccld_launch_fence.h", "src/include/ccld_pending.h",

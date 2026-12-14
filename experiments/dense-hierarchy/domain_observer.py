@@ -14,7 +14,11 @@ from ccld.analyzer.frame_coverage import Rejoin, HARD
 from ccld.analyzer.admission_order import OrderCheck
 from ccld.analyzer.call_boundary import BoundaryJoin
 from ccld.analyzer.stream_chain import StreamChain
-from ccld.analyzer.rank_evidence import RankEvidence, RankView
+from ccld.analyzer.rank_evidence import RankEvidence
+from ccld.analyzer.cp_path import ForwardDependencies
+from ccld.analyzer.cp_admission import ContextAdmissions
+from ccld.analyzer.communicator_bindings import CommunicatorBindings
+from ccld.analyzer.dense_lifecycle import OperationView, CompletedWait
 from ccld.analyzer.hierarchy import HierarchicalAnalysis, PhaseDelta
 from ccld.analyzer.cross_domain import CrossDomainWaits
 from ccld.analyzer.wait_history import WaitHistory, TRANSPARENT
@@ -33,6 +37,7 @@ class PassiveRegion(Observer):
             os.sched_setaffinity(0, {cpu})
             print("OWNER_CPU", index, min(os.sched_getaffinity(0)), flush=True)
         self.index, self.size = index, size
+        self.track_cp=int(os.getenv("DENSE_CP","1"))>1
         self.init_state()
         self.p2p.phases = PhaseDelta()
         self.p2p.retire_terminal = True
@@ -60,6 +65,10 @@ class PassiveRegion(Observer):
         for c, (axis, members, op) in additions.items():
             self.groups[c] = axis, members
             self.first_op[c] = op
+            if axis=='pp':
+                self.p2p.families[c]=','.join(str(self.tp_owners[r])for r in members)
+                for pending in self.unmapped.pop(c,()):
+                    self.ingest(pending,now)
         for channel, row in batch:
             c = row['key'][0] if channel == 'phase' else row['comm_hash']
             if int(c, 16) % self.size != self.index:
@@ -68,7 +77,18 @@ class PassiveRegion(Observer):
                 self.probe(row, now)
                 self.events['probe'] += 1
                 continue
+            if row['event']=='cp_vector':
+                if c not in self.groups or self.groups[c][0]!='cp':raise ValueError("unknown CP vector")
+                members=self.groups[c][1]
+                for e,op,i,size,n,count,dt,ts in row['items']:
+                    self.cp.ingest(dict(comm_hash=c,event=e,op=op,rank=i,world_size=size,op_count=n,
+                                        count=count,datatype=dt,mono_ns=ts),now,members)
+                self.events['cp_native']+=len(row['items'])
+                continue
             self.events[row['event']] += 1
+            if c in self.groups and self.groups[c][0] in ('cp','dp_only'):
+                self.ingest(row,now)
+                continue
             if row["event"] == "frame_loss":
                 # Drop only open work for this domain. Do not let a missing
                 # terminal grow into a late-admission diagnosis on a later cut.
@@ -116,6 +136,8 @@ class PassiveRegion(Observer):
                     else:
                         self.pulses.append(row)
             self.ingest(row, now)
+        if self.cp.active:
+            self.cp.poll(now,enabled)
         self.absent = {}
         self.learn_cut(enabled)
         self.items = []
@@ -232,11 +254,27 @@ class PassiveRegion(Observer):
                 else:
                     self.events[f"pp_review_{root['review_ns']//MS}ms"] += 1
                     roots.append(root)
-        results = dict(live=self.live, roots=roots, verified=verified, intervals=intervals, items=self.items + self.notices,
+        results = dict(cp=dict(self.cp.stats,active=len(self.cp.active),waiting_batches=len(self.cp.waits)),
+                       live=self.live, roots=roots, verified=verified, intervals=intervals, items=self.items + self.notices,
                        pulses=self.pulses[:] if self.enabled else [], events=self.events,
                        completed={}, first=None, active=len(self.operations), gaps=len(self.links.gapped),
                        peak=self.peak, evictions=self.p2p.evicted_open, waits=self.links.n_edges,
                        unmapped={c:len(v) for c,v in self.unmapped.items() if v})
+        if self.track_cp:
+            results['cp_open']=[(k,tuple(x for x in v['want'] if x not in v['seen']))
+                                for k,v in self.cp.active.items() if not v['matched'] and not v['done']]
+            results['cp_reviewed']=[(k,v['sent'][0],v['signature']) for k,v in self.cp.active.items()
+                                    if v['sent'] and not v['sent'][1] and not v['done'] and not v['matched']]
+            results['pp_receives']=[k for k,v in self.p2p.open.items()
+                if len(v.matched)==1 and k[2] in v.matched and not v.uncertain and not v.terminal
+                and k[0] not in self.p2p.gapped]
+            results['tp_open']=[dict(key=k,entries=tuple(op.entered),ranks=list(set(op.members)-op.entered))
+                for k,op in self.operations.items() if op.axis=='tp' and not op.completed
+                and len(op.entered)+1==len(op.members) and len(set(op.signatures.values()))==1
+                and k[0] not in self.links.gapped]
+            results['pp_open']=[w for v in self.p2p.open.values()
+                                if v.reported and not v.uncertain and not v.terminal and len(v.matched)==1
+                                for w in v.matched.values() if w[0] not in self.p2p.gapped]
         self.notices.clear()
         if self.enabled:
             self.pulses.clear()
@@ -246,12 +284,13 @@ class PassiveRegion(Observer):
 class PassiveCoordinator(HierarchicalAnalysis):
     def __init__(self, observer, emit, workers):
         self.observer, self.output, self.n_roots = observer, emit, 0
-        self.joint=LiveJoint(str(time.monotonic_ns()), observer.groups, emit, dp_phase=True)
+        self.joint=LiveJoint(str(time.monotonic_ns()), observer.groups, self.decision, dp_phase=True)
         self.sealed=defaultdict(set)
         self.primed = set()
         self.registry_rows = {}
         self.initialized = False
         self.buffer = []
+        self.invalid_bindings=set()
         self.nworkers = workers
         self.order = OrderCheck()
         self.prefix = self.joint.prefix
@@ -260,15 +299,22 @@ class PassiveCoordinator(HierarchicalAnalysis):
         self.boundary = BoundaryJoin()
         self.chain = StreamChain()
         self.rank_evidence = RankEvidence(self.publish)
-        self.view = RankView(self.publish_view, aligned_dp=os.environ.get('DENSE_ALIGNED_DP_BUCKETS') == '1')
+        self.bindings=CommunicatorBindings(observer.primes,capacity=max(16384,16*int(os.environ["WORLD_SIZE"]))) if int(os.getenv("DENSE_CP","1"))>1 else None
+        self.forward = ForwardDependencies(observer.groups,emit) if int(os.getenv("DENSE_CP","1"))>1 else None
+        self.cp_admission = (ContextAdmissions(observer.groups,self.bindings,self.node_clocks,self.publish,
+                                               max(4096,16*int(os.environ['WORLD_SIZE'])))
+                             if self.bindings else None)
+        self.history_view = CompletedWait(observer.groups, self.node_clocks, emit)
+        self.view = OperationView(self.publish_view,emit,aligned_dp=os.environ.get('DENSE_ALIGNED_DP_BUCKETS') == '1')
 
     def pause_frame(self, row, now):
         c = row["comm_hash"]
         # Cross-domain edges can point into this communicator from another
         # owner. Retire working joins on a loss, retain the published audit.
         self.chain.invalidate(c)
+        self.history_view.invalidate(c)
         self.rank_evidence.poll(now, {c})
-        self.view.poll(now, {c})
+        self.view.invalidate(c,now)
         joint = self.joint
         self.prefix.pause(c)
         joint.windows.pop(c, None)
@@ -290,8 +336,39 @@ class PassiveCoordinator(HierarchicalAnalysis):
                          op_count=row["op_count"], reason=row["reason"], roots=[], observed_ns=now))
 
     def accept(self, now, rows, complete):
+        self.profile=[]
+        trace=os.getenv('DENSE_BIND_AUDIT')=='1' and os.getenv('DENSE_RELAY_VECTOR')=='1'
+        if trace:
+            for channel,item in rows:
+                if channel!='native': continue
+                if item['event']=='call_boundary' and item.get('active'):
+                    k=item['key']
+                    if item['sampled_ns']-item['started_ns']>=150_000_000:
+                        print('CALL',now,*k,item['sampled_ns'],item['started_ns'],flush=True)
+                if item['event']=='cp_call_sample' and item.get('call'):
+                    a=item['call']
+                    if item['sampled']-a['start']>=150_000_000:
+                        print('CP_CALL',now,a['global_rank'],a['ordinal'],item['sampled'],a['start'],flush=True)
         obs = self.observer
-        additions = {}
+        additions = self.bindings.feed(rows) if self.bindings else {}
+        if self.bindings:
+            lost=self.bindings.invalid-self.invalid_bindings
+            rows=rows+[('native',dict(event='coverage_gap',comm_hash=c,op_count=0,reason='publisher_identity_conflict')) for c in lost]
+            self.invalid_bindings.update(lost)
+        calibrated={r['comm_hash'] for ch,r in rows if ch=='native' and r.get('event')=='entered'
+                    and r.get('op')=='AllReduce' and r.get('datatype')=='ncclFloat32' and r.get('count') in obs.primes}
+        for c,(axis,members,first) in list(additions.items()):
+            if c in calibrated:
+                del additions[c]
+                continue
+            if c in obs.groups:
+                if obs.groups[c]!=(axis,members):
+                    raise ValueError('publisher identity disagrees with communicator calibration')
+                del additions[c]
+                continue
+            obs.groups[c]=axis,members
+            obs.first_op[c]=first
+            self.registry_rows[c]=dict(axis=axis,ranks=members,period=1)
         for channel, row in rows:
             if channel != 'native' or row.get('event') != 'entered':
                 continue
@@ -321,8 +398,35 @@ class PassiveCoordinator(HierarchicalAnalysis):
                 self.initialized = True
             else:
                 self.pipeline.registry = Registry(layout)
+        if self.cp_admission and self.cp_admission.enabled:
+            self.cp_admission.bind(additions)
         batches = [[] for _ in range(self.workers)]
         for channel, row in self.buffer + rows:
+            if channel=='native' and row['event']=='cp_vector':
+                c=row['comm_hash']
+                origin=row.get('_origin',0)
+                if obs.groups.get(c,('',))[0]!='cp' or not (1<=len(row['items'])<=256):
+                    raise ValueError('CP vector lacks calibration')
+                members=obs.groups[c][1]
+                for e,op,i,size,n,count,dt,ts in row['items']:
+                    if (e not in ('entered','complete') or op not in ('AllGather','ReduceScatter')
+                        or size!=len(members) or type(i)!=int or not 0<=i<size or members[i]//8!=origin):
+                        raise ValueError('invalid CP vector')
+                    if e=='entered':
+                        entry=dict(comm_hash=c,event=e,rank=i,op_count=n,mono_ns=ts,_origin=origin)
+                        if self.cp_admission and self.cp_admission.enabled:self.cp_admission.native(entry)
+                        if self.rank_evidence.pending:self.rank_evidence.entry(entry,members)
+                batches[self.owner(c)].append((channel,row))
+                continue
+            if channel=='native' and self.cp_admission:
+                if row['event']=='cp_call_sample':
+                    if self.cp_admission.enabled:
+                        self.cp_admission.sample(row)
+                    continue
+                if self.cp_admission.enabled:
+                    self.cp_admission.native(row)
+            if channel=='native' and self.forward and self.forward.ingest(row):
+                continue
             if self.rejoin:
                 guard = self.rejoin
                 if channel == "phase":
@@ -374,6 +478,8 @@ class PassiveCoordinator(HierarchicalAnalysis):
                     self.joint.publish(dict(row,event='coverage_gap'))
                 if row['event']=='comm_end':
                     self.sealed[row['comm_hash']].add(row['rank'])
+                if row['event'] in ('work_link','linked_terminal','entered','complete'):
+                    self.history_view.observe(row)
                 if self.chain.ingest(row,now):
                     continue
                 if row['event'] == 'call_boundary':
@@ -386,6 +492,8 @@ class PassiveCoordinator(HierarchicalAnalysis):
                 c = row['comm_hash']
                 if row['event'] == 'entered' and c in obs.groups:
                     self.rank_evidence.entry(row, obs.groups[c][1])
+                if row['event'] in ('entered','complete') and c in obs.groups and obs.groups[c][0]=='dp' and row['op_count']>obs.first_op[c]:
+                    self.view.native(row,now)
                 if row['event'] == 'complete' and c in obs.groups and obs.groups[c][0]=='dp':
                     if row['op_count'] > obs.first_op[c]:
                         self.primed.add(obs.groups[c][1][row['rank']])
@@ -408,18 +516,38 @@ class PassiveCoordinator(HierarchicalAnalysis):
             batches[self.owner(c)].append((channel, row))
         self.buffer.clear()
         self.stats['partial_cuts'] += int(not complete)
+        routed=time.monotonic_ns()
         parts = self.pool.exchange([(now, complete, additions, b, self.primed) for b in batches])
+        prepared=time.monotonic_ns()
         commands, evidence = self.decisions(now, complete, parts)
+        decided=time.monotonic_ns()
         self.last = self.pool.exchange(commands)
+        proved=time.monotonic_ns()
+        self.profile=[(routed-now)//1000,(prepared-routed)//1000,(decided-prepared)//1000,(proved-decided)//1000]
         self.epoch += 1
         self.last_ns = now
+        if complete and self.forward:
+            self.forward.review(self.last,now)
+        if self.cp_admission:
+            self.cp_admission.review(self.last,time.monotonic_ns(),complete,self.forward.deferred)
         self.commit(now, complete, self.last, evidence)
         if complete:
+            if trace and self.boundary.pending:
+                for k,(first,last,at,began) in self.boundary.pending.items():
+                    if last-began<150*MS:continue
+                    r,ser,a,c,d,peer,n,count=k
+                    e=self.pipeline.evidence
+                    pend=e.pending.get((c,n))
+                    roots=sum(1 for u,root in self.pipeline.roots.items() if root['source_rank']==r and root['comm']==c and root['ordinal']==n)
+                    print('CHECK',now,r,a,n,(last-first)//MS,(now-at)//MS,getattr(pend,'rank',-1),int((c,n) in e.pending_deadlines),roots,flush=True)
             self.boundary.resolve(self.pipeline, now, self.publish)
             self.chain.resolve(self.last,self.pipeline.gapped,now,self.publish,
                                lambda key:key in self.pipeline.roots and key not in self.pipeline.evidence.root_deadlines)
             self.rank_evidence.poll(now, self.pipeline.gapped)
-            self.view.poll(now, self.pipeline.gapped)
+            active = {tuple(v['key']):tuple(v['ranks']) for part in self.last for v in part.get('live',())
+                      if v['axis']=='dp' and v['scope']=='host_pre_enqueue_late'} if self.view.pending else {}
+            self.view.poll(now, self.pipeline.gapped,active=active)
+            self.history_view.finish(now,self.pipeline.gapped)
             for comm,members in list(self.sealed.items()):
                 if comm in obs.groups and len(members)==len(obs.groups[comm][1]):
                     self.prefix.seal(comm, self.pipeline.gapped)
@@ -442,6 +570,11 @@ class PassiveCoordinator(HierarchicalAnalysis):
                 self.output(dict(event="coverage_restored", category="telemetry_status", comm_hash=c,
                                  through=high, first_eligible=high+1, roots=[], observed_ns=now))
 
+    def decision(self,row):
+        self.view.primary(row,row.get('observed_ns',getattr(self,'last_ns',0)))
+        self.history_view.note(row)
+        self.output(row)
+
     def publish_view(self, row):
         row = dict(self.order.resolve(row, self.pipeline.gapped),advisory=True)
         self.output(dict(row, cut_ns=row['observed_ns'], observed_ns=time.monotonic_ns()))
@@ -453,8 +586,12 @@ class PassiveCoordinator(HierarchicalAnalysis):
             if row.get("category") not in ("coverage_gap","telemetry_status"):
                 return
         if row.get('kind') == 'pp_peer_late':
-            self.n_roots += 1
+            self.n_roots += int(not row.get('cp_predecessor'))
             row['event'] = 'pp_root'
+            if row.get('cp_predecessor'):
+                row['local_roots'], row['roots'] = row['roots'], []
+                row['event'] = 'pp_local_wait'
+                row['advisory'] = True
         row.setdefault('event', row.get('kind'))
         row.setdefault('comm', row.get('comm_hash'))
         row.setdefault('op', row.get('op_count'))
@@ -464,9 +601,11 @@ class PassiveCoordinator(HierarchicalAnalysis):
         if 'observed_ns' in row:
             row['cut_ns'] = row['observed_ns']
         row['observed_ns'] = time.monotonic_ns()
-        if row['event'] in ('pp_root','classification'):
+        if row['event'] in ('pp_root','classification') or (
+                row['event']=='boundary_evidence' and row.get('axis')=='cp'):
             self.rank_evidence.notice(row, self.last_ns)
-        self.chain.note(row,self.last_ns)
+        if row.get('axis')!='cp':
+            self.chain.note(row,self.last_ns)
         self.view.accept(row, self.observer.first_op, self.last_ns)
         self.joint.publish(row)
         if row['event']=='boundary_evidence':
@@ -541,13 +680,23 @@ async def run(obs):
                 previous = now
                 rows = [('native', r) for r in local.read()]
                 rows.extend(('phase', r) for r in obs.phase.read())
-                while True:
+                gotlocal=time.monotonic_ns()
+                for _ in range(obs.remote.rows.qsize()):
                     try:
                         node, kind, row = obs.remote.rows.get_nowait()
                     except Empty:
                         break
                     obs.remote_counts[kind] += 1
-                    if kind in ('native','phase'):
+                    if kind=='vector':
+                        native,phase,received=row
+                        obs.remote_counts['native']+=len(native)
+                        obs.remote_counts['phase']+=len(phase)
+                        obs.remote_alive_ns[node]=min(received,now)
+                        for k,records in (('native',native),('phase',phase)):
+                            for item in records:
+                                item['_origin']=node
+                                rows.append((k,item))
+                    elif kind in ('native','phase'):
                         row['_origin'] = node
                         buffered[node].append((kind, row))
                     elif kind in ('alive','sealed'):
@@ -559,6 +708,7 @@ async def run(obs):
                         raise RuntimeError(row)
                 complete = all(n in obs.remote_done or now-obs.remote_alive_ns.get(n,0)<300_000_000
                                for n in range(1,obs.nodes))
+                drained=time.monotonic_ns()
                 live = h.initialized
                 if h.nworkers == 1:
                     # The inline classifier owns its own event loop. Keep it off
@@ -567,13 +717,16 @@ async def run(obs):
                 else:
                     h.accept(now, rows, complete)
                 if live:
-                    samples.append((time.monotonic_ns()-now, len(rows)))
+                    elapsed=time.monotonic_ns()-now
+                    if elapsed>80000000:
+                        print("LONG_CUT",now,len(rows),obs.remote.rows.qsize(),(gotlocal-now)//1000,(drained-gotlocal)//1000,*h.profile,elapsed//1000,flush=True)
+                    samples.append((elapsed, len(rows)))
                 if local.drained() and len(obs.remote_done)==obs.nodes-1:
                     settled = settled or now
                     if now-settled > 300_000_000:
                         break
                 await asyncio.sleep(.03)
-            if not h.initialized or len(obs.groups) != len(obs.primes) or buffered:
+            if not h.initialized or not set(obs.primes.values()).issubset(obs.groups.values()) or buffered:
                 raise ValueError('incomplete registration or stream drain')
             h.rank_evidence.poll(now, h.pipeline.gapped, drain=True)
             h.view.poll(now, h.pipeline.gapped, final=True)
@@ -582,6 +735,15 @@ async def run(obs):
                           evicted_open=h.stats['open_evictions'], held=h.phases.held)
             if h.rejoin:
                 result["recovery"] = dict(h.rejoin.stats, unresolved=len(h.rejoin.pending))
+            if h.bindings:
+                result['cp_admission']=dict(h.cp_admission.stats,outstanding=len(h.cp_admission.incidents),
+                                            unbound=h.cp_admission.waiting,pp_pending=len(h.cp_admission.pp_pending))
+                result['communicator_bindings']=dict(h.bindings.stats,invalid=len(h.bindings.invalid))
+            result['cp'] = dict(sum((Counter(part.get('cp',{})) for part in h.last),Counter()))
+            if h.forward:
+                result['cp_dependencies']=dict(h.forward.stats,outstanding=len(h.forward.held),calls=len(h.forward.calls))
+            result['dp_advisory'] = dict(h.view.stats)
+            result['wait_history'] = dict(h.history_view.stats,pending=len(h.history_view.buckets))
             result['dp_owner'] = {k:sum(part['events'].get(k, 0) for part in h.last)
                                   for k in ('input_fence','dp_at_owner','dp_before_any_completion',
                                             'dp_before_member_completion','dp_owner_miss')}
@@ -597,6 +759,9 @@ async def run(obs):
                         p99_loop_us=samples[int(len(samples)*.99)][0]//1000,
                         max_loop_us=samples[-1][0]//1000, peak_rows=max(r for t,r in samples),
                         over_30ms=sum(t>30_000_000 for t,r in samples)))
+            for c, group in groups.items():
+                if group['axis']=='dp':
+                    group['semantic_axis']='dp_cp' if int(os.getenv('DENSE_CP','1'))>1 else 'dp'
             for name, data in [('p2p-registry',result), ('relay',relay), ('groups',groups),
                                ('hierarchy',h.hierarchy_stats())]:
                 (out / (name+'.json')).write_text(json.dumps(data, indent=2)+'\n')

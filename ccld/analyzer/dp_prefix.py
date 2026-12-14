@@ -418,6 +418,8 @@ class DpPrefix:
             peer=members[1 - sender],
             basis='ready_zero_send_peer_wait' if zero else 'ready_direction_confirmed',
             ready_after_ns=ready,
+            service_floor_ns=int(service),
+            post_ready_min_ns=int(max(200*MS,service)+error),
             confirmation_intervals_ns=[earlier[1], proof],
             clock_error_ns=error,
             observed_ns=self.clock(),

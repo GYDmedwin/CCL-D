@@ -1,29 +1,40 @@
-"""Non-interleaved Dense layout with adjacent TP lanes and selectable PP or DP outer axis."""
+"""Registered Dense layout. Keep 3D marker IDs stable for CP=1."""
 import os
 
+
+def layout(world, tp, pp, cp=1, inter=False):
+    if min(tp, pp)<2 or cp<1 or world<tp*pp*cp or world%(tp*pp*cp):
+        raise ValueError('invalid Dense registration geometry')
+    dp=world//(tp*pp*cp)
+    if cp==1 and dp<2:
+        raise ValueError('invalid Dense registration geometry')
+    def rank(t,c,d,p):
+        return t+tp*(c+cp*(p+pp*d if inter else d+dp*p))
+    lanes=range(tp); contexts=range(cp); replicas=range(dp); stages=range(pp)
+    result={'tp':[tuple(range(s,s+tp)) for s in range(0,world,tp)],
+            'dp':[tuple(rank(t,c,d,p) for d in replicas for c in contexts) for p in stages for t in lanes],
+            'pp':[tuple(rank(t,c,d,p) for p in stages) for d in replicas for c in contexts for t in lanes]}
+    if cp>1:
+        result['cp']=[tuple(rank(t,c,d,p) for c in contexts) for p in stages for d in replicas for t in lanes]
+        if dp>1:
+            result['dp_only']=[tuple(rank(t,c,d,p) for d in replicas) for p in stages for c in contexts for t in lanes]
+    return {k:sorted(v)for k,v in result.items()}
+
+
 def ranked_groups(placement):
-    world = int(os.environ["WORLD_SIZE"])
-    t = int(os.environ.get("DENSE_TP", 4))
-    p = int(os.environ.get("DENSE_PP", 2))
-    if placement != "cross" or min(t,p)<2 or world%(t*p) or world//(t*p)<2:
-        raise ValueError("invalid Dense registration geometry")
-    if os.getenv("DENSE_DP_PLACEMENT") == "inter":
-        # Megatron tp-cp-ep-pp-dp: each consecutive slab is one DP replica.
-        width = t * p
-        return {
-            "tp": [tuple(range(i, i+t)) for i in range(0, world, t)],
-            "dp": [tuple(range(i, world, width)) for i in range(width)],
-            "pp": [tuple(range(s+l, s+width, t))
-                   for s in range(0, world, width) for l in range(t)]}
-    stride = world // p
-    return {
-        "tp": [tuple(range(i, i+t)) for i in range(0,world,t)],
-        "dp": [tuple(range(i+l,i+stride,t)) for i in range(0,world,stride) for l in range(t)],
-        "pp": [tuple(range(i,world,stride)) for i in range(stride)]}
+    if placement!='cross':
+        raise ValueError('invalid Dense registration geometry')
+    return layout(int(os.environ['WORLD_SIZE']),int(os.getenv('DENSE_TP',4)),
+                  int(os.getenv('DENSE_PP',2)),int(os.getenv('DENSE_CP',1)),
+                  os.getenv('DENSE_DP_PLACEMENT')=='inter')
+
 
 def tag(axis,members):
-    # Injective across axes and minimum rank even when DP is expanded.
-    return 61441 + 2 * (3 * min(members) + ('tp','dp','pp').index(axis))
+    # Distinct namespace for CP markers, including identical ordered membership.
+    if axis in ('cp','dp_only'):
+        return 61442 + 4*min(members)+2*(axis=='dp_only')
+    return 61441 + 2*(3*min(members)+('tp','dp','pp').index(axis))
+
 
 def armed_placement():
-    return os.environ.get("HPDC_PP_PLACEMENT", "cross")
+    return os.environ.get('HPDC_PP_PLACEMENT','cross')
