@@ -1,18 +1,21 @@
 """Job-local dependencies. Only native handles identify operations; layouts give admissible transitions."""
 from collections import OrderedDict,Counter
 from .backward import Backward
+from .eligibility import PipelineAdmission
 MS=10**6
 
 class Chain:
     def __init__(self):
         self.back=Backward()
+        self.pipeline=PipelineAdmission()
+        self.remote=OrderedDict()
         self.layout={};self.stats=Counter()
         self.live={};self.pulses={};self.impacts=OrderedDict()
         self.held={};self.log=[];self.model=None
     def audit(self,what,**data):
         self.stats[what]+=1
         if len(self.log)<8192:self.log.append(dict(what=what,**data))
-    def summary(self):return dict(layout=len(self.layout),stats=dict(self.stats),pending=len(self.held),trace=self.log)
+    def summary(self):return dict(layout=len(self.layout),stats=dict(self.stats),pending=len(self.held)+len(self.pipeline.pending),trace=self.log)
     def observe(self,e):
         if not e.get('native_p2p'):return
         k=e['comm_hash'],e['op_count'],e['rank']
@@ -25,6 +28,13 @@ class Chain:
             self.live.pop(k,None);self.pulses.pop(k,None)
     def notice(self,a,m,now):
         tag=a.get('event')
+        if tag=='remote_send':
+            src,dst=tuple(a['src']),tuple(a['dst'])
+            key=src,dst
+            self.remote[key]=(now,a)
+            self.remote.move_to_end(key)
+            if len(self.remote)>1024:self.remote.popitem(last=False)
+            return True
         if tag=='tp_queue':
             self.back.queue(a,m,now)
             return True
@@ -80,13 +90,45 @@ class Chain:
             if y.last.get(j,{}).get('event')=='complete':continue
             candidates.append((a,n-1,j,u['mono_ns']))
         if len(candidates)==1:return candidates[0]
+    def cross_host(self,m,arb,now):
+        # Join only during review. The sender cannot certify the remote peer.
+        for (p,q),(at,a) in reversed(self.remote.items()):
+            if now-at>180*MS:break
+            pc=q[0];u=a['via'];peer=a['peer']
+            if p[0] in m.invalid or pc in m.invalid or arb.roots.get(p[:2])!=a['root']:continue
+            if not a['entry_ns']<=a['wait_ns']<=a['consumer_ns']<=a['at']:continue
+            if p[1]>>63 or not q[1]>>63 or not a['ordinal'] or not a['count']:continue
+            if any(m.members.get(k[0],{}).get(k[2])!=u or
+                   m.hosts.get((k[0],k[2]))!=a['node'] for k in (p,q)):continue
+            v=m.members[pc].get(peer)
+            if v is None or u==v or m.hosts.get((pc,peer)) in (None,a['node']):continue
+            z=self.layout.get(u);y=self.layout.get(v)
+            if (not z or not y or z['pp']!=y['pp'] or not self.match(m,pc,z['pp'])
+                or not self.match(m,p[0],z['tp']) or a['root'] not in z['tp']
+                or z['pp'].index(u)!=z['pp'].index(v)+1):continue
+            if self.live.get(q)!=('Send',peer,a['ordinal'],a['count'],a['consumer_ns']):continue
+            iv=m.time(pc,q[2],a['at'])
+            if not iv or not 0<=now-iv[0]<180*MS:continue
+            hits=[]
+            for k,(seen,b) in self.pulses.items():
+                if k[0]!=pc or k[2]!=peer or b['g']!=v or not 0<=now-seen<180*MS:continue
+                rec=self.live.get(k)
+                if not rec or rec[:4]!=('Recv',q[2],a['ordinal'],a['count']):continue
+                recv=m.time(pc,peer,b['t'])
+                if recv and 0<=now-recv[0]<180*MS:
+                    hits.append((k,[b['b'],b['f'],b['t']]))
+            if len(hits)==1:
+                key,pulse=hits[0]
+                yield (p,q,v),(at,dict(a,target=v,recv=key,remote_pulse=pulse))
+
     def trace(self,m,arb,c,g,now):
         # A matched send/receive seed must be followed by current receive barriers
         # on the same PP communicator, lane, direction, ordinal and message shape.
         z=self.layout.get(g)
         if not z or not self.match(m,c,z['dp']):return
         candidates=[]
-        for (src,dst,h),(at,b) in reversed(arb.paths.items()):
+        from itertools import chain
+        for (src,dst,h),(at,b) in chain(self.cross_host(m,arb,now),reversed(arb.paths.items())):
             if now-at>180*MS:break
             if b['edge']!='pp' or src[0] in m.invalid or dst[0] in m.invalid:continue
             pc=dst[0];recv=tuple(b['recv']);start=self.live.get(dst);end=self.live.get(recv)
@@ -94,7 +136,8 @@ class Chain:
             if start[1]!=recv[2] or end[1]!=dst[2] or start[2:4]!=end[2:4]:continue
             pp=z['pp']
             if not self.match(m,pc,pp) or h not in pp or b['via'] not in pp:continue
-            if pp.index(b['via'])!=pp.index(h)+1 or pp.index(g)>=pp.index(h):continue
+            if pp.index(b['via'])!=pp.index(h)+1 or pp.index(g)>pp.index(h):continue
+            if g==h and not b.get('remote'):continue
             if pp.index(h)-pp.index(g)>16:continue
             trail=[];parent=h
             for target in reversed(pp[pp.index(g):pp.index(h)]):
@@ -103,6 +146,9 @@ class Chain:
                 hits=[]
                 for k,(seen,v) in self.pulses.items():
                     if k[0]!=pc or v['g']!=target or now-seen>180*MS:continue
+                    if b.get('remote'):
+                        fresh=m.time(pc,k[2],v['t'])
+                        if not fresh or not 0<=now-fresh[0]<180*MS:continue
                     u=self.live.get(k)
                     if not u or u[2:4]!=start[2:4] or m.members[pc].get(u[1])!=parent:continue
                     # A matching active send could itself have stalled. Do not fold it.
@@ -129,9 +175,16 @@ class Chain:
         if hop:
             b,trail=hop
             self.audit('multihop',target=g,src=b['src'],trail=trail)
-            return dict(row,event='affected',root_rank=b['root'],frontier=[b['src'][:2]],witness=b,chain=trail,relation='tp_pp_chain_dp')
+            if b.get('remote'):
+                # The first outstanding DP bucket must be missing just this rank.
+                if self.back.first_bucket(self,m,k[0],k[1],g,{g}) is None:return row
+            return dict(row,event='affected',root_rank=b['root'],frontier=[b['src'][:2]],witness=b,
+                        chain=trail,relation='tp_pp_chain_dp' if trail else 'tp_pp_dp')
+        if self.pipeline.hold(self,m,row,now):
+            return
         return row
     def tick(self,m,now,write):
+        self.pipeline.tick(self,m,now,write)
         for k,item in list(self.held.items()):
             row,pred,start,release,sent=item;g=row['roots'][0]
             c,n=k;x=m.rounds.get(k)

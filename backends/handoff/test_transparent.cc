@@ -401,6 +401,60 @@ static void mixed_wait_receipt(int mode) {
   tracker.enter(1,6,0,0,11,false);
   assert(!tracker.last_queue(receipt));
 }
+// A real stream wait must consume the shadow from the same generation.
+// Test a completed predecessor, a live one, and evidence that must be rejected.
+static void null_predecessor(int mode) {
+  auto state=std::make_unique<Tracker>(true,true,true,true);
+  auto& tr=*state;
+  tr.stream_created(12,device);
+  tr.event_created(21,device);
+  Handle id=1001;
+  auto anchor=[&](Scope s) { return tr.anchor(s,[&](Scope){ return id++; },[](Handle){ return true; }); };
+  tr.enter(1,5,0,0,mode==8 ? 2 : 0,mode!=11);
+  if (mode==1) tr.complete(1,5);
+  if (mode==2) tr.discard(1,5);
+  if (mode==3) std::thread([&]{ tr.enter(3,6,0,0,0); }).join();
+  if (mode==4) tr.enter(3,7,0,0,12);
+  tr.record_deferred(21,0,true,ok,[]{return device;},anchor,true,41,mode!=5);
+  if (mode==6) tr.record_deferred(21,0,true,ok,[]{return device;},anchor,false);
+  tr.wait(12,21,true,[&]{return int(mode==7);},41);
+  if (mode==9) tr.wait(12,21,true,ok,41);
+  tr.enter(2,mode==10 ? (1ull<<63)+8 : 8,1,0,12,true,mode==12 ? 42 : 41);
+  WaitEdge edges[2];
+  assert(tr.drain(edges,2)==unsigned(mode<=1));
+  assert(tr.ordered_links==unsigned(mode<=1));
+  if (mode<=1) {
+    assert(edges[0].producer.op==5 && edges[0].consumer.op==8 && !edges[0].host);
+    assert(edges[0].started && edges[0].started<=edges[0].observed);
+  }
+  tr.enter(2,9,1,0,12,true,42);
+  assert(!tr.drain(edges,2));
+}
+
+static void delayed_native_wait() {
+  auto state=std::make_unique<Tracker>(true,true,true,true);
+  auto& tr=*state;
+  for (Handle h:{11,12}) tr.stream_created(h,device);
+  for (Handle h:{21,22}) tr.event_created(h,device);
+  tr.enter(3,1,0,0,0);
+  tr.enter(1,5,0,0,11);
+  tr.record_deferred(21,11,true,ok,[]{return device;});
+  tr.wait(0,21,true,ok);
+  tr.complete(1,5);
+  const auto before=monotonic_ns();
+  std::this_thread::sleep_for(std::chrono::milliseconds(2050));
+  auto anchor=[&](Scope s) { return tr.anchor(s,[](Scope){ return 1001; },[](Handle){ return true; }); };
+  tr.record_deferred(22,0,true,ok,[]{return device;},anchor,true,41);
+  tr.wait(12,22,true,ok,41);
+  tr.enter(2,9,1,0,12,true,41);
+  WaitEdge edges[2];
+  assert(tr.drain(edges,2)==1 && tr.revalidated_links==1);
+  assert(edges[0].started<=before && edges[0].producer.op==5 && edges[0].consumer.op==9);
+  assert(!edges[0].host && tr.already_done==1);
+  tr.enter(2,10,1,0,12,true,42);
+  assert(!tr.drain(edges,2));
+}
+
 int main() {
   for(int i=0;i<5;i++) mixed_wait_receipt(i);
   for (bool keep:{false,true}) for (bool late:{false,true})
@@ -415,5 +469,9 @@ int main() {
   adaptive_recording_does_not_recover_overwritten_generations();
   ordinary_shadow_collision(false);
   ordinary_shadow_collision(true);
+  setenv("CCLD_HANDOFF_NATIVE_LINKS","1",1);
+  setenv("CCLD_HANDOFF_SHARED_NULL","1",1);
+  for (int mode=0;mode<=12;mode++) null_predecessor(mode);
+  delayed_native_wait();
   std::cout << "PASS: shadow reuse and pool bounds, transparent device and confirmed host waits\n";
 }

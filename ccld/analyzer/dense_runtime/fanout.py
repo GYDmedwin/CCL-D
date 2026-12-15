@@ -30,6 +30,7 @@ def frontier(live,k,x,now):
 
 class NodeLinks:
     def __init__(self,agent):
+        self.remote_sent=OrderedDict()
         self.agent=agent
         self.direct=OrderedDict();self.signals=OrderedDict();self.active=OrderedDict()
         self.seen=OrderedDict()
@@ -79,6 +80,15 @@ class NodeLinks:
                     if peer:
                         (r,recv),ordinal=peer
                         paths.append(dict(path,edge='pp',target=r,recv=recv,ordinal=ordinal))
+                    else:
+                        # A remote receive is invisible here. Offer only the
+                        # still-open producer and its exact outgoing endpoint.
+                        spec=a.pp_keys.get(q)
+                        if (spec and spec[0]=='Send' and (int(q[0],16),spec[1]) not in a.reg
+                            and now-self.remote_sent.get((p,q),0)>=40*MS):
+                            put(self.remote_sent,(p,q),now,1024)
+                            paths.append(dict(path,edge='pp',remote=True,peer=spec[1],
+                                              ordinal=spec[2],count=spec[3]))
                 elif ready_pair(probes,now):
                     paths.append(dict(path,edge='dp',target=g,generation=probes[-1][3]))
             if not paths:continue
@@ -91,7 +101,8 @@ class NodeLinks:
                     x.posted.add('H3')
             if self.active[k][0]!=rank:continue
             for p in paths:
-                self.send(dict(event='binding',root=rank,at=now,**p))
+                self.send(dict(event='remote_send' if p.get('remote') else 'binding',
+                               root=rank,at=now,**p))
 
 class Join:
     """Do not infer causality from a shared rank or elapsed time."""

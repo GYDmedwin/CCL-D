@@ -437,9 +437,15 @@ class Tracker {
     // A successful Work.wait has a precise op even if other generic
     // stream events could not be disambiguated. Use it once, on this thread.
     WaitSource work{};
+    // A native collective may execute directly on the legacy null stream.
+    // Keep one predecessor per submitter, never a cross-thread lookup.
+    WaitSource ordered{};
+    int ordered_device{-1};
+    Handle ordered_event{};
+    uint64_t ordered_generation{};
     Handle work_stream{}, work_event{};
     Scope work_scope{};
-    uint64_t work_generation{}, work_stream_epoch{};
+    uint64_t work_generation{}, work_stream_epoch{}, work_submission{};
     // Fan-out only to a following P2P consumer, on the original stream
     // epoch and only if a new event generation is explicitly waited on.
     WaitSource branch{};
@@ -452,6 +458,7 @@ class Tracker {
   auto& event(Handle h) { return events[hash(h)%events.size()]; }
   auto& stream(Handle h) { return streams[hash(h)%streams.size()]; }
   std::array<std::atomic<bool>,256> default_communication{};
+  std::array<std::atomic<uint64_t>,256> null_epoch{};
   // Only the legacy null stream has shared order across autograd and
   // scheduler threads. Never transfer through a per-thread default stream.
   struct SharedBranch {
@@ -496,9 +503,9 @@ class Tracker {
     std::lock_guard<std::mutex> g(o.lock);
     return o.present && o.active && o.comm==key.comm && o.op==key.op && o.member==key.rank;
   }
-  void report(WaitSource source,OpKey consumer,bool host) {
+  void report(WaitSource source,OpKey consumer,bool host,bool historical=false) {
     if (unsupported.load(std::memory_order_relaxed) || !source.key || source.ambiguous ||
-        source.key.comm==consumer.comm || (!host && !((source.pending_wait_observed || source.event_link) && source.usable()) &&
+        source.key.comm==consumer.comm || (!host && !historical && !((source.pending_wait_observed || source.event_link) && source.usable()) &&
                                              (!source.active() || !active(source.key)))) return;
     {
       std::lock_guard<std::mutex> g(edge_lock);
@@ -528,6 +535,7 @@ public:
   std::atomic<uint64_t> actual_native_queries{};
   std::atomic<uint64_t> shadow_recorded{}, shadow_unavailable{}, shadow_queries{};
   std::atomic<uint64_t> mixed_shadow_bound{}, mixed_shadow_queries{}, mixed_shadow_latches{};
+  std::atomic<uint64_t> ordered_links{}, revalidated_links{};
   std::atomic<uint64_t> ordinary_collision_relocations{}, ordinary_collision_retirements{};
   std::atomic<uint64_t> mixed_collision_relocations{}, mixed_collision_retirements{};
   std::atomic<uint64_t> wait_edges{},wait_edges_dropped{};
@@ -707,8 +715,20 @@ public:
           caller.branch_event=h; caller.branch_generation=e.generation;
           caller.branch_submission=submission;
         }
+        // No Work.wait is needed when the native producer is already on the
+        // recording stream. Only a private shadow in this submission proves
+        // which record the explicit consumer subsequently waited on.
+        if (caller.ordered.key && !producer && submission && e.mixed_submission==submission &&
+            e.scope.runtime_device &&
+            e.shadow && caller.ordered_device==e.scope.device) {
+          caller.ordered_event=h;
+          caller.ordered_generation=e.generation;
+          caller.ordered.started=monotonic_ns();
+        }
         if (caller.work.key && caller.work_stream==producer && caller.work_scope==e.scope &&
-            caller.work_stream_epoch==epoch && caller.work.usable()) {
+            caller.work_stream_epoch==epoch && ((raw_links && submission && caller.work.event_link && e.shadow) ||
+                caller.work.usable())) {
+          caller.work_submission=submission;
           caller.work_generation=e.generation;
           caller.work_event=h;
         }
@@ -888,25 +908,63 @@ public:
       }
     }
     WaitSource direct;
+    bool historical=false;
     if (wait_enabled && retain_collective_wait) {
       auto& caller=thread_state();
+      const bool p2p=pp_sequence(op);
+      const bool mixed=submission && submission==t.mixed_submission &&
+          t.shadow && t.why==Why::producer_is_communication;
+      const bool isolated=published && submission && !p2p && consumer>2 && t.shadow &&
+          !host_wait.key && !host_wait.ambiguous && !device_wait.key && !device_wait.ambiguous;
+      if (caller.work.key && !caller.work.ambiguous && caller.work_event &&
+          (t.why==Why::bound || mixed) &&
+          t.event==caller.work_event && t.generation==caller.work_generation &&
+          t.producer==caller.work_stream && t.scope==caller.work_scope) {
+        if (raw_links && caller.work.event_link && !p2p && submission && t.shadow) {
+          // Native event chains are governed by identity, not the generic
+          // wait cache TTL. Check the exact incarnation even for short gaps.
+          if (caller.work_submission==submission && caller.work.generation &&
+              caller.work.key.comm!=comm && published && !host_wait.ambiguous &&
+              !host_wait.key && !device_wait.ambiguous &&
+              (!device_wait.key || device_wait.key==caller.work.key)) {
+            if (caller.work.active()) direct=caller.work;
+            else if (inspect_ticket(caller.work.key,caller.work.generation)==2) {
+              historical=true;
+              direct=caller.work;
+              ++revalidated_links;
+            }
+          }
+        } else if (caller.work.usable()) direct=caller.work;
+      }
+      if (caller.ordered.key && isolated && mixed && !t.producer &&
+          device>=0 && size_t(device)<null_epoch.size() &&
+          !caller.work.key && !caller.work.ambiguous && caller.ordered.key.comm!=comm &&
+          caller.ordered_device==device && caller.ordered_event==t.event &&
+          caller.ordered_generation==t.generation && caller.ordered.started &&
+          null_epoch[device].load()==caller.ordered.generation &&
+          inspect_ticket(caller.ordered.key,caller.ordered.generation)) {
+        direct=caller.ordered;
+        historical=true;
+        ++ordered_links;
+      }
+      caller.ordered={};
+      if (raw_links && shared_null && consumer<=2 && device>=0 && size_t(device)<null_epoch.size()) {
+        null_epoch[device].store(epoch);
+        if (!consumer && !submission && published && !p2p) {
+          caller.ordered={key,0,false,&o.live,epoch};
+          caller.ordered_device=device;
+        }
+      }
       if (raw_links && submission) {
          ++bridges;
-         if (!caller.work.key) ++no_work;
+         if (!caller.work.key && !direct.key) ++no_work;
          if (caller.work.ambiguous) ++amb_work;
          if (caller.work.key && !caller.work_event) ++no_event;
+         if (direct.key && direct.key.comm!=comm) {
+           ++native_bound;
+           if (!direct.active()) ++already_done;
+         }
       }
-      if (caller.work.key && !caller.work.ambiguous && caller.work_event &&
-          (t.why==Why::bound || (submission && submission==t.mixed_submission &&
-                                 t.shadow && t.why==Why::producer_is_communication)) &&
-          t.event==caller.work_event && t.generation==caller.work_generation &&
-          t.producer==caller.work_stream && t.scope==caller.work_scope && caller.work.usable())
-        direct=caller.work;
-      if (raw_links && direct.key && direct.key.comm!=comm) {
-        ++native_bound;
-        if (!direct.active()) ++already_done;
-      }
-      const bool p2p=pp_sequence(op);
       if (p2p && !direct.key && !caller.work.key && !caller.work.ambiguous &&
           caller.branch.key && caller.branch.active() && !caller.branch.ambiguous &&
           caller.branch_event && caller.branch_submission==submission && submission &&
@@ -916,7 +974,7 @@ public:
           t.producer==caller.branch_stream && t.scope==caller.branch_scope)
         direct=caller.branch;
       caller.branch={};caller.branch_event=0;caller.branch_submission=0;
-      if (!p2p && published && direct.active() && !pp_sequence(direct.key.op) &&
+      if (!p2p && published && !historical && direct.active() && !pp_sequence(direct.key.op) &&
           direct.key.comm!=comm && !host_wait.key && !device_wait.ambiguous &&
           (!device_wait.key || device_wait.key==direct.key)) {
         caller.branch=direct; caller.branch_scope=caller.work_scope;
@@ -981,7 +1039,7 @@ public:
         host_wait={}; device_wait={};
       }
       if (host_wait.key) report(host_wait,key,true);
-      else report(device_wait,key,false);
+      else report(device_wait,key,false,historical);
     }
     if (t.reason==State::pending) {
       if (t.mixed_submission) ++mixed_shadow_bound;
@@ -1110,6 +1168,7 @@ public:
     caller.work_stream=stream;
     caller.work_scope=scope;
     caller.work_stream_epoch=epoch;
+    caller.work_submission=0;
     caller.work_event=0;
   }
   void merge_implicit(OpKey source,Handle consumer,Scope scope,uint64_t started,

@@ -13,6 +13,36 @@ The example uses RCCL. A CUDA launch has not been validated for this example.
   reuse of the framework event. A pending input can explain a stalled DP
   operation. A ready input can preserve an independent DP cause even when
   another member is waiting on TP. A missing sample cannot establish readiness.
+* For a native cross-stream wait, verify the recorded event, its generation,
+  the submitting thread, the stream scope and the consumer submission. A
+  completed producer may still describe an input after a slow initialization.
+  The tracker checks its exact operation incarnation in bounded storage.
+  The two-second cache for generic observations does not expire this verified
+  chain. A completed operation cannot be reported as a live cause.
+* HIP can submit a collective directly on the legacy null stream, with no
+  incoming cross-stream wait. Link that producer only if the same submitter
+  recorded a private shadow on the same device and the next collective
+  explicitly waited on that generation in the same submission. Do not
+  infer an edge from bucket position, rank overlap, or elapsed time.
+  Per-rank statistics expose `ordered_links` for this path and
+  `revalidated_links` for completed native waits. Count these separately
+  from successful input queries and from root alerts.
+* During local TP initialization, missing members can still be setting up
+  other groups. Apply startup grace only when every missing member has a
+  matching TP layout and has yet to complete its first DP bucket at the
+  initial vote. Each distinct new arrival during grace can extend the
+  deadline to one quiet window after that arrival. Repeated snapshots
+  cannot extend it. Report the remaining members if progress stops.
+* Before declaring a single rank absent from the first DP bucket, check
+  its completed PP receives. Check the ordinal stride at consecutive
+  first-bucket entries. With only one local checkpoint, require a complete
+  stride on each admitted replica and a matching previous ordinal. All
+  admitted replicas must have reached the same expected ordinal. If the missing rank is behind, defer
+  the DP absence and track PP progress. A stalled or invalid predecessor
+  leaves an unresolved candidate. If the required receive completes but
+  the rank stays absent, restart the normal absence check from that point.
+  An actual DP entry releases the provisional vote so an independent
+  device stall can still be diagnosed.
 * Match native Send and Recv endpoints by communicator, peer, direction,
   sequence number and count. A live receive barrier can also be waiting
   for a send that the upstream process has yet to submit.
@@ -27,6 +57,16 @@ The example uses RCCL. A CUDA launch has not been validated for this example.
   order, stale barriers or multiple viable paths can still leave separate
   candidates. The rolling history is bounded. The online decisions do not
   read rank logs, case names or injection settings.
+
+## Large jobs
+
+The node agent coalesces repeated pairs of identical idle Ring/Simple
+snapshots only behind another outstanding operation. The first two pairs,
+progress changes, frontier, entry, completion and loss records pass through.
+The coordinator uses a separate check for two-member groups. An independent
+execution fault requires both input receipts, consistent clock bounds and
+two disjoint windows of directional progress. Missing evidence alone
+cannot confirm the second source.
 
 ## Build
 
