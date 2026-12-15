@@ -493,7 +493,9 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
       NCCLCHECK(getAlgoInfo(comm, &agg, collNetSupport, nvlsSupport, nTasksPerChannel, simInfo));
       int devFuncId = ncclDevFuncId(agg.func, agg.opDev.op, agg.datatype, agg.algorithm, agg.protocol);
       if (devFuncId < 0) {
-        WARN("%s: unsupported collective. Please ensure the collective has been enabled in build.", __func__);
+        WARN("%s: no compiled kernel for %s %s %s %s/%s. Check ONLY_FUNCS and tuning overrides.",
+             __func__, ncclFuncToString(agg.func), ncclDevRedOpToString(agg.opDev.op),
+             ncclDatatypeToString(agg.datatype), ncclAlgoToString(agg.algorithm), ncclProtoToString(agg.protocol));
         return ncclInvalidUsage;
       }
       agg.devFuncId = devFuncId;
@@ -1710,6 +1712,16 @@ static void initCollCostTable(float** collCostTable) {
 }
 
 // numPipeOps: number of pipelined ops. Can be greater than 1 in aggregation mode. Used to adjust latency.
+// Match the generated dispatch rows, including filtered ONLY_FUNCS builds.
+// generate.py enumerates Tree only for AllReduce, and Ring for other collectives.
+// Never index the compact AllReduce table with a CollNet or NVLS algorithm.
+static bool compiledCollective(const ncclTaskColl* task, int algo, int proto) {
+  if (proto < 0 || proto >= NCCL_NUM_PROTOCOLS) return false;
+  if (algo != NCCL_ALGO_RING && !(task->func == ncclFuncAllReduce && algo == NCCL_ALGO_TREE)) return false;
+  if (task->func == ncclFuncAllToAllPivot && proto != NCCL_PROTO_SIMPLE) return false;
+  return ncclDevFuncId(task->func, task->opDev.op, task->datatype, algo, proto) >= 0;
+}
+
 static ncclResult_t updateCollCostTable(
     struct ncclComm* comm, struct ncclTaskColl* info, size_t nBytes,
     int collNetSupport, int nvlsSupport, int numPipeOps,
@@ -1736,7 +1748,7 @@ static ncclResult_t updateCollCostTable(
       if (!backup) {
         table[a][p] = time;
       } else {
-        if (time >= 0.0 && time < *backupTime) {
+        if (time >= 0.0 && time < *backupTime && compiledCollective(info, a, p)) {
           *backupAlgo = a;
           *backupProto = p;
           *backupTime = time;
@@ -1760,6 +1772,8 @@ static ncclResult_t topoGetAlgoInfo(
   for (int a=0; a<NCCL_NUM_ALGORITHMS; a++) {
     for (int p=0; p<NCCL_NUM_PROTOCOLS; p++) {
       if (table[a][p] == NCCL_ALGO_PROTO_IGNORE) continue;
+      // Also check choices proposed by an external tuner.
+      if (table[a][p] >= 0.0 && !compiledCollective(info, a, p)) continue;
       if (table[a][p] >= 0.0 && table[a][p] < minTime) {
         algorithm = a;
         protocol = p;
@@ -1773,9 +1787,15 @@ static ncclResult_t topoGetAlgoInfo(
   float time = minTime;
 
   if (info->algorithm == NCCL_ALGO_UNDEF || info->protocol == NCCL_PROTO_UNDEF) {
-    if (backupAlgo == NCCL_ALGO_UNDEF || backupProto == NCCL_PROTO_UNDEF) {
-      WARN("Error : no algorithm/protocol available");
-      return ncclInternalError;
+    if (backupAlgo == NCCL_ALGO_UNDEF || backupProto == NCCL_PROTO_UNDEF ||
+        (info->func == ncclFuncAllReduce && ncclGetEnv("NCCL_ALGO") != nullptr &&
+         comm->bandwidths[info->func][backupAlgo][backupProto] == 0)) {
+      WARN("No compiled RCCL kernel allowed for %s %s %s, NCCL_ALGO=%s NCCL_PROTO=%s. "
+           "Check settings and rebuild without ONLY_FUNCS if required.",
+           ncclFuncToString(info->func), ncclDevRedOpToString(info->opDev.op), ncclDatatypeToString(info->datatype),
+           ncclGetEnv("NCCL_ALGO") ? ncclGetEnv("NCCL_ALGO") : "auto",
+           ncclGetEnv("NCCL_PROTO") ? ncclGetEnv("NCCL_PROTO") : "auto");
+      return ncclInvalidUsage;
     }
     info->algorithm = backupAlgo;
     info->protocol = backupProto;
@@ -1863,7 +1883,9 @@ static ncclResult_t topoGetAlgoInfo(
         userTuneInput = 1;
     }
     info->nMaxChannels = nc;
-    if (!userTuneInput) {
+    if (!userTuneInput && !info->UserAlgo && !info->UserProto &&
+        compiledCollective(info, nBytes <= 2200008 ? NCCL_ALGO_TREE : NCCL_ALGO_RING,
+                           nBytes <= 2200008 ? NCCL_PROTO_LL : NCCL_PROTO_SIMPLE)) {
       // always respect user settings
       if (nBytes <= 2200008) {
         info->protocol = NCCL_PROTO_LL;
@@ -1874,7 +1896,9 @@ static ncclResult_t topoGetAlgoInfo(
         info->algorithm = NCCL_ALGO_RING;
       }
     }
-  } else if (info->func == ncclFuncAllReduce && comm->topo->treeDefined == 1) {
+  } else if (info->func == ncclFuncAllReduce && comm->topo->treeDefined == 1 &&
+             !info->UserAlgo && !ncclGetEnv("NCCL_ALGO") &&
+             compiledCollective(info, NCCL_ALGO_TREE, info->protocol)) {
     info->algorithm = NCCL_ALGO_TREE;
     info->nMaxChannels = nc;
   } else {

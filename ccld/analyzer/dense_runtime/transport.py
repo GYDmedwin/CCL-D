@@ -303,8 +303,12 @@ async def receive_rank(reader, writer, buffer):
                 if kind == 6:
                     from ccld.tools.decode_ccld_binary import decode_record
                     loss = decode_record(raw)
-                    print(f"CCLD_SOURCE_DROP {json.dumps(loss, default=str)}", flush=True)
                 buffer.append(raw)
+                if kind == 6:
+                    # Text logging must not interrupt the binary stream or turn
+                    # a single dropped operation into a disconnected rank.
+                    with suppress(OSError, ValueError):
+                        print(f"CCLD_SOURCE_DROP {json.dumps(loss, default=str)}", flush=True)
                 if kind == 8:
                     del ranks[rank_identity]
                     if process is not None:

@@ -308,6 +308,8 @@ struct CcldState : public CcldCacheAligned {
   // Registry flags are guarded by their respective worker mutex.
   bool probeStop = false, probeDone = false, deviceFailed = false;
   bool probeRuntimeUnloaded = false;
+  uint64_t nextDrainNs = 0;  // probe worker only
+  unsigned drainAt = 0;
   bool writerStop = false, writerDone = false, ioFailed = false;
   uint64_t writerGeneration = 0, lostThrough = 0;
   CcldLogEvent registration{};
@@ -448,7 +450,7 @@ static hipError_t ccldInitializeFramePool(CcldState* state) {
   return hipSuccess;
 }
 
-static hipError_t ccldFinishGrowth(CcldState* state, CcldState::Segment& segment, bool synchronous) {
+static hipError_t ccldFinishGrowth(CcldState* state, CcldState::Segment& segment) {
   // A failed rollback may leave one backing allocation pinned. Never
   // republish that incomplete segment or overwrite the retained charge.
   if (segment.waitBlockBytes && segment.frame.empty()!=segment.waits.empty())
@@ -477,12 +479,12 @@ static hipError_t ccldFinishGrowth(CcldState* state, CcldState::Segment& segment
     INFO(NCCL_INIT, "CCL-D grow rank %d comm %016" PRIx64 " slot %u events end status %d",
          state->rank, state->commHash, first, static_cast<int>(error));
   }
-  if (synchronous && needsHipDevice && device != state->device && hipSetDevice(device) != hipSuccess)
-    WARN("CCL-D could not restore submission device %d", device);
   return error;
 }
 
-static bool ccldGrowFramePool(CcldState* state, unsigned expected, bool synchronous) {
+// Only the growth thread may allocate or wait for this lock. In particular a
+// rank must be able to submit the peer's missing operation during growth.
+static bool ccldGrowFramePool(CcldState* state, unsigned expected) {
   std::lock_guard<std::mutex> lock(state->segmentMu);
   const unsigned size = state->pool.capacity();
   if (size > expected) return true;
@@ -494,7 +496,7 @@ static bool ccldGrowFramePool(CcldState* state, unsigned expected, bool synchron
   auto segment = std::move(state->prepared[state->pool.segments()]);
   if (!segment && !retired) segment = ccldNewFrameSegment(state, size, std::min(size, state->maxFrames - size));
   auto* target=retired ? retired : segment.get();
-  auto error = target ? ccldFinishGrowth(state, *target, synchronous) : hipErrorOutOfMemory;
+  auto error = target ? ccldFinishGrowth(state, *target) : hipErrorOutOfMemory;
   if (error==hipSuccess && retired) state->pool.republish();
   else if (error == hipSuccess && !state->pool.publish(std::move(segment))) error = hipErrorInvalidValue;
   if (error != hipSuccess) {
@@ -518,9 +520,9 @@ static bool ccldGrowFramePool(CcldState* state, unsigned expected, bool synchron
     state->growthNs.store(std::max(elapsed,old-old/4),std::memory_order_relaxed);
     state->kickAt.store(state->pool.capacity()/2,std::memory_order_relaxed);
   }
-  (synchronous ? state->syncGrowths : state->asyncGrowths).fetch_add(1, std::memory_order_relaxed);
+  state->asyncGrowths.fetch_add(1, std::memory_order_relaxed);
   INFO(NCCL_INIT, "CCL-D frame pool rank %d comm %016" PRIx64 " grew %u->%u (%s)",
-      state->rank, state->commHash, size, state->pool.capacity(), synchronous ? "sync" : "background");
+      state->rank, state->commHash, size, state->pool.capacity(), "background");
   return true;
 }
 
@@ -1028,7 +1030,7 @@ class CcldProcessWorkers {
       state->oldFrame=state->oldWait=nullptr;
       const uint64_t debt=state->retiredBytes;state->retiredBytes=0;
       lock.unlock();
-      if (size && state->pool.capacity()==size) ccldGrowFramePool(state, size, false);
+      if (size && state->pool.capacity()==size) ccldGrowFramePool(state, size);
       if (oldFrame || oldWait) {
         bool ok=true;
         if (oldFrame && rocm_hsa_amd_memory_pool_free(oldFrame)!=ncclSuccess) ok=false;
@@ -1060,22 +1062,27 @@ class CcldProcessWorkers {
 
       uint64_t deadline = UINT64_MAX;
       {
-        std::lock_guard<std::mutex> lock(probeMu);
+        std::unique_lock<std::mutex> lock(probeMu);
         if (stopProbe) return;
-        // Registry lock covers attach/detach. Timer survives a drained pool.
+        // Only this thread removes entries. detach waits for probeDone.
+        // Registration can append and reallocate while the lock is dropped,
+        // so retain a state pointer and an index, never an iterator.
         const uint64_t scan = ccldNow();
         const bool due = scan >= commonNext;
         uint64_t commonPeriod = UINT64_MAX;
-        for (auto it = probes.begin(); it != probes.end();) {
-          CcldState* state = *it;
+        size_t index = 0;
+        for (size_t left = probes.size(); left; --left) {
+          CcldState* state = probes[index];
           uint64_t now = ccldNow();
           if (state->probeStop) {
+            lock.unlock();
             ccldPoll(state, currentDevice, now, true);
+            lock.lock();
             if (state->probeRuntimeUnloaded) {
               retireProbe();
               return;
             }
-            it = probes.erase(it);
+            probes.erase(probes.begin() + index);
             state->probeDone = true;
             probeRetiredCv.notify_all();
             continue;
@@ -1084,18 +1091,27 @@ class CcldProcessWorkers {
             state->wakeGate.disarm();
           if (state->clockedProbe)
             commonPeriod = std::min(commonPeriod, state->pollUs * uint64_t{1000});
-          if ((state->clockedProbe ? due : now >= state->nextPollNs) &&
+          const auto pressure = [state]() {
+            return state->drainAt && (state->activeFrames.load(std::memory_order_acquire) >= state->drainAt ||
+                (state->pp && state->pp->inFlight.load(std::memory_order_acquire) >= state->drainAt));
+          };
+          const bool scheduled = state->clockedProbe ? due : now >= state->nextPollNs;
+          if ((scheduled || (pressure() && now >= state->nextDrainNs)) &&
               (state->activeFrames.load(std::memory_order_acquire) != 0 || ccldPpBusy(state))) {
             if (state->elastic) forecast(state,now);
             else if (state->expandable()) requestGrowth(state);
+            lock.unlock();
             ccldPoll(state, currentDevice, now, false);
+            lock.lock();
             if (state->probeRuntimeUnloaded) {
               retireProbe();
               return;
             }
-            if (!state->clockedProbe) state->nextPollNs = ccldNow() + state->pollUs * 1000;
+            if (state->drainAt) state->nextDrainNs = ccldNow() + 1000000;
+            if (!state->clockedProbe && scheduled) state->nextPollNs = ccldNow() + state->pollUs * 1000;
             if (state->coalesceProbeWake) state->wakeGate.arm();
           }
+          if (pressure()) deadline = std::min(deadline, state->nextDrainNs);
           // Honor the original earliest possible poll time after an idle
           // transition. At most one timer fires after an isolated final poll.
           if (!state->clockedProbe && ((state->coalesceProbeWake && now < state->nextPollNs) ||
@@ -1113,7 +1129,7 @@ class CcldProcessWorkers {
             state->lastHeartbeatNs = now;
           }
           deadline = std::min(deadline, state->lastHeartbeatNs + heartbeatNs);
-          ++it;
+          ++index;
         }
         if (commonPeriod != UINT64_MAX) {
           // Registry changes may shorten deadlines. Skip missed ticks.
@@ -1190,21 +1206,26 @@ class CcldProcessWorkers {
       if (stopWriter) return;
       size_t used = 0;
       bool worked = false;
-      for (auto it = writers.begin(); it != writers.end();) {
-        CcldState* state = *it;
+      // detach cannot free this state until this worker reports writerDone.
+      // No iterator survives an unlock, including the final socket flush.
+      size_t index = 0;
+      for (size_t left = writers.size(); left; --left) {
+        CcldState* state = writers[index];
         if (!state->output && used + perComm + 3 > maxBatch) {
+          lock.unlock();
           send(mixed, used);
+          lock.lock();
           used = 0;
         }
         if (!state->output && !connected) {
           // Preserve queued records for a retry. Destruction remains bounded
           // during an outage and leaves the interrupted coverage explicit.
           if (!state->writerStop) {
-            ++it;
+            ++index;
             continue;
           }
           --onlineUsers;
-          it = writers.erase(it);
+          writers.erase(writers.begin() + index);
           state->writerDone = true;
           writerCv.notify_all();
           continue;
@@ -1235,14 +1256,17 @@ class CcldProcessWorkers {
             } else {
               used += n;
             }
-          } else if (!state->ioFailed &&
-                     (fwrite(file, sizeof(CcldLogEvent), n, state->output) != n || fflush(state->output) != 0)) {
-            state->ioFailed = true;
-            WARN("CCL-D shared writer lost a file sink");
+          } else if (!state->ioFailed) {
+            lock.unlock();
+            if (fwrite(file, sizeof(CcldLogEvent), n, state->output) != n || fflush(state->output) != 0) {
+              state->ioFailed = true;
+              WARN("CCL-D shared writer lost a file sink");
+            }
+            lock.lock();
           }
         }
         if (n || !state->writerStop) {
-          ++it;
+          ++index;
           continue;
         }
         CcldLogEvent end = ccldLogBase(state, CcldLogEnd, state->sequence.next(), ccldNow());
@@ -1251,20 +1275,29 @@ class CcldProcessWorkers {
           mixed[used++] = end;
           --onlineUsers;
         } else if (!state->ioFailed) {
+          lock.unlock();
           if (fwrite(&end, sizeof(end), 1, state->output) != 1 || fflush(state->output) != 0)
             WARN("CCL-D shared writer could not finish a file sink");
+          lock.lock();
         }
-        it = writers.erase(it);
+        writers.erase(writers.begin() + index);
         state->writerDone = true;
         writerCv.notify_all();
       }
-      send(mixed, used);
-      if (onlineUsers == 0 && !socketPath.empty()) {
-        stream.close();
-        connected = false;
-        socketPath.clear();
-        reconnectAtNs = 0;
-        reconnectDelayMs = 10;
+      // Capture the connection epoch under the registry lock. Even if a
+      // new first user arrives during send, never reuse the old connection.
+      const bool retire = onlineUsers == 0 && !socketPath.empty();
+      if (retire) socketPath.clear();
+      if (used || retire) {
+        lock.unlock();
+        send(mixed, used);
+        if (retire) {
+          stream.close();
+          connected = false;
+          reconnectAtNs = 0;
+          reconnectDelayMs = 10;
+        }
+        lock.lock();
       }
       if (!worked && !writers.empty()) writerCv.wait_for(lock, std::chrono::milliseconds(2));
     }
@@ -1396,8 +1429,18 @@ void ccldInit(struct ncclComm* comm) {
     return;
   }
 
+  const char* outputDir = ncclGetEnv("NCCL_CCLD_OUT_DIR");
+  const char* nodeSocket = ncclGetEnv("NCCL_CCLD_NODE_SOCKET");
+  if ((!outputDir || !*outputDir) && (!nodeSocket || !*nodeSocket)) {
+    WARN("CCL-D requires NCCL_CCLD_NODE_SOCKET or NCCL_CCLD_OUT_DIR for binary telemetry");
+    return;
+  }
   const size_t pending=ccldEnvNumber("NCCL_CCLD_PENDING_SLOTS",1024,256,16384);
-  const size_t q=ccldEnvNumber("NCCL_CCLD_QUEUE_SLOTS",128,128,4096);
+  // Respect explicit sizing, including legacy fixed pools and small budgets.
+  const bool automatic = !ncclGetEnv("NCCL_CCLD_INIT_FRAMES") &&
+      !ncclGetEnv("NCCL_CCLD_FRAME_BLOCKS") && !ncclGetEnv("NCCL_CCLD_MAX_FRAMES") &&
+      !ncclGetEnv("NCCL_CCLD_PROCESS_BUDGET_BYTES");
+  const size_t q=ccldEnvNumber("NCCL_CCLD_QUEUE_SLOTS",automatic ? 512 : 128,128,4096);
   const bool withPp=ccldEnvNumber("NCCL_CCLD_P2P_ENABLE",0,0,1)!=0;
   const uint64_t baseBytes=sizeof(CcldState)+CcldPendingTable<>::storageBytes(pending)+
       sizeof(CcldQueue<CcldLogEvent>)+CcldQueue<CcldLogEvent>::storageBytes(q)+
@@ -1509,19 +1552,18 @@ void ccldInit(struct ncclComm* comm) {
     for (unsigned c = 0; c < state->frameChannels; ++c)
       state->treeTopology[c] = comm->channels[c].tree;
   }
-  const auto legacy = ccldEnvNumber("NCCL_CCLD_FRAME_BLOCKS", CCLD_BLOCKS, CCLD_BLOCKS, CcldLegacyMaxFrames);
+  const auto legacy = ccldEnvNumber("NCCL_CCLD_FRAME_BLOCKS", automatic ? 32 : CCLD_BLOCKS, CCLD_BLOCKS, CcldLegacyMaxFrames);
   state->initialFrames = static_cast<unsigned>(
       ccldEnvNumber("NCCL_CCLD_INIT_FRAMES", legacy, CCLD_BLOCKS, CcldMaxFrames));
   state->maxFrames = static_cast<unsigned>(
-      ccldEnvNumber("NCCL_CCLD_MAX_FRAMES", state->initialFrames, state->initialFrames, CcldMaxFrames));
-  if (state->expandable() && ccldEnvNumber("NCCL_CCLD_GROW_HSA_MAPPING", 0, 0, 1) == 1) {
+      ccldEnvNumber("NCCL_CCLD_MAX_FRAMES", automatic ? 256 : state->initialFrames, state->initialFrames, CcldMaxFrames));
+  if (state->expandable() && ccldEnvNumber("NCCL_CCLD_GROW_HSA_MAPPING",
+          automatic && state->useEvent && !state->writeValue32, 0, 1) == 1) {
     if (!comm->validHsaAgent || rocmGetFineGrainHostPool(comm->hsaAgent, &state->growthPool) != ncclSuccess) {
-      WARN("CCL-D rank %d has no accessible fine-grained CPU pool for HSA frame growth", state->rank);
-      delete state;
-      return;
-    }
-    state->growthAgent = comm->hsaAgent;
-    if (state->writeValue32) {
+      state->growthPool = {};
+      WARN("CCL-D rank %d has no HSA growth pool, using background HIP mapping", state->rank);
+    } else state->growthAgent = comm->hsaAgent;
+    if (state->growthPool.handle && state->writeValue32) {
       INFO(NCCL_INIT, "CCL-D rank %d uses event completion for HSA frame growth", state->rank);
       state->writeValue32 = nullptr;
     }
@@ -1530,12 +1572,16 @@ void ccldInit(struct ncclComm* comm) {
     state->waitBlockBytes = state->frameChannels * (treeWait ? sizeof(CcldTreeWaitChannel) : sizeof(CcldWaitChannel));
   state->elastic=state->expandable() && state->growthPool.handle && state->useEvent &&
       ccldEnvNumber("NCCL_CCLD_GROW_PREALLOCATE",0,0,4)==0 &&
-      ccldEnvNumber("NCCL_CCLD_ELASTIC",0,0,1)==1;
+      ccldEnvNumber("NCCL_CCLD_ELASTIC",automatic,0,1)==1;
   if (state->elastic) {
     state->kickAt.store(state->initialFrames/2);
     state->maxVisible=state->initialFrames;
     state->shrinkWindows=ccldEnvNumber("NCCL_CCLD_QUIET_WINDOWS",8,2,256);
   }
+  // A long requested poll interval must not let completed frames exhaust
+  // the pool. This changes reclamation frequency only, not dump thresholds.
+  if (state->pollUs > 1000)
+    state->drainAt = std::min(8u, state->initialFrames / 2);
   const hipError_t error = ccldInitializeFramePool(state);
   if (error != hipSuccess) {
     WARN("CCL-D initial frame pool allocation failed: %s", hipGetErrorString(error));
@@ -1544,8 +1590,6 @@ void ccldInit(struct ncclComm* comm) {
   }
   state->useMarker.store(state->writeValue32 != nullptr, std::memory_order_relaxed);
 
-  const char* outputDir = ncclGetEnv("NCCL_CCLD_OUT_DIR");
-  const char* nodeSocket = ncclGetEnv("NCCL_CCLD_NODE_SOCKET");
   state->queueSlots = q;
   state->logQueue.reset(new (std::nothrow) CcldQueue<CcldLogEvent>(state->queueSlots));
   state->enteredQueue.reset(new (std::nothrow) CcldQueue<CcldEnteredSlim>(state->queueSlots));
@@ -1565,11 +1609,6 @@ void ccldInit(struct ncclComm* comm) {
       delete state;
       return;
     }
-  }
-  if (state->output == nullptr && (nodeSocket == nullptr || *nodeSocket == '\0')) {
-    WARN("CCL-D requires NCCL_CCLD_NODE_SOCKET or NCCL_CCLD_OUT_DIR for binary telemetry");
-    delete state;
-    return;
   }
 
   state->queueSlots = state->logQueue->slots();
@@ -1820,12 +1859,13 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   auto claim = state->pool.claim(plan->ccldSeq);
   if (!claim) {
     const unsigned size = state->pool.capacity();
+    if (state->elastic) state->pressure.fetch_add(1);
+    if (size < state->maxFrames) ccldProcessWorkers().nudge(state);
+    // A completion or segment publication can race the first claim. Retry
+    // once, then report the coverage gap without delaying RCCL dispatch.
     claim = state->pool.claim(plan->ccldSeq);
-    if (!claim && state->elastic) state->pressure.fetch_add(1);
-    if (!claim && size < state->maxFrames && ccldGrowFramePool(state, size, true))
-      claim = state->pool.claim(plan->ccldSeq);
     if (!claim) {
-      if (state->elastic) { ++state->frameMiss; ccldProcessWorkers().nudge(state); }
+      if (state->elastic) ++state->frameMiss;
       ccldDropped(state, plan->ccldSeq, state->budgetDenied.load() ? "frame_budget_exhausted" :
           state->growthFailed.load(std::memory_order_acquire)
           ? "frame_segment_allocation_failed" : "frame_slot_busy");
@@ -1914,6 +1954,12 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
         ? state->countMode : static_cast<uint8_t>(CcldCountLegacy);
   }
   plan->ccldSlotPlus1 = static_cast<uint16_t>(claim.slot() + 1);
+  if (!state->elastic && state->expandable()) {
+    const unsigned cap = state->pool.capacity();
+    if (cap < state->maxFrames && previous + 1 == cap / 2)
+      ccldProcessWorkers().nudge(state);
+  }
+  if (state->drainAt && previous + 1 == state->drainAt) ccldProcessWorkers().wakeProbe();
   if (previous == 0) {
     if (state->clockedProbe) state->clockedFirst.fetch_add(1, std::memory_order_relaxed);
     else if (!(state->coalesceProbeWake && state->wakeGate.defer())) ccldProcessWorkers().wakeProbe();

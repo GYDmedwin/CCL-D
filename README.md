@@ -260,6 +260,12 @@ build above supports training-framework fault injection and Dense replay. A
 separate fault-enabled build is required for the device-side H3 and S2 hooks.
 See the [targeted-build examples](RESULTS.md).
 
+The standalone node agent in this update keeps the raw drop record and
+continues reading the same stream after a source drop. Update the Python
+agent as well as the shared library. An older agent can report a missing
+JSON import on this path even when the training process exits normally.
+Treat drop records as incomplete diagnostic coverage for those operations.
+
 ## Run with your training job
 
 Build RCCL and run the agents and analyzer from the same revision. Agents

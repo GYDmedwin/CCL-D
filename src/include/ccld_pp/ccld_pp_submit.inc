@@ -75,7 +75,9 @@ void ccldPpCommit(ncclComm* comm, ncclKernelPlan* plan, hipStream_t stream) {
     if (batch.fused) ++pp.reused;
     else ++pp.recorded;
     batch.submitted = true;
-    pp.inFlight.fetch_add(1, std::memory_order_release);
+    const unsigned active = pp.inFlight.fetch_add(1, std::memory_order_release) + 1;
+    if (state->drainAt && active == state->drainAt && pp.fuse && state->clockedProbe)
+      ccldProcessWorkers().wakeProbe();
   }
   // In clocked mode a wake cannot move the next due tick forward.
   if (!pp.fuse || !state->clockedProbe) ccldProcessWorkers().wakeProbe();

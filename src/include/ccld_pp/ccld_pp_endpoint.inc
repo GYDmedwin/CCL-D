@@ -33,13 +33,21 @@ static bool ccldPpBusy(const CcldState* state) {
 static void ccldPpPoll(CcldState* state, int& currentDevice, uint64_t now, bool finishing) {
   if (!state->pp || (!finishing && !ccldPpBusy(state))) return;
   auto& pp = *state->pp;
+  const bool deviceReady = ccldPpBusy(state) && ccldSelectEventDevice(state, currentDevice);
   std::unique_lock<std::mutex> lock(pp.mutex, std::defer_lock);
   if (finishing) lock.lock();
   else if (!lock.try_lock()) return;
-  const bool deviceReady = ccldPpBusy(state) && ccldSelectEventDevice(state, currentDevice);
   for (auto& batch : pp.batches) {
     if (!batch.count || (!batch.submitted && !finishing)) continue;
-    auto status = deviceReady && batch.submitted ? hipEventQuery(batch.event) : hipErrorNotReady;
+    // A submitted batch is immutable until this sole consumer clears count.
+    // Do not let a slow HIP query block the training thread's next Send/Recv.
+    auto status = hipErrorNotReady;
+    if (deviceReady && batch.submitted) {
+      const auto event = batch.event;
+      lock.unlock();
+      status = hipEventQuery(event);
+      lock.lock();
+    }
     if (status == hipErrorNotReady && !finishing) continue;
     for (unsigned i = 0; i < batch.count; ++i) {
       auto& endpoint = batch.endpoints[i];
