@@ -267,6 +267,19 @@ python3 -m hpdc.build rccl --checkout "$PWD" --output build/rccl \
   --sdk "$ROCM_PATH" --arch gfx936 --jobs 16
 ```
 
+Use a clean, unrestricted RCCL build for training with automatic algorithm
+selection. All ranks should load the same library. The fusion settings
+control completion tracking and do not select a collective algorithm.
+Use `tools/tests/ccld_first_step_smoke.py` in the paired RCCL checkout to
+check lazy TP, PP and cross-node DP startup under the job launcher.
+
+The pinned RCCL backend now starts with 32 frames per communicator and
+permits growth to 256, with 512 queue slots, unless explicit sizing or
+budget settings apply. This uses more host memory initially. Rebuild
+the backend and update the Python receiver together. A reported source
+drop means incomplete evidence for that operation. The receiver preserves
+the drop and continues processing subsequent operations.
+
 Set `NCCL_CCLD_COUNT_MODE=1` on RCCL training ranks to buffer the native
 progress counters in LDS for Ring/Simple or Tree/Simple AllReduce. The
 setting applies to the collective library in the package.

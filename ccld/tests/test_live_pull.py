@@ -30,6 +30,29 @@ def event(kind, rank, op, when, duration=0, *, comm=42):
 
 
 class RankStreamLossTests(unittest.IsolatedAsyncioTestCase):
+    async def test_source_drop_keeps_stream_open_and_preserves_following_completion(self):
+        lost = Event.from_buffer_copy(event(6, 1, 4, 110))
+        lost.reason = b"frame_slot_busy"
+        rows = [event(1, 1, 0, 0), event(2, 1, 4, 100), bytes(lost),
+                event(2, 1, 5, 120), event(4, 1, 5, 140, 20), event(8, 1, 6, 160)]
+        for prefix in (b"", MULTIPLEXED_RANKS):
+            for error in (None, BrokenPipeError(), ValueError("closed log")):
+                with self.subTest(multiplexed=bool(prefix), log_error=error):
+                    buffer = NodeBuffer(16)
+                    reader = asyncio.StreamReader()
+                    reader.feed_data(prefix + b"".join(rows))
+                    reader.feed_eof()
+                    writer = Mock(wait_closed=AsyncMock())
+                    with patch("ccld.tools.live_transport.peer_process", return_value=None), \
+                            patch("builtins.print", side_effect=error) as notice:
+                        await receive_rank(reader, writer, buffer)
+                    self.assertEqual((buffer.active, buffer.failed, buffer.end), (0, 0, len(rows)))
+                    self.assertEqual(buffer.records[:buffer.end], rows)
+                    notice.assert_called_once()
+                    text = notice.call_args.args[0]
+                    self.assertTrue(text.startswith("CCLD_SOURCE_DROP "))
+                    self.assertEqual(json.loads(text.split(" ", 1)[1])["reason"], "frame_slot_busy")
+
     async def test_known_exit_is_scoped_and_propagates_with_last_operation(self):
         buffer = NodeBuffer(16)
         stream = asyncio.StreamReader()
