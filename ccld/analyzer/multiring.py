@@ -377,6 +377,9 @@ class MultiRing:
             if c in self.invalid: continue
             m=self.members[c]
             if len(m)!=next(iter(x.entered.values()))['world_size']: continue
+            # The H3 prefix gate already excludes queued calls. Only skip
+            # a fully entered one; it cannot be an H1 missing-member case.
+            if x.queued and len(x.entered)==len(m): continue
             if any(watermarks.get(self.hosts[c,r],0)<x.first+self.hang for r in m): continue
             if not x.last or not any(e.get('duration_ns',0)>=self.hang for e in x.last.values()): continue
             missing=sorted(set(m)-set(x.entered))
@@ -397,8 +400,9 @@ class MultiRing:
                 counts={r:count_score(e,None) for r,e in x.last.items()}
                 if None in counts.values(): continue
                 lowest=[r for r,v in counts.items() if v==min(counts.values())]
+                if len(lowest)!=1: continue
                 try: score=graph_wait_scores(x.last)
                 except ValueError: continue
-                if (len(lowest)==1 and score['forced_top_ranks']==lowest and score['top_gap']>=self.gap
-                        and not x.queued and self.stationary(x,counts)):
+                if (score['forced_top_ranks']==lowest and score['top_gap']>=self.gap
+                        and self.stationary(x,counts)):
                     self.report(k,x,'H3',[],lowest,'prefix',now)

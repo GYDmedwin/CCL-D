@@ -83,6 +83,8 @@ static std::string details() {
      <<",\"mixed_shadow_bound\":"<<t.mixed_shadow_bound
      <<",\"mixed_shadow_queries\":"<<t.mixed_shadow_queries
      <<",\"mixed_shadow_latches\":"<<t.mixed_shadow_latches
+     <<",\"ordered_links\":"<<t.ordered_links
+     <<",\"revalidated_links\":"<<t.revalidated_links
      <<",\"ordinary_collision_relocations\":"<<t.ordinary_collision_relocations
      <<",\"ordinary_collision_retirements\":"<<t.ordinary_collision_retirements
      <<",\"mixed_collision_relocations\":"<<t.mixed_collision_relocations

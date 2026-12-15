@@ -2,6 +2,10 @@
 import io, asyncio, sys, socket, os, time, struct, json, signal, statistics
 from pathlib import Path
 from .chain import Chain
+from .coalesce import QueuedSnapshots
+from .memoize import memoized, versioned
+from .boot import with_bootstrap
+from .execution_pair import review, stamp
 from .backward import send_queue
 from .cadence import Published
 from .transport import (serve_pull, NodeBuffer, receive_rank, pull,
@@ -23,6 +27,9 @@ from .fanout import NodeLinks
 from .renew import Renew as Review
 from .routing import Registration
 clock=time.monotonic_ns
+LocalModel=with_bootstrap(MultiRing)
+CentralModel=memoized(MultiRing)
+VersionedBounds=versioned(ClockBounds)
 
 REG=struct.Struct('<8sQiii')
 WAIT=struct.Struct('<6q')
@@ -55,6 +62,7 @@ class LocalBase(NodeBuffer):
             if not peer_process(writer):return
             row=json.loads(await asyncio.wait_for(reader.readline(),1))
             if row.get("g")==self.g and all(k in row for k in ("dp","pp","tie","nb","first")):
+                self.agent.live.observe_layout(row)
                 self.agent.notice(dict(row,event="layout26"))
         except (ValueError,OSError,asyncio.TimeoutError):
             self.agent.na["layout_failed"]+=1
@@ -81,6 +89,10 @@ class Routed(NodeBuffer):
     """
     def __init__(self,host):
         super().__init__(65536,compress=True)
+        # Only entries behind an open local predecessor can use the long refresh.
+        # A frontier transition cancels it, even if the counters are still zero.
+        heartbeat_ns=min(500_000_000,max(1,int(float(os.getenv("GUARD_S","1"))*5e8)))
+        self.sparse=QueuedSnapshots(super().append,refresh_ns=heartbeat_ns)
         self.host=host
         self.dec=WaitDecoder(defer_channels=True)
         self.reg={}
@@ -88,6 +100,7 @@ class Routed(NodeBuffer):
         self.startup=Registration(asyncio.get_running_loop(),self.route,self.dispatch)
         self.total=0
         self.raw_count=0
+        self.sizes={}
         self.ledger=OrderedDict()
         self.hops=OrderedDict()
         self.na=Counter()
@@ -95,6 +108,9 @@ class Routed(NodeBuffer):
         self.tasks=set()
         self.pp=Counter()
         self.pp_keys=OrderedDict()
+        # Preserve the PP interval as long as the directed ordinal itself.
+        # High-rate TP traffic may evict its reference from the shared ledger.
+        self.pp_intervals={}
         self.pulses=[]
         self.sampled=OrderedDict()
         self.last_flow={}
@@ -105,7 +121,7 @@ class Routed(NodeBuffer):
         self.queue_check=0
 
 
-        self.live=MultiRing(HostClock(),self.notice,hang_s=float(os.getenv('GUARD_S','1')),limit=1024)
+        self.live=LocalModel(HostClock(),self.notice,hang_s=float(os.getenv('GUARD_S','1')),limit=1024)
         self.start=None
         self.worst=0
         self.counts={}
@@ -153,7 +169,8 @@ class Routed(NodeBuffer):
             if dst[1]>>63 or self.route.get(int(dst[0],16)):return
             self.na["cross_node"]+=1
             gen=0
-            while not q[1] and len(x[-1])<90:
+            pair=self.sizes.get(dst[0])==2
+            while not q[1] and len(x[-1])<(250 if pair else 90):
                 async with self.query_slots[g%8]:
                     if q[1] and x[-1]:break
                     before=clock()
@@ -173,15 +190,16 @@ class Routed(NodeBuffer):
                             await asyncio.sleep(.002)
                 x[-1].append([before,now,state,int(val)])
                 self.na[state]+=1
+                if gen and gen!=int(val):break
                 if state=="ready" and int(val)>0 and not host and not src[1]>>63 and p[0]<=began<=q[0]<=observed and not q[1]:
                     # Send a retained immutable receipt only on a long operation.
                     await asyncio.sleep(.20)
                     if not q[1] and self.ledger.get(dst) is q:
-                        self.notice(dict(event="ready_input",rank=g,dst=dst,entry=q[0],generation=int(val),checked=now,at=clock()))
+                        self.notice(dict(event="ready_input",rank=g,dst=dst,entry=q[0],generation=int(val),checked=now,at=clock(),precursor=src,begin=p[0],wait=began))
                     break
                 if state!="pending":break
                 gen=int(val)
-                await asyncio.sleep(.04)
+                await asyncio.sleep(.10 if len(x[-1])>=90 else .04)
         except (OSError,TimeoutError,ValueError,asyncio.IncompleteReadError) as exc:
             self.na[type(exc).__name__]+=1
         except Exception:
@@ -191,20 +209,22 @@ class Routed(NodeBuffer):
     def notice(self,row):
         payload=b'L1NOTICE'+json.dumps(dict(row,node=self.host),separators=(',',':')).encode()
         if len(payload)>RECORD_BYTES: raise ValueError('oversized node alert')
+        self.sparse.flush()
         super().append(payload.ljust(RECORD_BYTES,b'\x00'))
     def append(self,raw):
         self.total+=1
         if raw[:8]==b'REGISTER':
             _,c,r,w,g=REG.unpack_from(raw)
             self.reg[c,r]=g
-            super().append(raw)
+            self.sparse.append(raw)
             return
-        if not self.enabled:return super().append(raw)
+        if not self.enabled:return self.sparse.append(raw)
         _,_,kind,c,n,r,w=RECORD_HEADER.unpack_from(raw)
         key=f'{c:016x}'
         if kind==1:
+            self.sizes[key]=w
             self.live.register(key,r,w,self.reg[c,r],self.host)
-            super().append(raw)
+            self.sparse.append(raw)
             if len(self.live.members.get(key,{}))==w:self.startup.resolve(c,key not in self.live.invalid and 3<=w<=8)
             return
         if kind in (2,4):
@@ -214,17 +234,22 @@ class Routed(NodeBuffer):
                 if kind==2:
                     e=decode_event(Event.from_buffer_copy(raw),raw)
                     self.pp_keys[ident]=[e['op'],e['peer'],e['peer_ordinal'],e['count']]
-                    if len(self.pp_keys)>4096:self.pp_keys.popitem(last=False)
+                    if len(self.pp_keys)>4096:
+                        old,_=self.pp_keys.popitem(last=False)
+                        self.pp_intervals.pop(old,None)
             if True:
                 t=struct.unpack_from('<Q',raw,32)[0]
                 if kind==2:
                     self.ledger[ident]=[t,0,struct.unpack_from('<Q',raw,48)[0]]
+                    if ident in self.pp_keys:self.pp_intervals[ident]=self.ledger[ident]
                     if len(self.ledger)>16384:self.ledger.popitem(last=False)
                 elif ident in self.ledger:
                     self.ledger[ident][1]=t
+                elif ident in self.pp_intervals:
+                    self.pp_intervals[ident][1]=t
         if kind in (5,8,9):
             self.startup.resolve(c)
-            return super().append(raw)
+            return self.sparse.append(raw)
         if c not in self.route and self.startup.offer(c,raw,kind,key,w,len(self.live.members.get(key,{}))):return
         self.dispatch(raw,c,kind,key)
     def dispatch(self,raw,c,kind,key):
@@ -235,7 +260,12 @@ class Routed(NodeBuffer):
                     if not self.route[c] or c not in self.cadence.slots:
                         self.cadence.enter(c,n,r,w,self.route[c],struct.unpack_from('<Q',raw,32)[0])
                 elif not self.route[c]:self.cadence.finish(c,n,r)
-        if not self.route[c]:return super().append(raw)
+        if not self.route[c]:
+            if kind==4 and raw[168:184].split(b'\0',1)[0]==b'AllReduce':
+                *_,r,w=RECORD_HEADER.unpack_from(raw)
+                g=self.reg.get((c,r))
+                if g is not None:self.live.observe_remote(g,w,struct.unpack_from('<Q',raw,48)[0])
+            return self.sparse.append(raw)
         self.raw_count+=1
         e=self.dec.consume(raw)
         if e is not None:
@@ -287,8 +317,9 @@ async def node(root,idx,path):
     await stop.wait()
     heartbeat.cancel()
     agent.startup.flush()
+    agent.sparse.flush()
     if agent.cadence: agent.cadence.finish_page(root/f"policy{idx}.json")
-    (root/f'auto{idx}.json').write_text(json.dumps(dict(route_local=agent.startup.local,route_center=agent.startup.center,edges=agent.audit,summary=dict(agent.na),pp=agent.pp,pulses=agent.pulses,checks=agent.reviews,pp_records=[(k,v,agent.ledger.get(k))for k,v in agent.pp_keys.items()])))
+    (root/f'auto{idx}.json').write_text(json.dumps(dict(bootstrap=dict(agent.live.cold),warmed=len(agent.live.dp_complete),coalescing=dict(agent.sparse.stats),route_local=agent.startup.local,route_center=agent.startup.center,edges=agent.audit,summary=dict(agent.na),pp=agent.pp,pulses=agent.pulses,checks=agent.reviews,pp_records=[(k,v,agent.pp_intervals.get(k))for k,v in agent.pp_keys.items()])))
 
     for s in servers:s.close()
     print(json.dumps(dict(frames=agent.end,received=agent.total,local_raw=agent.raw_count,
@@ -308,16 +339,19 @@ async def central(root):
     streams=[PullConnection(h,int(p)) for h,p,_ in ends]
     curs=[0]*N
     dec=WaitDecoder(defer_channels=True)
-    clocks=ClockBounds()
+    clocks=VersionedBounds()
     reg={};watermarks={}
     out=open(root/'alerts.jsonl','x',buffering=1)
     cal=open(root/'clock.jsonl','x',buffering=1)
     raw=io.BytesIO() if os.getenv('SAVE_RAW')=='1' else None
+    from .cohort import PeerReview
+    peers=PeerReview()
     arbiter=Review()
     graph=Chain()
     def emit(x):
         now=clock()
         if graph.notice(x,model,now):return
+        stamp(model,x)
         x=arbiter.accept(x,now,model)
         if x is not None:x=graph.accept(x,model,arbiter,now)
         if x is None:return
@@ -326,7 +360,7 @@ async def central(root):
         graph.remember(x)
         x['emitted_ns']=clock()
         out.write(json.dumps(x,separators=(',',':'))+'\n')
-    model=MultiRing(clocks,emit,hang_s=float(os.getenv('GUARD_S','1')),limit=4096)
+    model=CentralModel(clocks,emit,hang_s=float(os.getenv('GUARD_S','1')),limit=4096)
     async def sync(j):
         s=streams[j]
         v=await sample_clock(s.host,s.port,token,5,connection=s)
@@ -342,6 +376,7 @@ async def central(root):
         if curs[j]==data.end:watermarks[ends[j][2]]=t
         return data
     first=clock();depth=[0]*N
+    prof=Counter();last_report=first
     for i in range(4):await asyncio.gather(*(sync(j) for j in range(N)))
     publish(root/'central.ready',str(clock()))
     last=last_tick=0;periods=[];size=0;idle=0
@@ -350,7 +385,11 @@ async def central(root):
         if start-last>100000000:
             await asyncio.gather(*(sync(j) for j in range(N)))
             last=start
+        begin=clock()
+        prof["sync"]+=begin-start
         batch=await asyncio.gather(*(fetch(j) for j in range(N)))
+        fetched=clock()
+        prof["pull"]+=fetched-begin
         # Drain a complete pull cut before declaring a rank absent.
         for j,item in enumerate(batch):
             depth[j]=max(depth[j],item.count+item.end-curs[j])
@@ -370,29 +409,51 @@ async def central(root):
                     if notice['node']!=ends[j][2]:raise ValueError('node notice binding')
                     emit(notice)
                     continue
+                measure=not (pos//RECORD_BYTES % 32)
+                if measure:tic=clock()
                 e=dec.consume(field)
+                if measure:
+                    prof['sample_decode']+=clock()-tic
+                    prof['decode_n']+=1
                 if e is None:continue
                 if e['event']=='comm_init':
                     c,r=e['comm_hash'],e['rank']
                     if e['host']!=ends[j][2]:raise ValueError((e['host'],ends[j][2]))
                     model.register(c,r,e['world_size'],reg[c,r],e['host'])
+                if e["event"] in ("entered", "complete"):
+                    graph.pipeline.observe(graph, model, e)
                 if e.get("native_p2p"):graph.observe(e)
-                model.ingest(e,clock())
+                tic=clock()
+                model.ingest(e,tic)
+                if measure:
+                    prof['sample_ingest']+=clock()-tic
+                    prof['ingest_n']+=1
         now=clock()
+        prof["process"]+=now-fetched
         if now-last_tick>10000000:
             arbiter.renew(model,now,write)
             arbiter.check(model,now,emit)
             model.tick(now,watermarks)
+            peers.check(model,arbiter,graph,now,emit)
+            review(model,arbiter,graph,now,emit)
             graph.tick(model,now,write)
             last_tick=now
-        periods.append(now-start)
+        ended=clock()
+        prof['review']+=ended-now
+        prof['batches']+=1
+        prof['records']+=sum(x.count for x in batch)
+        prof['peak_ns']=max(prof['peak_ns'],ended-start)
+        if ended-last_report>=1_000_000_000:
+            print(json.dumps(dict(retries=model.stats["deferred_admission"],s=(ended-first)/1e9,peak=max(depth),unread=max(x.end-curs[j] for j,x in enumerate(batch)),cpu=time.process_time(),profile=dict(prof))),flush=True)
+            last_report=ended
+        periods.append(ended-start)
         idle=idle+1 if not any(x.count for x in batch) else 0
         if stop.is_set() and idle>4:break
         await asyncio.sleep(.001)
     await asyncio.gather(*(sync(j) for j in range(N)))
     arbiter.renew(model,clock()+model.hang,write)
     graph.tick(model,clock(),write)
-    stats=dict(graph26=graph.summary(),review=arbiter.stats,residual=list(arbiter.log.items()),peak_unread=depth,cursors=curs,stats=dict(model.stats),members=model.members,hosts=[e[-1] for e in ends],
+    stats=dict(profile=dict(prof),peer_review=dict(peers.stats),graph26=graph.summary(),review=arbiter.stats,residual=list(arbiter.log.items()),peak_unread=depth,cursors=curs,stats=dict(model.stats),members=model.members,hosts=[e[-1] for e in ends],
            profiles=len(model.profiles),pending=len(dec.pending),partial=sum(bool(v.entered and not v.closed)for v in model.rounds.values()),
            p50_us=statistics.median(periods)/1e3,p99_us=sorted(periods)[int(.99*len(periods))]/1e3,
            elapsed_s=(clock()-first)/1e9,cpu_s=time.process_time(),wire=size)
