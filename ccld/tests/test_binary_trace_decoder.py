@@ -22,6 +22,20 @@ def event(kind):
 
 
 class BinaryTraceDecoderTests(unittest.TestCase):
+    def test_rccl_hipify_includes_ccld_headers(self):
+        # The host compiler sees the source tree. hipcc sees the staged headers.
+        root = ROOT.parent
+        cmake = (root / 'CMakeLists.txt').read_text()
+        manifest = {line.strip() for line in cmake.splitlines() if not line.lstrip().startswith('#')}
+        source = (root / 'src/misc/ccld.cc').read_text()
+        required = {line.split('"')[1] for line in source.splitlines()
+                    if line.startswith('#include "ccld')}
+        self.assertIn('ccld_global_rank.h', required)
+        for header in required:
+            relative = Path('src/include') / header
+            if (root / relative).is_file():
+                self.assertIn(relative.as_posix(), manifest)
+
     @unittest.skipUnless(shutil.which('c++'), 'requires a host C++ compiler')
     def test_native_launcher_pair_round_trip(self):
         program = r"""

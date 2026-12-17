@@ -472,6 +472,7 @@ set(SRC_FILES
   src/include/ccld_witness.hpp
   src/include/ccld_frame_pool.h
   src/include/ccld_log.h
+  src/include/ccld_global_rank.h
   src/include/ccld_pending.h
   src/include/ccld_plan.h
   src/include/ccld_queue.h
