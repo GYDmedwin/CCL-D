@@ -418,12 +418,59 @@ Python `zstandard` package when available and otherwise uses zlib. Select
 requires a compatible zstandard package. Each block carries a size and CRC.
 The bounded writer queue applies backpressure if storage cannot keep up.
 
+### Read local and global ranks
+
+The replay CLI keeps one JSON object per line with the diagnosis first.
+`roots`, `compute_roots`, `communication_roots`, candidate lists and the
+keys of `rate_scores` use communicator ranks. `global_roots` and the matching
+`global_*` lists use training-job ranks in the same order. Only confirmed
+roots belong in a root list. A candidate is not a second confirmed fault.
+
+With this RCCL build, each communicator registration records the launcher's
+`RANK` and `WORLD_SIZE` when the pair is valid. The 2,088-byte record size
+and per-collective data are unchanged. Use the matching decoder. For older
+traces, other launchers or existing analysis files, supply a JSON map keyed
+by the exact communicator hash. For example, `{"example":[8,12,5,0]}` maps
+communicator rank 1 to global rank 12. Use the actual ordered process group
+from one job, never a device index or a guessed stride. A complete one-to-one
+map consistent with the available evidence is marked `verified`. An explicit
+map is an operator assertion. Missing or conflicting mappings produce
+`global_roots: null` with status `unresolved` or `conflict`.
+
+```sh
+# Preserve existing baseline and repetition settings when replaying raw data.
+python3 -m ccld.analyzer.ccld_analyze "$TRACE_DIR" --baseline-ms 1 \
+  --baseline-scope signature --summary-only > diagnoses.jsonl
+
+# Reformat existing output without changing any diagnosis.
+python3 -m ccld.analyzer.results analysis.jsonl --rank-map ranks.json --summary-only
+python3 -m ccld.analyzer.results analysis.jsonl --group-summary
+python3 -m ccld.analyzer.results analysis.jsonl --report > report.txt
+```
+
+Both commands support the same output flags. `--summary-only` omits
+intermediate detections and retains unresolved outcomes and coverage gaps.
+`--group-summary` counts distinct root sets by communicator, operation
+profile and diagnosis on closed inputs. Separate observations of [1] and
+[5] never become a simultaneous [1,5]. `--report` writes a readable first
+line and supporting fields below it. The report is plain text.
+
+For dynamic-baseline Ring AllReduce, AllGather and ReduceScatter, S1 can
+identify multiple late entrants in one operation. Their short durations
+must be separated from long waits, with earlier waiting peers and a
+release witness on each entrant's host. Repetition counts follow the set,
+even when the shortest member changes. Use complete per-rank traces with
+`comm_init`, start and completion times. Rates alone cannot confirm a second
+entrant. The result identifies late entry at the collective boundary, not
+the underlying cause in the training framework. A summary cannot recover
+unrecorded timings. Summary filtering never changes the alert policy.
+
 ### Read a closed trace
 
 ```sh
 # Stream JSONL into a separate directory, or analyze the archive directly
 python3 -m ccld.tools.decode_ccld_binary "$RUN/traces" "$RUN/decoded"
-python3 -m ccld.analyzer.ccld_analyze "$RUN/traces"
+python3 -m ccld.analyzer.ccld_analyze "$RUN/traces" --baseline-ms 1
 
 # Optional conversion of an existing native stream from a single trainer
 CCLD_TRACE_STORAGE_MODE=full python3 -m ccld.tools.trace_agent pack input.ccldbin new-trace

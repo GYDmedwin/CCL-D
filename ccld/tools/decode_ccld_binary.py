@@ -152,6 +152,13 @@ def decode_event(e, raw, allow_fragment=False):
             result["reason"] = text(e.reason)
         return result
     if e.type == 1:
+        if e.algorithm == b'rank_v1':
+            if not e.protocol.isdigit() or not e.datatype.isdigit():
+                raise ValueError('invalid global rank registration')
+            rank, world = int(e.protocol), int(e.datatype)
+            if not (rank < world <= 2147483647 and e.nranks <= world):
+                raise ValueError('global rank registration outside job')
+            result.update(global_rank=rank, global_world_size=world)
         # Original v1 init records have reserved=0 and always used eight blocks.
         result.update(host=text(e.host), frame_bytes=e.frameBytes, frame_channels=e.frameChannels,
                       frame_groups=e.frameGroups, frame_blocks=e.reserved or 8,

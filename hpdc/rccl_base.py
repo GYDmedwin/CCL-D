@@ -15,7 +15,7 @@ COMMON = tuple(
     f"ccld/{folder}/{module}.py"
     for folder, modules in (
         ("analyzer", (
-            "ccld_analyze", "live", "parallel", "cross_domain", "admission",
+            "ccld_analyze", "results", "live", "parallel", "cross_domain", "admission",
             "ring_wait", "tree_wait", "tree_hang", "tree_s1_vote", "clock_bounds",
             "wait_history", "elastic", "capacity", "calibrate", "admission_order", "dense_batch",
             "online_ring_wait", "hierarchy", "call_boundary", "stream_chain", "owner_pool", "rank_evidence",
@@ -30,7 +30,7 @@ COMMON = tuple(
             "pathvector/passive_decision", "pathvector/protocol",
         )),
         ("tests", (
-            "test_early_recovery", "test_stream_chain", "test_wait_lifetime", "test_dense_parity", "test_broadcast_sequence", "test_dense_pipeline",
+            "test_rank_results", "test_early_recovery", "test_stream_chain", "test_wait_lifetime", "test_dense_parity", "test_broadcast_sequence", "test_dense_pipeline",
             "test_native_pipeline", "test_pipeline_evidence", "test_hierarchy", "test_adaptive",
             "test_joint", "test_joint_live", "test_pair_wait", "test_dp_phase", "test_dp_prefix", "test_dp_proof", "test_adaptive_wait", "test_frame_production", "test_slow_settings",
         )),
@@ -107,7 +107,7 @@ NATIVE = (
     "CMakeLists.txt", "src/misc/ccld.cc", "src/enqueue.cc",
     "src/include/ccld_launch_fence.h", "src/include/ccld_pending.h",
     "src/include/ccld_frame_pool.h", "src/include/ccld_budget.h", "src/include/ccld_queue.h",
-    "src/include/ccld_log.h", "src/include/ccld_plan.h",
+    "src/include/ccld_log.h", "src/include/ccld_global_rank.h", "src/include/ccld_plan.h",
     "src/include/ccld_pp/ccld_pp_endpoint.h",
     "src/include/ccld_pp/ccld_pp_endpoint.inc",
     "src/include/ccld_pp/ccld_pp_submit.inc",

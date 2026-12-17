@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Format CCL-D diagnoses. Also usable standalone on existing analysis.jsonl."""
+from __future__ import annotations
+
+import argparse
+import json
+from collections import Counter
+from pathlib import Path
+
+RANK_LISTS = ('roots', 'compute_roots', 'communication_roots', 'compute_candidates',
+              'communication_candidates', 'candidate_ranks', 'missing_ranks', 'unknown_ranks')
+HEAD = ('kind', 'global_roots', 'roots', 'comm_hash', 'op_count', 'category',
+        'rank_mapping_status', 'rank_scope', 'group', 'candidate_kind', 'rank', 'global_rank')
+INTERMEDIATE = {'detected', 'group_candidate', 'skipped', 'resolved', 'overlapping_wait'}
+
+
+def valid_rank(value):
+    return type(value) is int and 0 <= value < 2147483647
+
+
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f'duplicate mapping for {key}')
+        result[key] = value
+    return result
+
+
+class RankMaps:
+    """One training job. Resolve only complete, injective communicator maps."""
+    def __init__(self, path=None):
+        self.size, self.world, self.members, self.conflicts = {}, {}, {}, set()
+        if path:
+            data = json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=unique_pairs)
+            if not isinstance(data, dict):
+                raise ValueError('rank map must be an object keyed by comm_hash')
+            for comm, ranks in data.items():
+                if (not comm or not isinstance(ranks, list) or not ranks or
+                        not all(map(valid_rank, ranks)) or len(ranks) != len(set(ranks))):
+                    raise ValueError(f'invalid or duplicate global ranks for {comm}')
+                self.members[comm] = dict(enumerate(ranks))
+                self.size[comm] = len(ranks)
+
+    def observe(self, e):
+        c = str(e['comm_hash'])
+        n = e['world_size']
+        if self.size.setdefault(c, n) != n:
+            self.conflicts.add(c)
+        if e.get('event') != 'comm_init' or 'global_rank' not in e:
+            return
+        g, w, r = e['global_rank'], e.get('global_world_size'), e['rank']
+        if (not valid_rank(g) or not valid_rank(r) or r >= n or
+                (w is not None and (type(w) is not int or w < n or g >= w or w > 2147483647 or
+                                    self.world.setdefault(c, w) != w))):
+            self.conflicts.add(c)
+            return
+        if self.members.setdefault(c, {}).setdefault(r, g) != g:
+            self.conflicts.add(c)
+
+    def resolve(self, c):
+        m = self.members.get(c, {})
+        if (c in self.conflicts or len(set(m.values())) != len(m) or
+                (c in self.world and any(g >= self.world[c] for g in m.values()))):
+            return 'conflict', None
+        if not m or len(m) != self.size.get(c):
+            return 'unresolved', None
+        return 'verified', m
+
+    def enrich(self, item):
+        if (item.get('rank_scope', 'communicator') != 'communicator' or 'comm_hash' not in item
+                or not any(k in item for k in RANK_LISTS + ('rank',))):
+            return item
+        c = str(item['comm_hash'])
+        if c not in self.size and item.get('rank_scope') == 'communicator' and item.get(
+                'rank_mapping_status') in ('verified', 'conflict', 'unresolved'):
+            # Formatting already enriched results must not erase the recorded identity.
+            return {**{k: item[k] for k in HEAD if k in item}, **item}
+        status, mapping = self.resolve(c)
+        fields = {k: item[k] for k in RANK_LISTS if k in item}
+        if any(not isinstance(rs, list) for rs in fields.values()):
+            raise ValueError('expected rank lists in communicator result')
+        if 'rank' in item and item['rank'] is not None:
+            fields['rank'] = [item['rank']]
+        if mapping and (item.get('rank_mapping_status') == 'conflict'
+                        or any(not valid_rank(r) or r not in mapping for rs in fields.values() for r in rs)
+                        or (item.get('group') == 'ring' and item.get('rate_scores')
+                            and set(map(str, mapping)) != set(map(str, item['rate_scores'])))):
+            status, mapping = 'conflict', None
+        if mapping and item.get('rank_mapping_status') == 'verified':
+            for k, rs in fields.items():
+                old = item.get('global_' + k)
+                if old is not None and [mapping[r] for r in rs] != ([old] if k == 'rank' else old):
+                    status, mapping = 'conflict', None
+                    break
+        row = dict(item, rank_scope='communicator', rank_mapping_status=status)
+        for key, ranks in fields.items():
+            value = [mapping[r] for r in ranks] if mapping else None
+            row['global_' + key] = value[0] if key == 'rank' and value else value
+        return {**{k: row[k] for k in HEAD if k in row}, **row}
+
+
+def compact(row):
+    header = {k: row[k] for k in HEAD if k in row}
+    op = (row.get('operation_profile') or {}).get('op')
+    if op:
+        header['op'] = op
+    for k in ('reason', 'baseline_warning', 'entry_check', 'evidence_scope', 'method'):
+        if k in row:
+            header[k] = row[k]
+    for k in ('compute_candidates', 'candidate_ranks', 'missing_ranks', 'unknown_ranks',
+              'compute_roots', 'communication_roots', 'communication_candidates'):
+        if not row.get(k) or row[k] == row.get('roots'):
+            continue
+        if k == 'communication_candidates' and row.get('kind') == 'S1':
+            continue
+        header[k] = row[k]
+        if row.get('global_' + k) is not None:
+            header['global_' + k] = row['global_' + k]
+    return header
+
+
+def dumps(item):
+    return json.dumps(item, ensure_ascii=False, separators=(',', ':'))
+
+
+def add_output_arguments(parser):
+    parser.add_argument('--rank-map', type=Path, help='JSON {comm_hash: [global rank in communicator order, ...]}')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--summary-only', action='store_true', help='compact JSONL, omit intermediate decisions')
+    mode.add_argument('--report', action='store_true', help='text report, first line is the result, then nonrepeated evidence')
+    mode.add_argument('--group-summary', action='store_true', help='one JSON line per communicator, operation signature and kind')
+
+
+def format_rows(rows, maps, args):
+    groups = {}
+    for original in rows:
+        if (args.summary_only or args.group_summary) and original.get('kind') in INTERMEDIATE:
+            continue
+        row = maps.enrich(original)
+        if args.group_summary:
+            profile = row.get('operation_profile')
+            key = (row.get('comm_hash'), row.get('category'), row.get('kind'), row.get('group'),
+                   json.dumps(profile, sort_keys=True), row.get('rank_mapping_status'))
+            header, counts = groups.setdefault(key, (
+                {k: row[k] for k in HEAD if k in row and k not in
+                 ('global_roots', 'roots', 'op_count', 'rank', 'global_rank', 'candidate_kind')}, Counter()))
+            if profile:
+                header['operation_profile'] = profile
+            counts[tuple(row.get('roots', ())), tuple(row.get('global_roots') or ())] += 1
+        elif args.report:
+            first = {k: v for k, v in compact(row).items()
+                     if k in ('kind', 'global_roots', 'roots', 'comm_hash', 'op_count', 'op',
+                              'rank_mapping_status', 'candidate_kind', 'category')}
+            detail = {k: v for k, v in row.items() if k not in first}
+            if 'op' in first:
+                detail['operation_profile'] = {k: v for k, v in row['operation_profile'].items() if k != 'op'}
+            for k in ('compute_roots', 'communication_roots', 'missing_ranks'):
+                if not row.get(k) or row[k] == row.get('roots'):
+                    detail.pop(k, None)
+                    detail.pop('global_' + k, None)
+            yield ' '.join(f'{k}={dumps(v)}' for k, v in first.items())
+            for k, v in detail.items():
+                if v is not None and v != [] and v != {}:
+                    yield f'  {k}={dumps(v)}'
+        else:
+            yield dumps(compact(row) if args.summary_only else row)
+    for header, counts in groups.values():
+        header['records'] = sum(counts.values())
+        # A histogram of per-record sets, never their union as a new diagnosis.
+        header['root_sets'] = [dict(global_roots=list(g) if header.get('rank_mapping_status') == 'verified' else None,
+                                    roots=list(r), records=n) for (r, g), n in counts.most_common()]
+        yield dumps(header)
+
+
+def read_rows(path):
+    with path.open(encoding='utf-8') as src:
+        for i, line in enumerate(src, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict) or 'category' not in row or 'event' in row:
+                raise ValueError(f'{path}:{i}: expected analyzer output, not a telemetry stream')
+            yield row
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('analysis', type=Path)
+    add_output_arguments(parser)
+    args = parser.parse_args()
+    try:
+        maps = RankMaps(args.rank_map)
+        for line in format_rows(read_rows(args.analysis), maps, args):
+            print(line)
+    except (ValueError, OSError, TypeError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == '__main__':
+    main()

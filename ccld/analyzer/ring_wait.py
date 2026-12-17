@@ -540,6 +540,9 @@ class RingWaitAttribution:
         if item is None or not all(state.get('wait_probe') is True for state in states.values()):
             self.rounds.clear()
             return item
+        if item.get('candidate_kind') == 'S1' and item.get('entry_check'):
+            self.rounds.clear()
+            return item
         kind = item['kind']
         mixed = kind == 'S3' or (kind == 'S1' and
                 item['t_min_ms'] > item['t_base_ms'] * (1 + self.slow_threshold))
