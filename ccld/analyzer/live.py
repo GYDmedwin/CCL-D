@@ -17,6 +17,7 @@ from .ccld_analyze import (acknowledged_exclusion, add_decision_arguments, add_l
                            completion_checkpoint, decision_config, exclusion_report, matches_fence_entry, result_common,
                            SlowWindows, UNOBSERVED_COLLECTIVE)
 from .clock_bounds import ClockBounds
+from .results import RankMaps
 from .cross_domain import CrossDomainWaits, missing_at
 from .wait_history import WaitHistory, TRANSPARENT
 from .tree_s1_vote import CLASSIFIED, vote
@@ -70,7 +71,8 @@ class Communicator:
     RANK_LOSS_GRACE_NS = 1_000_000_000
 
     def __init__(self, comm, world, cfg, emit, clocks=None):
-        self.comm, self.world, self.cfg, self.emit = comm, world, cfg, emit
+        self.comm, self.world, self.cfg, self.output = comm, world, cfg, emit
+        self.rank_maps = RankMaps()
         self.clocks = clocks
         self.observed = {}
         self.rank_hosts = {}
@@ -87,8 +89,11 @@ class Communicator:
         self.unobserved_collective = None
         self.last_blocked_signature = None
         self.admission_reported = None
-        self.window = SlowWindow(comm, cfg, emit)
+        self.window = SlowWindow(comm, cfg, self.emit)
         self.gap = False
+
+    def emit(self, item):
+        self.output(self.rank_maps.enrich(item))
 
     def mark_gap(self, op, reason, **fields):
         if self.gap:
@@ -110,6 +115,7 @@ class Communicator:
             self.mark_gap(op, 'inconsistent communicator size')
             return
         if kind == 'comm_init':
+            self.rank_maps.observe(event)
             if rank in self.observed:
                 self.mark_gap(op, 'duplicate rank stream for a communicator')
             self.observed[rank] = 0
@@ -543,7 +549,7 @@ def emit(item):
         from ..tools.trace_agent import notify
         notify('observer')
         item = dict(item, observer_mono_ns=now, timing_note='analyzer local observation time')
-    print(json.dumps(item, sort_keys=True), flush=True)
+    print(json.dumps(item), flush=True)
 
 
 async def refresh_clocks(endpoints, token, clocks, stop):

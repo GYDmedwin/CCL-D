@@ -10,6 +10,7 @@
 #include "ccld_frame_pool.h"
 #include "ccld_budget.h"
 #include "ccld_log.h"
+#include "ccld_global_rank.h"
 #include "ccld_launch_fence.h"
 #include "ccld_pp_endpoint.h"
 #include "ccld_pending.h"
@@ -1613,6 +1614,7 @@ void ccldInit(struct ncclComm* comm) {
 
   state->queueSlots = state->logQueue->slots();
   CcldLogEvent init = ccldLogBase(state, CcldLogInit, 0, ccldNow());
+  ccldLogGlobalRank(init, std::getenv("RANK"), std::getenv("WORLD_SIZE"));
   init.reserved = state->initialFrames;
   init.frameBytes = state->preparedFrameBytes ? state->preparedFrameBytes : state->pool.at(0).frame.bytes;
   init.frameChannels = state->frameChannels;

@@ -2,6 +2,7 @@ import ctypes
 import json
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,36 @@ def event(kind):
 
 
 class BinaryTraceDecoderTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('c++'), 'requires a host C++ compiler')
+    def test_native_launcher_pair_round_trip(self):
+        program = r"""
+#include "ccld_global_rank.h"
+#include <cassert>
+int main() {
+  CcldLogEvent e{};
+  e.magic = 0x444c4343;
+  e.version = 1;
+  e.type = CcldLogInit;
+  e.nranks = 8;
+  e.rank = 3;
+  const char* invalid[] = {nullptr, "", "-1", "+1", "1a", "32", "2147483648"};
+  for (auto r : invalid) {
+    ccldLogGlobalRank(e, r, "32");
+    assert(!e.algorithm[0]);
+  }
+  ccldLogGlobalRank(e, "1", "4");
+  assert(!e.algorithm[0]);
+  ccldLogGlobalRank(e, "21", "32");
+  std::fwrite(&e, 1, sizeof(e), stdout);
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            exe = Path(directory) / 'rank'
+            subprocess.run(['c++', '-std=c++14', '-I', str(ROOT.parent / 'src/include'),
+                            '-x', 'c++', '-', '-o', str(exe)], input=program.encode(), check=True)
+            record = decode_record(subprocess.check_output([str(exe)]))
+        self.assertEqual((record['rank'], record['global_rank'], record['global_world_size']), (3, 21, 32))
+
     def test_init_decodes_new_frame_capacity_and_old_records(self):
         e = event(1)
         self.assertEqual(decode_record(bytes(e))['frame_blocks'], 8)

@@ -20,14 +20,16 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
+    from .results import RankMaps, add_output_arguments, format_rows
     from .adaptive_wait import RollingTimes
-    from .admission import RankAdmission
+    from .admission import RankAdmission, late_entry_set
     from .ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
     from .tree_hang import tree_hang
     from .tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown
 else:
+    from results import RankMaps, add_output_arguments, format_rows
     from adaptive_wait import RollingTimes
-    from admission import RankAdmission
+    from admission import RankAdmission, late_entry_set
     from ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
     from tree_hang import tree_hang
     from tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown
@@ -507,7 +509,7 @@ def completed_mismatch(comm, op, states, world):
     return item
 
 
-def slow_decision(comm, op, states, label, window, members, cid, base, baseline, detections, cfg):
+def slow_decision(comm, op, states, label, window, members, cid, base, baseline, detections, cfg, rank_hosts=None):
     durs = {r: states[r]['duration_ns'] / 1e6 for r in members}
     tmax, tmin = max(durs.values()), min(durs.values())
     ratio = (tmax-base)/base
@@ -528,17 +530,26 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
                              baseline == 'dynamic' and tmin > base * (1 + cfg.slow_threshold))
         if entry_gap_ms is None and not uniform_tree_slow:
             return None
+    cohort, check, gap = (), None, None
+    if (label == 'ring' and baseline == 'dynamic' and p > cfg.beta and len(members) > 2
+            and len(states) == len(members) and len(comp) < len(members)):
+        profile = operation_profile(states[members[0]])
+        if (profile and profile[0] in ('allreduce', 'allgather', 'reducescatter')
+                and all(operation_profile(states[r]) == profile for r in members)):
+            cohort, check, gap = late_entry_set(states, durs, rank_hosts or {}, base, cfg.slow_threshold)
+            if check == 'verified_local_entry':
+                comp = cohort
     detection_key = f'{label}:uniform' if uniform_tree_slow else label
     if label == 'ring':
         # A communication slowdown can leave one skewed round as ranks
         # recover. It cannot corroborate a new, isolated late entrant.
-        entry = p > cfg.beta and tmin <= base * (1 + cfg.slow_threshold) and len(comp) == 1
-        if not entry or detections.get('ring:entry_rank') != comp[0]:
+        entry = p > cfg.beta and tmin <= base * (1 + cfg.slow_threshold) and (len(comp) == 1 or gap is not None)
+        if not entry or detections.get('ring:entry_rank') != tuple(comp):
             detections.pop('ring:entry', None)
             detections.pop('ring:entry_rank', None)
         if entry:
             detection_key = 'ring:entry'
-            detections['ring:entry_rank'] = comp[0]
+            detections['ring:entry_rank'] = tuple(comp)
             detections.pop(label, None)
     detections[detection_key] += 1
     item = result_common(comm, op, 'slow')
@@ -567,6 +578,16 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
         kind, roots = ('S3', sorted(set(comp+comm_roots))) if comm_roots else ('undetermined', [])
     item.update(kind=kind, roots=roots, p=p, compute_roots=comp,
                 communication_roots=comm_roots, rate_metric=cfg.rate_metric, rate_scores=rates)
+    if check and kind == 'S1':
+        item['entry_check'] = check
+        if gap is not None:
+            item.update(method='ring_late_entry_set', entry_gap_ms=gap,
+                        evidence_scope='collective_admission')
+        elif check == 'inconsistent_entry_or_completion' or len(comp) > 1:
+            item.update(kind='undetermined', roots=[], compute_roots=[], candidate_kind='S1',
+                        compute_candidates=cohort, reason='unverified multi-rank admission')
+        else:
+            item['compute_candidates'] = sorted(set(cohort) - set(comp))
     if label == 'ring' and kind == 'S2' and not all(states[r].get('wait_probe') for r in members):
         # A low sampled rate can reflect queuing before any visible primitive.
         # Preserve the candidate when only the entry-to-first-sample interval
@@ -890,18 +911,18 @@ class SlowWindows:
                 if pair:
                     vote = dp_vote
                 profile.winners[label] = (score, op, states, members, channel, group_base,
-                                          source, bounds, admission, adjacent, vote, pair)
+                                          source, bounds, admission, adjacent, vote, pair, rank_hosts)
 
     def decisions(self):
         for key, profile in sorted(self.profiles.items()):
             for label, data in sorted(profile.winners.items()):
-                _, op, states, members, channel, base, source, bounds, admission, adjacent, vote, pair = data
+                _, op, states, members, channel, base, source, bounds, admission, adjacent, vote, pair, rank_hosts = data
                 item = None
                 if adjacent and label == 'ring' and source == 'dynamic':
                     item = overlapping_wait(self.comm, op, states, adjacent, base, profile, self.window, self.cfg)
                 if item is None:
                     item = slow_decision(self.comm, op, states, label, self.window, members, channel,
-                                         base, source, profile.detections, self.cfg)
+                                         base, source, profile.detections, self.cfg, rank_hosts)
                 if pair:
                     if profile.pair is None:
                         profile.pair = PairVotes()
@@ -1189,10 +1210,13 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
     return output
 
 
-def analyze(events: list[dict], cfg: Config) -> list[dict]:
+def analyze(events: list[dict], cfg: Config, *, rank_maps=None) -> list[dict]:
     grouped = defaultdict(list)
     for event in events:
-        grouped[str(event['comm_hash'])].append(event)
+        comm = str(event['comm_hash'])
+        if rank_maps is not None and (event['event'] == 'comm_init' or comm not in grouped):
+            rank_maps.observe(event)
+        grouped[comm].append(event)
     return [result for comm, records in sorted(grouped.items()) for result in analyze_comm(comm, records, cfg)]
 
 
@@ -1333,11 +1357,18 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('paths', nargs='+', type=Path, help='JSONL, native .ccldbin or archived .ccldt files or directories')
     add_decision_arguments(p)
+    add_output_arguments(p)
     p.add_argument('--flush-last-window', action='store_true', help='analyze incomplete last window (offline experiments)')
     p.add_argument('--follow', action='store_true', help='poll for complete new JSONL lines')
     p.add_argument('--fault-events', nargs='*', type=Path, default=[], help='injector .ndjson files/directories for same-host live latency')
     p.add_argument('--poll-s', type=float, default=1)
     args = p.parse_args()
+    if args.follow and args.group_summary:
+        p.error('--group-summary requires a completed input')
+    try:
+        maps = RankMaps(args.rank_map)
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
     if not math.isfinite(args.poll_s) or args.poll_s <= 0:
         p.error('--poll-s must be positive')
     cfg = decision_config(p, args, args.flush_last_window)
@@ -1359,13 +1390,19 @@ def main() -> int:
         if problems and any(p.suffix in ('.ccldt', '.ccldbin') or p.is_dir() for p in files):
             return 1  # never diagnose a subset after a corrupt archive
         markers = load_fault_markers(args.fault_events) if args.follow else []
-        for item in analyze(events, cfg):
+        output = []
+        for item in analyze(events, cfg, rank_maps=maps):
             if args.follow and sys.platform.startswith('linux') and item.get('category') in ('hang', 'slow'):
                 item = annotate_live_latency(item, events, markers, socket.gethostname(), time.monotonic_ns())
             key = (item.get('comm_hash'), item.get('op_count'), item.get('category'), item.get('kind'), item.get('group'), item.get('window'), item.get('rank'), tuple(item.get('roots', [])))
+            if args.follow:
+                key += (maps.resolve(str(item.get('comm_hash')))[0],)
             if not args.follow or key not in emitted:
-                print(json.dumps(item, ensure_ascii=False, sort_keys=True), flush=True)
-                emitted.add(key)
+                output.append(item)
+                if args.follow:
+                    emitted.add(key)
+        for line in format_rows(output, maps, args):
+            print(line, flush=True)
         if not args.follow:
             return 1 if problems else 0
         time.sleep(args.poll_s)
