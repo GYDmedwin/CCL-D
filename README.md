@@ -9,6 +9,32 @@ CPU analyzer pulls those records over the job network.
 
 [Paper](https://doi.org/10.1145/3774934.3786429) · [NCCL version](https://github.com/GYDmedwin/CCL-D/tree/main) · [Validation results](RESULTS.md)
 
+### Bounded offline recording with a continuous analyzer
+
+Use [the deployment kit](tools/ccld-deploy/README.md) for a foreground
+training launcher on each node. With the instrumented RCCL library built
+and the environment set as described in the [deployment guide](tools/ccld-deploy/DEPLOYMENT.md),
+run this single-node example from the checkout root:
+
+```bash
+export CCLD_HOME="$PWD"
+export CCLD_RUN="$PWD/ccld-watch-$(date +%Y%m%d-%H%M%S)-$$"
+unset CCLD_OFFLINE_KEEP_OPS
+export CCLD_OFFLINE_KEEP_SECONDS=600 CCLD_OFFLINE_MAX_MIB=512
+python3 tools/ccld-deploy/ccld_run.py offline --watch -- bash train_node.sh
+```
+
+Node 0 reads committed batches from each rolling store. It appends decisions
+to `watch.jsonl` and reports progress in `watch-status.json`. Check
+`finished.json` and the coverage flags before interpreting a quiet run.
+Writers defer expiry of unread operations when space permits. Hard disk
+pressure can still shorten history. Results and logs use separate space.
+A restart relearns context from the retained suffix.
+
+Multi-node jobs need a shared filesystem with reliable SQLite and file
+locks. Use TCP agents for node-local storage. Omit `--watch` for manual
+post-training replay. The native raw output path below remains unbounded.
+
 ### Online Dense diagnostics on RCCL
 
 The [opt-in GPT example](experiments/dense-online/README.md) tracks wait
@@ -452,12 +478,24 @@ profile and diagnosis on closed inputs. Separate observations of [1] and
 line and supporting fields below it. The report is plain text.
 
 For dynamic-baseline Ring AllReduce, AllGather and ReduceScatter, S1 can
-identify multiple late entrants in one operation. Their short durations
-must be separated from long waits, with earlier waiting peers and a
-release witness on each entrant's host. Repetition counts follow the set,
-even when the shortest member changes. Use complete per-rank traces with
-`comm_init`, start and completion times. Rates alone cannot confirm a second
-entrant. The result identifies late entry at the collective boundary, not
+identify multiple late entrants in one operation. Each host normally needs
+an earlier waiting peer whose completion confirms release. For nonempty
+Ring AllReduce with signature baselines, a host may have only late entrants.
+In that case the analyzer bounds entry order using local elapsed times from
+at least two prior complete, healthy operations of the same signature.
+It widens these bounds for drift without subtracting timestamps on different
+hosts. With `entry_check=verified_collective_bounds`, `entry_gap_ms` is a
+lower bound. An unverified cohort without a local witness remains a candidate.
+Unverified observations do not count toward a subsequent S1 confirmation.
+With rolling signature baselines, an AllReduce entered after its predecessor
+completed on every rank can have a different reference from queued calls.
+The additional late-entry path requires a separated cohort and prior
+collective bounds. It does not reduce the threshold for communication faults.
+Repetition follows the entrant set even when the shortest member changes.
+A `detected` row can carry provisional `global_compute_candidates` with
+empty roots while waiting for repetition.
+Use per-rank traces with `comm_init`, start and completion times.
+The result identifies late entry at the collective boundary, not
 the underlying cause in the training framework. A summary cannot recover
 unrecorded timings. Summary filtering never changes the alert policy.
 

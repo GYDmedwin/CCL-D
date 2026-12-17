@@ -1,0 +1,120 @@
+# CCL-D 滚动离线采集与常驻分析
+
+适用于 Linux 上的 RCCL 训练。使用个人仓库 `rccl` 分支中的 `tools/ccld-deploy` 和同版分析器。原生库沿用 `57521ec` 的代码。分析器和脚本请用本次交付的同一版本，需要带 sqlite3 的 Python 3.10 或更新版本。包内提供启动脚本、部署说明和 CPU 测试，配套源码与 librccl 另备。构建与环境配置见 [部署手册](DEPLOYMENT.md) 第 2 节。
+
+[下载部署手册 PDF](CCL-D-RCCL-Deployment.pdf) · [实机验证记录](VALIDATION.md)
+
+## 从已有的离线命令升级
+
+在新版启动器的 `offline` 后加 **`--watch`**。每台机器运行一次启动器，保留原训练参数和组网方式。每次训练使用新目录。节点 0 自动启动一个 CPU 分析进程，在所有节点结束后读完已提交的批次并退出。单机无需填写套接字、IP 或端口。
+
+```bash
+export CCLD_HOME=/shared/apps/CCL-D
+export KIT="$CCLD_HOME/tools/ccld-deploy"  # 独立安装时指向解压后的脚本目录
+export CCLD_LIB="$CCLD_HOME/build-ccld-gfx936/librccl.so.1.0"
+export PYTHONPATH="$CCLD_HOME${PYTHONPATH:+:$PYTHONPATH}"
+export CCLD_RUN="$PWD/ccld-$(date +%Y%m%d-%H%M%S)-$$"
+
+# 以下两项为示例。按时间保留时不需要填写每个通信组的次数。
+unset CCLD_OFFLINE_KEEP_OPS
+export CCLD_OFFLINE_KEEP_SECONDS=600
+export CCLD_OFFLINE_MAX_MIB=512
+
+python3 "$KIT/ccld_run.py" offline --watch -- bash train_node.sh
+```
+
+替换路径和最后的原训练命令。脚本应在前台运行至本机所有训练进程退出。若不需要常驻分析，移除 `--watch` 即可。默认未设置保留策略时，按每个通信组每个 Rank 最近 4096 次通信保留，每节点预算为 256 MiB。
+
+### 双机 Slurm 示例
+
+在已有分配内执行，沿用上面的路径和保留配置，统一设置一次新的共享目录。脚本原本若含 srun，请将包装命令放到每节点实际执行训练的那一层，避免重复启动。
+
+```bash
+export CCLD_RUN="/shared/jobs/$USER/ccld-${SLURM_JOB_ID}-$(date +%s)"
+srun --nodes=2 --ntasks=2 --ntasks-per-node=1 --export=ALL \
+  bash -c 'exec python3 "$KIT/ccld_run.py" offline --watch \
+    --nodes 2 --index "$SLURM_NODEID" -- bash train_node.sh'
+```
+
+请核对训练端 `MASTER_ADDR` 是实际运行 torchrun 节点编号 0 的主机。Slurm 可能重排节点，分配内可先用 `scontrol show hostnames "$SLURM_STEP_NODELIST"` 核对作业步骤的顺序，或查看 `node-ready-0.json`。训练的 `MASTER_PORT` 由原训练脚本配置，同一任务各机保持一致。
+
+多机要求所有节点看到同一个专用目录，支持可靠的跨主机 SQLite 文件锁、独占锁、缓存一致性和原子重命名。上线前确认站点文件系统满足要求。若各机只写本地盘或文件锁不可靠，请选原有 `online` 模式。不要关闭数据库锁。请保留每个滚动库旁的 `recent.txn` 文件。采集器和分析器通过它错开短事务，运行期间不能删除或替换。
+
+## 训练中查看结果
+
+运行中查看，或在任务结束后检查。请在同一环境的另一个终端把 `CCLD_RUN` 设为启动器打印的目录。无需指定每个 Rank 的文件。
+
+```bash
+python3 "$KIT/deploy.py" status
+tail -f "$CCLD_RUN/watch.jsonl"
+```
+
+按 Ctrl+C 结束查看。若只读摘要，可随时对当前结果运行下面的命令。
+
+```bash
+python3 -m ccld.analyzer.results "$CCLD_RUN/watch.jsonl" --summary-only
+```
+
+| 文件 | 应核对的内容 |
+| --- | --- |
+| `watch.jsonl` | 常驻分析结果，按行追加。看 `kind`、`comm_hash`、`op_count`、`roots` 和 `global_roots`。仅在 `rank_mapping_status=verified` 时采用全局编号。空文件可能表示正在学习基线。 |
+| `watch-status.json` | `state` 为 watching、rebuilding、resyncing、finished、stopped 或 error。逐节点比较 `cursor` 与 `committed`。记录的是最近一次检查的进度，运行中还需确认 `updated_ns` 在刷新。 |
+| `watch.log` | 自动启动、结束标记和异常原因。 |
+| `rolling/node-编号/recent.sqlite` | 按节点保留的压缩原始记录。不要在训练时拷贝、清空、手工改写或替换数据库。 |
+| `finished.json` | 自动模式收尾报告。核对所有 `training_exit_codes`、`basic_checks_ok`，以及 `watch.state=finished`、`watch.coverage_ok=true`。 |
+
+`detected` 等中间结论和 `provisional` 暂定结果需要更多证据。出现 `coverage_gap` 或 `coverage_ok=false` 时，不能依据缺失数据确认根因或宣布健康。训练进程返回 0 只说明训练本身正常退出。
+
+### 解释多 Rank 的 S1
+
+当 `kind=detected` 且 `roots=[]` 时，即使有 `global_compute_candidates`，也仅表示候选。达到重复要求后才可能输出正式根因。
+
+同一次通信有多名晚入场成员时，先核对同机其他成员的入场和结束记录。同一台机器上若全组成员都晚入场，动态签名基线下的 Ring AllReduce 还可用此前至少两次同签名、完整且耗时正常的操作估计时间差的上下界。仅比较各自机器的经过时间，并对时钟漂移留余量。若 `entry_check=verified_collective_bounds`，`entry_gap_ms` 是入场差的保守下界。无本机参照且跨机证据不足时，候选集合不应当作定责结果。
+
+跨机时，同一组、同一签名的 Ring AllReduce 也可能处于不同排队状态。当每个成员都已完成前一笔操作才提交本次通信时，可单独学习这类操作的正常耗时。只有晚入场间隔与历史证据同时成立，才启用补充判定。结果中的 `baseline_scope=signature_without_pending_predecessor` 标识这条路径，普通通信慢的阈值保持原值。
+
+`S1` 表示在通信边界观察到晚入场，具体原因需结合更早的通信、计算和主机调度记录。不同通信组分别输出。相同训练步内多个组的结果不能直接合并成同一条通信故障。
+
+## 读取节奏与保留策略
+
+- 每节点一个记录进程接收本机 Rank 的数据，按批量或约半秒的定时条件提交。分析器用只读短事务取得新增压缩块，释放读锁后再解码。追平时默认约隔 0.2 秒查询，积压时连续读取。汇总不使用 CCL-D 的 TCP 端口。训练和共享文件系统仍会使用各自的网络。
+- 记录进程将本机接收与落盘分开。积压时合并并无损压缩完整记录，待处理队列每节点限制在 128 MiB 有效载荷、最多 4096 块。它占主机内存，与磁盘预算分开。可在各节点的 `status.json` 查看 `receive_peak_bytes` 和 `receive_compressed_blocks`。持续积压、断流或重连会导致覆盖检查失败，需查看 `collector-编号.log`、检查 CPU 和共享存储性能。切勿将失败当作无异常。
+- 原分析器持续维护动态基线、慢故障窗口和未结束操作。仅当各节点都已追到所读的提交位置，才允许依据暂缺成员判断 Hang。提交间隔、读取间隔与诊断阈值各自独立。默认慢故障窗口 60 秒，Hang 阈值 300 秒。文件可见性及分析处理时间会增加延迟。可在 `--` 前添加 `--analyzer-arg=--poll-s=0.5` 调整查询间隔。
+- 600 秒是保留目标。每节点 512 MiB 的示例预算包含滚动库的事务空间，**自动 --watch 模式会保护还没读到的数据**。分析器按节点确认批次，记录进程根据确认位置暂缓清理，因此实际保留范围可能临时超过时间或次数目标。分析器追平后恢复清理。仍在执行的操作也会占用空间。容量紧张时以空间预算为先，可能回收未读的已完成记录并报告缺口。复核 `rolling/node-编号/status.json` 的 `pressure_evictions`、`source_drops`。如盘满或未完成操作挤占预算，检查采集日志和覆盖状态。
+- 原始记录滚动回收后，已经写出的诊断结果仍能查看。结果文件、日志和人工导出另占空间，未纳入滚动库预算。运行中请勿截断或轮换 `watch.jsonl`，分析器恢复时会校验它的长度。长期训练需监测剩余空间。
+
+节点结束时会在数据库中提交结束标志，分析器确认所有库均结束且追平才正常退出。检查各节点 `rolling/node-编号/status.json` 的 `reader_ack` 与 `watch_head`。前者是记录进程封存前看到的最近一次确认位置，`delayed_trims` 表示为保护未读数据推迟清理的次数。结束前等待确认有时限，是否最终读完以 `watch-status.json` 的进度、状态和覆盖为准。
+
+**需要复算时请留足基线历史。** 即使目标操作仍在，较早的基线和重复证据也可能已过期。训练期间保存的 `watch.jsonl` 用于核对当时的结论。只回放剩余记录会重新学习，可能漏掉当时已确认的异常。参见[实机复验](VALIDATION.md#最终分析器实机复验)。
+
+## 中断与恢复
+
+1. 自动模式下，节点 0 的启动器在训练期间检测到分析进程被 SIGKILL 后，会尝试重启一次。手工停止、损坏数据等情况不会反复重启。监测进程异常退出会提示检查，已在运行的训练继续执行。
+2. 已使用**本包**启动普通滚动离线训练时，也可在节点就绪后手动启动一个分析进程。停掉的分析器用同一命令恢复。自动启动时使用的诊断参数会从作业目录读取。手工接入未启用 --watch 的已有作业时，记录进程仍按原保留策略清理，无法追溯保护已过期的数据。若首次手工追加了诊断参数或环境设置，恢复时请保持相同。只允许一个实例写同一作业的结果。
+
+```bash
+python3 "$KIT/follow.py" "$CCLD_RUN"
+```
+
+3. 正常轮询仅取增量。进程首次接入、重启或发生覆盖缺口时，使用仍保留的历史重建内存状态，重建已处理区间时抑制重复告警。若旧历史已回收，`baseline_rebuilt_after_trim=true` 提醒重新检查基线样本是否充足。无法承诺与未中断运行完全等价。
+4. 若清理越过未读批次，记录 `coverage_gap`，丢弃旧的未决状态，从各成员仍能共同覆盖的范围重建。已有缺口标记保持到作业结束。30 秒内持续超过 3 次重新同步尝试将停止分析并提示扩容。数据库损坏或作业身份改变也会停止。已被回收的证据无法还原。
+
+## 训练后独立复核
+
+```bash
+python3 "$KIT/deploy.py" replay
+cat "$CCLD_RUN/retention.json"
+```
+
+回放从仍保留的记录重新学习基线，输出 `analysis.jsonl`，与 `watch.jsonl` 分开。若曾调整诊断参数，回放时也需在 `replay --` 后传入相同的诊断选项。若共同窗口过短，回放可能无法重现旧告警，甚至只返回覆盖缺口。需要事后核验原始证据时，请预留足够的时间范围和容量。回放入口保护已有输出，重复试验请使用独立输出路径。
+
+本功能只适用于本包生成的滚动库。旧滚动库继续用配套的回放入口。原生 `.ccldbin`、`--full-trace` 与 `online` 不使用 `--watch`。此版本未提供在线模式的跨主机时钟校准。
+
+## 无卡自检
+
+```bash
+cd "$KIT"
+python3 -m unittest -v test_rolling test_follow
+```
+
+实测范围见 [验证记录](VALIDATION.md)。升级请整体替换启动包，并使用新的作业目录。

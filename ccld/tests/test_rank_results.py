@@ -49,6 +49,63 @@ def run(rows, repeats=1):
 
 
 class LateEntry(unittest.TestCase):
+    @staticmethod
+    def mixed_queue(overlap=False):
+        # Same signature, two hosts with unrelated monotonic origins. Every
+        # burst has an idle first operation, then long queued operations.
+        rows = fixture([[] for _ in range(47)], skew=True)
+        for e in rows[8:]:
+            cycle, pos = divmod(e['op_count'] - 1, 4)
+            clock = cycle * 100_000_000 + (70_000_000_000 if e['rank'] >= 4 else 0)
+            if pos:
+                start, end = pos * 400_000, (21 + pos) * 1_000_000
+            elif cycle >= 10:
+                start = 15_000_000 if e['rank'] == 3 else 0
+                end = 17_000_000
+                if overlap:
+                    start -= 80_000_000
+                    end -= 80_000_000
+            else:
+                start, end = 0, 2_000_000
+            e.update(start_mono_ns=clock + start, mono_ns=clock + end, duration_ns=end - start)
+        return rows
+
+    def test_queued_latency_cannot_mask_proven_idle_entry(self):
+        def check(rows, adaptive):
+            return analyze(rows, Config(baseline_scope='signature', baseline_rounds=8,
+                           rolling_baseline=adaptive, repeats=2, window_s=.05, flush_last_window=True))
+        rows = self.mixed_queue()
+        self.assertEqual(check(rows, False), [])
+        first, second = check(rows, True)
+        self.assertEqual((first['kind'], first['roots'], first['compute_candidates']),
+                         ('detected', [], [3]))
+        self.assertEqual((second['kind'], second['roots']), ('S1', [3]))
+        self.assertEqual(second['entry_check'], 'verified_collective_bounds')
+        self.assertEqual(second['baseline_scope'], 'signature_without_pending_predecessor')
+        self.assertEqual(second['t_base_ms'], 2.)
+        self.assertFalse(check(self.mixed_queue(overlap=True), True))
+
+    def test_unverified_group_does_not_vote_for_its_fastest_member(self):
+        rows = fixture([[0, 1], [1], [1]])
+        # 1 has the shortest elapsed time, but entered together with
+        # the waiting peers. The next two operations really have a late 1.
+        for key in ('mono_ns', 'start_mono_ns'):
+            rows[17][key] -= 15_000_000
+        a, b, c = run(rows, 2)
+        self.assertEqual((a['roots'], b['roots'], b['detections']), ([], [], 1))
+        self.assertEqual((c['kind'], c['roots']), ('S1', [1]))
+
+    def test_one_late_completion_cannot_incriminate_fastest_peer(self):
+        rows = fixture([[]])
+        # Only one completion crosses the envelope. Durations around
+        # the proposed split differ by less than the required margin.
+        for i, e in enumerate(rows[-8:]):
+            e['duration_ns'] = 1_700_000 if i == 0 else 700_000 + i * 2_000
+            e['mono_ns'] = e['start_mono_ns'] + e['duration_ns']
+        r = run(rows)[0]
+        self.assertEqual((r['kind'], r['roots']), ('undetermined', []))
+        self.assertEqual(r['entry_check'], 'ambiguous_duration_split')
+
     def test_minimum_switches_but_set_repeats(self):
         rows = fixture([[2, 6], [6, 2]])
         a, b = run(rows, 2)
@@ -69,6 +126,45 @@ class LateEntry(unittest.TestCase):
         r = run(fixture([[0, 1, 2, 3]], skew=True))[0]
         self.assertEqual(r['entry_check'], 'no_local_observer')
         self.assertNotEqual(r['roots'], [0, 1, 2, 3])
+
+    def test_cross_host_all_local_members_late(self):
+        rows = fixture([[], [], [], [0, 1, 2, 3], [3, 2, 1, 0]], skew=True)
+        a, b = run(rows, 2)
+        self.assertEqual(a['kind'], 'detected')
+        self.assertEqual(b['roots'], [0, 1, 2, 3])
+        self.assertEqual(b['entry_check'], 'verified_collective_bounds')
+        self.assertTrue(b['entry_gap_is_lower_bound'])
+        self.assertGreater(b['entry_gap_ms'], 10)
+        self.assertLessEqual(b['entry_gap_ms'], 15)
+        self.assertTrue(all(n < b['op_count'] for n in b['anchor_ops']))
+
+    def test_early_completion_lacks_an_admission_gap(self):
+        # Identical duration split to a late host, but it started with the peers.
+        rows = fixture([[], [], [], [0, 1, 2, 3]], skew=True)
+        for e in rows[-8:-4]:
+            e['start_mono_ns'] -= 15_000_000
+            e['mono_ns'] -= 15_000_000
+        r = run(rows)[0]
+        self.assertEqual((r['kind'], r['roots']), ('undetermined', []))
+        self.assertEqual(r['compute_candidates'], [0, 1, 2, 3])
+
+    def test_no_reuse_across_signatures_or_too_few_anchors(self):
+        rows = fixture([[], [], [], [0, 1, 2, 3]], skew=True)
+        for e in rows:
+            if e['op_count'] in (2, 3):
+                e['count'] = 256
+        r = run(rows)[0]
+        self.assertFalse(r['roots'])
+        self.assertEqual(r['entry_check'], 'no_local_observer')
+
+    def test_elapsed_bounds_expand_with_age(self):
+        rows = fixture([[], [], [], [0, 1, 2, 3]], skew=True)
+        for e in rows[-8:]:
+            e['start_mono_ns'] += 30_000_000_000
+            e['mono_ns'] += 30_000_000_000
+        r = run(rows)[0]
+        self.assertFalse(r['roots'])
+        self.assertEqual(r['candidate_kind'], 'S1')
 
     def test_late_completion_does_not_hide_positive_release_witness(self):
         rows = fixture([[2, 6]])
