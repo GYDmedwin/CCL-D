@@ -1,8 +1,12 @@
 # CCL-D 滚动离线采集与常驻分析
 
-适用于 Linux 上的 RCCL 训练。使用个人仓库 `rccl` 分支中的 `tools/ccld-deploy` 和同版分析器。原生库沿用 `57521ec` 的代码。分析器和脚本请用本次交付的同一版本，需要带 sqlite3 的 Python 3.10 或更新版本。包内提供启动脚本、部署说明和 CPU 测试，配套源码与 librccl 另备。构建与环境配置见 [部署手册](DEPLOYMENT.md) 第 2 节。
+适用于 Linux 上的 RCCL 训练。使用个人仓库 `rccl` 分支中的 `tools/ccld-deploy` 和同版分析器。分析器和脚本请用本次交付的同一版本，需要带 sqlite3 的 Python 3.10 或更新版本。包内提供启动脚本、部署说明和 CPU 测试，配套源码与 librccl 另备。构建与环境配置见 [部署手册](DEPLOYMENT.md) 第 2 节。
 
-[下载部署手册 PDF](CCL-D-RCCL-Deployment.pdf) · [实机验证记录](VALIDATION.md)
+[旧版部署手册 PDF，直接预加载滚动模式请看下文](CCL-D-RCCL-Deployment.pdf) · [实机验证记录](VALIDATION.md)
+
+### 原有 LD_PRELOAD 训练脚本
+
+新编译的库支持[直接滚动采集](DEPLOYMENT.md#保留现有-ld_preload-训练命令)。保留原来的采集开关和输出目录，在训练脚本中设置 `NCCL_CCLD_OFFLINE_KEEP_SECONDS=600` 与 `NCCL_CCLD_OFFLINE_MAX_MIB=256` 即可。每个节点共享预算，部署时将 `ccld-offline/` 与新库放在一起。下文的启动器仍可用于自动开启常驻分析。
 
 **无损 Compact 与滚动窗口**  日常长训用 `offline` 或 `offline --watch` 生成 `recent.sqlite`，无需转换。已有原始 `.ccldbin` 时，可用 `trace_agent pack` 生成保留全部通道的 `.ccldt`，再用 `trace_agent verify` 逐条比对。旧摘要缺失的字段只能从原件重建。[部署手册第 12 节](DEPLOYMENT.md#12--无损-compact-归档与核验) 提供批量操作步骤。
 

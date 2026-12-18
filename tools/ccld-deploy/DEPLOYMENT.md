@@ -160,9 +160,36 @@ python3 "$KIT/deploy.py" train "$I" -- bash train_node.sh
 
 ## 05  离线训练，滚动保留最近的通信
 
-随附启动器默认只留最近 4096 次通信，每节点为滚动存储预留 256 MiB。默认每节点只启动一个记录进程。若需训练时自动分析滚动文件，加 --watch，见第 10–11 页。原生 RCCL 直接写文件的行为保持不变。
+随附启动器默认只留最近 4096 次通信，每节点为滚动存储预留 256 MiB。默认每节点只启动一个记录进程。若需训练时自动分析滚动文件，加 --watch，见第 10–11 页。手工预加载时可按本节配置自动滚动。
 
-### 1   选择保留范围，然后启动原训练
+### 保留现有 LD_PRELOAD 训练命令
+
+适用于新编译的 RCCL。构建目录中需同时保留 `librccl.so.1` 和旁边的 `ccld-offline/`，训练环境应提供带 sqlite3 的 Python 3.10 或更新版本。旧库无法识别这组参数，仍可能写出全量文件。
+
+如果原脚本已经设置 `LD_PRELOAD`、`NCCL_CCLD_ENABLE=1` 和 `NCCL_CCLD_OUT_DIR`，只需保留或增加下面两行，继续使用原来的 torchrun 命令。
+
+```bash
+export NCCL_CCLD_OFFLINE_KEEP_SECONDS=600
+export NCCL_CCLD_OFFLINE_MAX_MIB=256
+```
+
+- 每次训练先创建一个全新的输出目录。多机训练在启动前统一指定同一个共享路径，每台机器的本地 rank 应共用同一份 `/tmp`。使用各节点进程数相同、rank 连续分配的 torchrun。保留其自动设置的 `RANK`、`WORLD_SIZE`、`LOCAL_RANK`、`LOCAL_WORLD_SIZE`。不要在各节点分别用当前时间拼出不同路径。
+- 首次启用 CCL-D 的通信组初始化时，每节点自动启动一个本地记录进程。训练应用无需管理 socket、端口或启动器。最后一个本地训练进程退出后，记录进程会排空数据并写出 `status.json`。节点或容器被强制回收可能中断收尾。
+- 每节点所有 rank 和通信域共用 256 MiB 的数据库与事务日志预算。最近 600 秒是目标，空间紧张时可提前淘汰已完成操作。分析结果、普通日志和以往作业目录需另计。已有的全量文件不会被自动删除。
+- 首次通信后，逐节点确认日志有 `CCL-D rolling active`，并检查 `$NCCL_CCLD_OUT_DIR/ccld-recent/rolling/node-编号/recent.sqlite`。若出现 `CCL-D ERROR` 或缺少节点文件，应检查采集状态。新库在滚动启动失败时停用该进程的采集，禁止自动切回全量文件。
+- 未配置任何保留参数时，单独指定输出目录仍会生成无上限的 `.ccldbin`。使用前请清理旧的次数限制和其他同名配置。直接预加载也接受 `CCLD_OFFLINE_*`，同名参数两种前缀的值必须一致。在线训练继续只使用节点 socket。
+
+训练结束后在干净终端执行一次回放。将下列路径替换为本次实际路径。执行前确认每个节点的 `status.json` 已写完，关注 `source_drops`、`unfinished_streams`、`rank_stream_losses` 和 `pressure_evictions`。
+
+```bash
+export CCLD_HOME=/shared/apps/CCL-D
+export CCLD_RUN=/shared/results/本次训练/bin/ccld-recent
+python3 "$CCLD_HOME/tools/ccld-deploy/deploy.py" replay
+```
+
+结果位于 `$CCLD_RUN/analysis.jsonl`。直接预加载只负责滚动采集。需要在训练期间查看已提交的批次时，可另开终端运行 `python3 "$CCLD_HOME/tools/ccld-deploy/follow.py" "$CCLD_RUN"`。需要自动启动常驻分析和未读批次保护时，用下方的 `offline --watch` 方式。
+
+### 1   使用启动器时选择保留范围
 
 ```bash
 export CCLD_RUN="$PWD/ccld-recent-$(date +%Y%m%d-%H%M%S)"
@@ -197,7 +224,7 @@ python3 "$KIT/deploy.py" replay
 ```
 明确指定 --full-trace 后，各进程直接在 traces/node-编号/ 下写 .ccldbin，磁盘占用会随训练增长。此方式建议只用于短时复现。
 
-> 保留参数使用 `CCLD_OFFLINE_*` 前缀。启动器会提示误写的 `NCCL_CCLD_OFFLINE_*`，并打印实际生效的保留策略。若训练日志出现 `Rolling retention is inactive`，当前进程正在持续写全量 `.ccldbin`，保留上限未生效。请移除训练脚本中手工预加载 RCCL、设置 `NCCL_CCLD_OUT_DIR` 和清除 `NCCL_CCLD_NODE_SOCKET` 的代码，用本节的 `ccld_run.py offline` 命令启动。在新作业目录内核对 `auto.json` 的 `rolling` 配置及各节点的 `rolling/node-编号/recent.sqlite`。警告本身不会切换输出方式或清理已有文件。
+> 使用启动器时设置 `CCLD_OFFLINE_*`。启动器会打印生效的策略。请勿在被启动的训练脚本中重设预加载库、输出目录或清除节点 socket。
 
 ## 06  分角色部署，独立 CPU 主机分析
 

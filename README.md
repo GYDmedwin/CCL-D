@@ -33,7 +33,11 @@ A restart relearns context from the retained suffix.
 
 Multi-node jobs need a shared filesystem with reliable SQLite and file
 locks. Use TCP agents for node-local storage. Omit `--watch` for manual
-post-training replay. The native raw output path below remains unbounded.
+post-training replay. For [direct LD_PRELOAD capture](tools/ccld-deploy/DEPLOYMENT.md#保留现有-ld_preload-训练命令),
+keep the bundled `ccld-offline/` directory next to the rebuilt library. Set
+`NCCL_CCLD_OFFLINE_KEEP_SECONDS=600` and `NCCL_CCLD_OFFLINE_MAX_MIB=256`
+alongside the enable flag and output directory. Without retention settings
+the native output directory still selects unbounded raw files.
 
 ### Online Dense diagnostics on RCCL
 

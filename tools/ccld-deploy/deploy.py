@@ -195,6 +195,11 @@ def main():
         else:
             path = run / "traces" / f"node-{i}"
             path.mkdir(exist_ok=False)
+            # This path is an explicit full trace even if the caller's
+            # shell has retention settings from a different job.
+            for prefix in ("NCCL_CCLD_OFFLINE_", "CCLD_OFFLINE_"):
+                for suffix in ("KEEP_SECONDS", "MAX_MIB", "KEEP_OPS"):
+                    env.pop(prefix + suffix, None)
             env["NCCL_CCLD_OUT_DIR"] = str(path)
         for name, addition in [("LD_PRELOAD", lib), ("LD_LIBRARY_PATH", lib.parent)]:
             env[name] = str(addition) + (":" + env[name] if env.get(name) else "")

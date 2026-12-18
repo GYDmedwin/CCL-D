@@ -476,6 +476,7 @@ set(SRC_FILES
   src/include/ccld_pending.h
   src/include/ccld_plan.h
   src/include/ccld_queue.h
+  src/include/ccld_retention.h
   src/include/ccld_stream.h
   src/include/collectives.h
   src/include/coll_net.h
@@ -663,7 +664,7 @@ foreach(SRC_FILE ${SRC_FILES})
     string(REPLACE "\.cu" "\.cu.cpp" HIP_FILE ${HIP_FILE})
     list(APPEND HIP_SOURCES ${HIP_FILE})
 
-    if(SRC_FILE STREQUAL "src/misc/ccld.cc" OR SRC_FILE STREQUAL "src/enqueue.cc")
+    if(SRC_FILE STREQUAL "src/misc/ccld.cc" OR SRC_FILE STREQUAL "src/enqueue.cc" OR SRC_FILE STREQUAL "src/include/ccld_retention.h")
       # Both canonical host sources already use HIP. Keep their bytes intact.
       add_custom_command(OUTPUT "${HIP_FILE}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${HIP_FILE_DIR}"
@@ -731,6 +732,16 @@ add_custom_target(git_version_check
 #==================================================================================================
 ## Set RCCL source files
 add_library(rccl ${HIP_SOURCES})
+
+# A matching stdlib-only collector travels with the RCCL build. Keep the
+# native raw path and online mode independent of Python.
+set(CCLD_KIT "${CMAKE_CURRENT_BINARY_DIR}/ccld-offline")
+foreach(file collector.py rolling.py)
+  configure_file("tools/ccld-deploy/${file}" "${CCLD_KIT}/${file}" COPYONLY)
+endforeach()
+foreach(file decode_ccld_binary.py live_transport.py wait_memory.py wait_observation.py)
+  configure_file("ccld/tools/${file}" "${CCLD_KIT}/ccld/tools/${file}" COPYONLY)
+endforeach()
 target_include_directories(rccl PRIVATE "${CMAKE_SOURCE_DIR}/src/include/ccld_pp")
 
 ## Set RCCL dependencies
@@ -985,6 +996,8 @@ endif()
 #==================================================================================================
 ## Specify install targets
 rocm_install_targets(TARGETS rccl)
+# rocm_install_targets places librccl in lib even on lib64 hosts.
+rocm_install(DIRECTORY "${CCLD_KIT}" DESTINATION lib FILES_MATCHING PATTERN "*.py")
 rocm_install(FILES       ${PROJECT_BINARY_DIR}/include/rccl/rccl.h src/include/nccl_net.h
              DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/rccl)
 rocm_install(FILES       src/include/api_trace.h
