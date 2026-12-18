@@ -1,7 +1,7 @@
 """Pull CCL-D events from training nodes and diagnose collectives in memory."""
 import argparse
 import asyncio
-from collections import Counter, OrderedDict, defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 import heapq
 import json
@@ -66,7 +66,8 @@ class SlowWindow(SlowWindows):
 
 class Communicator:
     MAX_PENDING = 2048
-    MAX_PHASE_OPERATIONS = 16
+    # Same upper bound on sample count as 16 fully occupied histories.
+    PHASE_SAMPLES_PER_MEMBER = 16 * 32
     MAX_PHASE_SNAPSHOTS = 32
     RANK_LOSS_GRACE_NS = 1_000_000_000
 
@@ -80,12 +81,17 @@ class Communicator:
         self.rank_losses = {}
         self.rank_loss_check = None
         self.pending = defaultdict(dict)
-        self.phase_samples = OrderedDict() if cfg.ring_wait_phases or cfg.tree_cross_host_phases else None
+        self.phase_samples = {} if cfg.ring_wait_phases or cfg.tree_cross_host_phases else None
+        self.phase_size = 0
+        self.phase_lost = set()
         self.completed_by_time = []
         self.tree_references = deque(maxlen=4)
         self.rank0_entry_ns = 0
         self.next_op = 1
         self.last_hang = None
+        self.reported_stall = None
+        self.absence_transition = None
+        self.heartbeats = {}
         self.unobserved_collective = None
         self.last_blocked_signature = None
         self.admission_reported = None
@@ -102,6 +108,8 @@ class Communicator:
         self.pending.clear()
         if self.phase_samples is not None:
             self.phase_samples.clear()
+            self.phase_size = 0
+            self.phase_lost.clear()
         self.completed_by_time.clear()
         self.tree_references.clear()
         self.window.profiles.clear()
@@ -120,9 +128,15 @@ class Communicator:
                 self.mark_gap(op, 'duplicate rank stream for a communicator')
             self.observed[rank] = 0
             self.rank_hosts[rank] = event.get('host')
+            # Native polled streams publish idle heartbeats. Legacy inputs
+            # without polling metadata acquire this capability on first use.
+            if event.get('poll_us', 0):
+                self.heartbeats[rank] = 0
         elif rank not in self.observed or rank in self.ended:
             self.mark_gap(op, 'event outside an initialized rank stream')
             return
+        if kind == 'heartbeat':
+            self.heartbeats[rank] = max(self.heartbeats.get(rank, 0), event['mono_ns'])
         if kind == 'rank_stream_lost':
             self.ended.add(rank)
             if not self.gap:
@@ -191,17 +205,41 @@ class Communicator:
                 states[rank] = event
             if (self.phase_samples is not None and kind == 'snapshot' and
                     (event.get('wait_probe') is True or event.get('tree_wait_probe') is True)):
-                if op not in self.phase_samples and len(self.phase_samples) == self.MAX_PHASE_OPERATIONS:
-                    self.phase_samples.popitem(last=False)
-                samples = self.phase_samples.setdefault(op, {})
-                self.phase_samples.move_to_end(op)
-                series = samples.setdefault(rank, deque(maxlen=self.MAX_PHASE_SNAPSHOTS))
-                if self.world == 2 and event.get('wait_probe') and len(series) == series.maxlen:
-                    # Preserve the prefix before the peer arrives and the latest tail.
-                    del series[8]
-                series.append(event)
+                self._record_phase(op, rank, event)
             if len(self.pending) + len(self.completed_by_time) > self.MAX_PENDING:
                 self.mark_gap(op, 'too many operations waiting for complete rank coverage')
+
+    def _take_phases(self, op, states=None):
+        """Release the operation on retirement, including non-diagnostic paths."""
+        if self.phase_samples is None:
+            return None
+        if op in self.phase_lost:
+            self.phase_lost.remove(op)
+            if states is not None:
+                states[0] = dict(states[0], _phase_capacity_lost=True)
+        samples = self.phase_samples.pop(op, None)
+        if samples:
+            self.phase_size -= sum(map(len, samples.values()))
+        return samples
+
+    def _record_phase(self, op, rank, event):
+        # Arrival order across agents is unrelated to the lifetime of a
+        # collective. Charge actual snapshots, not a full history per key.
+        if op in self.phase_lost:
+            return
+        samples = self.phase_samples.setdefault(op, {})
+        series = samples.setdefault(rank, [])
+        if len(series) == self.MAX_PHASE_SNAPSHOTS:
+            # Preserve DP2's prefix before the peer arrives and the latest tail.
+            del series[8 if self.world == 2 and event.get('wait_probe') else 0]
+        elif self.phase_size >= self.PHASE_SAMPLES_PER_MEMBER * self.world:
+            # Never silently reassemble a suffix as a complete history.
+            self._take_phases(op)
+            self.phase_lost.add(op)
+            return
+        else:
+            self.phase_size += 1
+        series.append(event)
 
     def diagnose_hang(self, states):
         if not any(e.get('duration_ns', 0) >= self.cfg.hang_s * 1e9 for e in states.values()):
@@ -223,12 +261,48 @@ class Communicator:
                 }
                 if len(known_signatures) <= 1:
                     continue
+            # The age of a group-wide wait cannot be assigned to the last
+            # missing participant. A later entrant must itself have waited
+            # through the timeout before a shrinking set becomes a root.
+            if item.get('candidate_kind') == 'H1' and len(item.get('missing_ranks', ())) > 1:
+                self.absence_transition = item['op_count'], tuple(item['missing_ranks'])
+            if (item['kind'] == 'H1' and self.absence_transition is not None
+                    and self.absence_transition[0] == item['op_count']):
+                joined = set(self.absence_transition[1]) - set(item['missing_ranks'])
+                if any(states.get(r, {}).get('duration_ns', 0) < self.cfg.hang_s * 1e9
+                       for r in joined):
+                    item.update(kind='undetermined', candidate_kind='H1',
+                                candidate_ranks=item['missing_ranks'], roots=[],
+                                reason='waiting for a full timeout after other missing ranks entered')
+            if item['kind'] == 'H1' and len(item['missing_ranks']) == 1:
+                # A caught-up reader can still be behind a producer's local
+                # queue. A peer's timeout alone dates the wait, not the
+                # absence. Require the missing producer's own progress stamp
+                # to span a same-host wait before naming that rank.
+                r = item['missing_ranks'][0]
+                host = self.rank_hosts.get(r)
+                starts = [e['start_mono_ns'] for peer, e in states.items()
+                          if host and self.rank_hosts.get(peer) == host
+                          and type(e.get('start_mono_ns')) is int
+                          and e.get('duration_ns', 0) >= self.cfg.hang_s * 1e9]
+                if r in self.heartbeats and host and any(self.rank_hosts.get(peer) == host for peer in states):
+                    if not starts or self.heartbeats.get(r, 0) < min(starts) + self.cfg.hang_s * 1e9:
+                        item.update(kind='undetermined', candidate_kind='H1',
+                                    candidate_ranks=[r], roots=[],
+                                    reason='absence not yet witnessed by a fresh same-host progress stamp')
+                    else:
+                        item['absence_check'] = 'same_host_heartbeat'
             # A provisional absence set remains available to explicit wait-edge
             # matching even when it is unsafe to promote the set to roots.
             key = (item['op_count'], item.get('candidate_kind', item['kind']),
                    tuple(item.get('missing_ranks', item['roots'])))
+            if item['kind'] == 'undetermined' and key[1] == 'H1' and len(key[2]) == 1:
+                # One remaining candidate is not yet a verified absence edge.
+                key = key[0], 'pending_absence', key[2]
             if key != self.last_hang:
                 self.last_hang = key
+                if item['kind'] in ('H1', 'H2', 'H3'):
+                    self.reported_stall = item['op_count']
                 self.emit(item)
 
     def report_blocked_signature(self, states):
@@ -327,25 +401,36 @@ class Communicator:
                 return
             self.rank0_entry_ns = start
             if reason:
+                self._take_phases(op)
                 self.emit(exclusion_report(self.comm, op, reason))
                 if reason == UNOBSERVED_COLLECTIVE and self.unobserved_collective is None:
                     self.unobserved_collective = op
                 continue
             if lifecycle_only:
+                self._take_phases(op)
                 continue
             if self.unobserved_collective is not None:
+                self._take_phases(op)
                 if completion_checkpoint(states, self.world, self.cfg):
                     self.unobserved_collective = None
                     self.last_blocked_signature = None
                 continue
             if all(barrier(e) for e in states.values()):
+                self._take_phases(op)
                 continue
             mismatch = completed_mismatch(self.comm, op, states, self.world)
             if mismatch:
+                self._take_phases(op)
                 if self.admission_reported != op:
                     self.emit(mismatch)
             else:
                 self.diagnose_hang(states)
+                # A live Hang already accounts for this exact operation.
+                # Keep its recovery record but do not also count its duration
+                # as an independent slow vote or teach it to the baseline.
+                if op == self.reported_stall:
+                    self._take_phases(op)
+                    continue
                 heapq.heappush(self.completed_by_time, (states[0]['mono_ns'], op, states))
                 if str(states[0].get('algorithm', '')).lower() == 'tree':
                     self.tree_references.append(states)
@@ -355,7 +440,7 @@ class Communicator:
         watermark = math.inf if len(self.ended) == self.world else self.rank0_entry_ns
         while self.completed_by_time and self.completed_by_time[0][0] <= watermark:
             _, op, states = heapq.heappop(self.completed_by_time)
-            snapshots = self.phase_samples.pop(op, None) if self.phase_samples is not None else None
+            snapshots = self._take_phases(op, states)
             try:
                 self.window.add(op, states, self.world, self.rank_hosts, snapshots, self.clocks)
             except ValueError as exc:

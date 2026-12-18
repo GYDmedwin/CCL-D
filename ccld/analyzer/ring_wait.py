@@ -12,9 +12,13 @@ import time
 
 
 if __package__:
+    from .admission import WindowSupport
     from .clock_bounds import rank_clock_shifts
+    from .service_evidence import service_witness
 else:
+    from admission import WindowSupport
     from clock_bounds import rank_clock_shifts
+    from service_evidence import service_witness
 
 
 PHASE_WINDOW_NS = 2_500_000
@@ -522,6 +526,136 @@ class UniformRingRun:
                     communication_roots=[self.rank], method='directional_ring_wait',
                     evidence_ops=[self.first, self.last], evidence_windows=self.windows,
                     reason='consecutive Ring operations agree across confirmed slow windows')
+
+
+class ServiceWindows:
+    """Independent, bounded history for all-member Ring service stalls.
+
+    Ordinary rounds between slow calls can update the healthy distribution.
+    They never vote on behalf of a slow call, nor can they erase a different
+    group winner from the same window. Keep one strongest round per window.
+    """
+    def __init__(self, cfg):
+        self.history = deque(maxlen=max(3, min(256, cfg.baseline_rounds)))
+        self.reference = None
+        self.pending = None
+        self.support = WindowSupport()
+        self.updates = 0
+
+    def invalidate(self):
+        self.pending = None
+        self.support.reset()
+
+    def consider(self, op, states, entry, dynamic, cfg, *, fast_base=0, snapshots=None,
+                 hosts=None, anchors=(), previous=None):
+        self.observation = None
+        ds = [v['duration_ns'] / 1e6 for v in states.values()]
+        lo, hi = min(ds), max(ds)
+        if hi >= cfg.hang_s * 1000:
+            self.invalidate()
+            return False
+        if not dynamic or len(self.history) < 3:
+            if not entry:
+                return False
+            self.history.append((hi, max(entry.values())))
+            self.reference = None
+            return False
+        factor = 1 + cfg.slow_threshold
+        if self.reference is None or (self.updates and hi > self.reference[0] * factor):
+            service, skew = zip(*self.history)
+            q1, _, q3 = statistics.quantiles(skew, n=4, method='inclusive')
+            self.reference = (statistics.median(service),
+                              max(statistics.median(skew) * factor, q3 + 3 * (q3 - q1)))
+            self.updates = 0
+        base, skew_limit = self.reference
+        if base <= 0:
+            return False
+        limit = base * factor
+        # A single call is evaluated before choosing a window representative.
+        # Compare the fastest member with past fastest members. This view
+        # never increments, clears or replaces sustained-window support.
+        score = None
+        if (entry and snapshots and fast_base > 0 and lo > fast_base * factor
+                and all(len(snapshots.get(r, ())) >= 2 for r in states)):
+            try:
+                score = graph_wait_scores(states)
+            except ValueError:
+                pass  # The independent window path still handles invalid rings.
+            if score and len(score['forced_top_ranks']) == 1 and score['top_gap'] >= cfg.ring_wait_gap:
+                owner = score['forced_top_ranks'][0]
+                late = tuple(r for r, gap in entry.items() if r != owner and gap > skew_limit)
+                if len(late) <= 1:
+                    signal = service_witness(states, snapshots, hosts, anchors, previous, owner,
+                                             late, fast_base * factor, skew_limit)
+                    if signal['status'] == 'corroborated':
+                        self.observation = dict(
+                            kind='detected', group='ring-operation', roots=[], evidence_scope='operation',
+                            candidate_kind=signal['kind'], communication_candidates=[owner],
+                            compute_candidates=list(late), service_evidence=signal,
+                            t_base_ms=fast_base, baseline='dynamic', baseline_statistic='minimum',
+                            t_min_ms=lo, t_max_ms=hi, admission_limit_ms=skew_limit,
+                            method='post_admission_ring_stall')
+        # Select the most pronounced *whole-group* stall first, then
+        # validate its direction. An ambiguous tail from a smaller stall
+        # in this window must not erase or endorse the winning operation.
+        # The key of the selected winner is compared across windows in flush.
+        if lo > limit and self.pending is not None and lo <= self.pending[0]:
+            return True
+        if not entry:
+            if hi > limit:
+                self.invalidate()
+            return False
+        if hi <= limit:
+            if cfg.rolling_baseline:
+                self.history.append((hi, max(entry.values())))
+                self.updates += 1
+                # Amortize quantiles over healthy traffic. Recompute before
+                # evaluating any potential outlier against a stale reference.
+                if self.updates >= max(1, len(self.history) // 8):
+                    self.reference = None
+            return False
+        if lo <= limit:
+            return False
+        try:
+            score = score or graph_wait_scores(states)
+        except ValueError:
+            self.invalidate()
+            return False
+        tops = score['forced_top_ranks']
+        if len(tops) != 1 or score['top_gap'] < cfg.ring_wait_gap:
+            self.invalidate()
+            return False
+        sender = tops[0]
+        others = tuple(sorted(r for r, gap in entry.items() if r != sender and gap > skew_limit))
+        self.pending = (lo, hi, op, states, base, sender, others, skew_limit, entry)
+        return True
+
+    def flush(self, window, cfg):
+        if self.pending is None:
+            return None
+        lo, hi, op, states, base, sender, others, limit, entry = self.pending
+        self.pending = None
+        if len(others) > 1:
+            self.support.reset()
+        else:
+            self.support.add((sender, others), op, window, states[0]['mono_ns'], cfg)
+        data = dict(group='ring-service', window=int(window), t_base_ms=base, baseline='dynamic',
+                    t_max_ms=hi, t_min_ms=lo, slowdown_ratio=(hi-base)/base,
+                    detections=self.support.count, supporting_ops=list(self.support.operations),
+                    method='ring_service_and_local_admission',
+                    admission_limit_ms=limit, entry_gap_ms=max((entry[r] for r in others), default=0.))
+        if states[0].get('_phase_capacity_lost'):
+            data['phase_coverage'] = 'phase_budget_exhausted'
+        if len(others) > 1:
+            data.update(kind='undetermined', roots=[], compute_candidates=list(others),
+                        communication_candidates=[sender], reason='multiple independent local entry gaps')
+        elif self.support.count < max(3, cfg.repeats):
+            data.update(kind='detected', roots=[], compute_candidates=list(others),
+                        communication_candidates=[sender], reason='waiting for consistent service windows')
+        else:
+            data.update(kind='S3' if others else 'S2', roots=sorted((sender, *others)),
+                        compute_roots=list(others), communication_roots=[sender])
+        return op, states, data
 
 
 class RingWaitAttribution:

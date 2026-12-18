@@ -329,5 +329,76 @@ class Tests(unittest.TestCase):
         self.assertTrue("boundary" in self.rows()[0]["reason"])
 
 
+class StaggeredReaders(unittest.TestCase):
+    def replay(self, lagging, missing=False):
+        from contextlib import ExitStack
+        from dataclasses import asdict
+        from unittest.mock import patch
+        from ccld.analyzer.ccld_analyze import Config
+        from ccld.analyzer.live import Communicator
+        from follow import Journal, monitor
+
+        class Delayed(Reader):
+            pulls = 0
+
+            def batch(self, target=None, span=None):
+                self.pulls += 1
+                if self.pulls > 9:
+                    return super().batch(target, span)
+                # Only the registration is visible while this node is late.
+                end, _, meta, parts, _, drops = super().batch(
+                    min(1, target) if target is not None else 1, span
+                )
+                return end, 1, meta, parts, False, drops
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base = Path(tmp)
+            readers = []
+            for rank in (0, 1):
+                folder = base / "rolling" / f"node-{rank}"
+                folder.mkdir(parents=True)
+                w = rolling.Window(folder / "recent.sqlite", dict(ops=128, seconds=0, mib=16))
+                stack.callback(w.db.close)
+                w.ingest(event(1, rank, 0, 1))
+                w.flush()
+                for op in range(1, 65):
+                    if not (missing and rank == lagging and op == 5):
+                        w.ingest(event(2, rank, op, op * 100))
+                        w.ingest(event(4, rank, op, op * 100 + 2, 2))
+                    if op % 4 == 0:
+                        w.flush()
+                w.ingest(event(8, rank, 64, 9000))
+                w.finish()
+                reader = (Delayed if rank == lagging else Reader)(folder)
+                stack.callback(reader.db.close)
+                readers.append(reader)
+            config = Config(baseline_scope="signature")
+            out = stack.enter_context((base / "watch.jsonl").open("a+b"))
+            journal = Journal(base, out, asdict(config))
+            deadline = time.monotonic() + 3
+            with patch.object(Communicator, "MAX_PENDING", 16):
+                rc = monitor(base, readers, journal, config, .001, lambda: time.monotonic() > deadline)
+            out.flush()
+            rows = [json.loads(s) for s in (base / "watch.jsonl").read_text().splitlines()]
+            return rc, load(base / "watch-status.json"), rows
+
+    def test_skew_keeps_unread_rows_durable_on_either_node(self):
+        for lagging in (0, 1):
+            with self.subTest(lagging=lagging):
+                rc, status, rows = self.replay(lagging)
+                self.assertEqual(rc, 0)
+                self.assertTrue(status["coverage_ok"])
+                self.assertEqual(status["cursor"], status["committed"])
+                self.assertEqual(status["events_since_rebuild"]["complete"], 128)
+                self.assertEqual(rows, [])
+
+    def test_actual_missing_operation_still_reports_a_gap(self):
+        rc, status, rows = self.replay(1, missing=True)
+        self.assertEqual(rc, 2)
+        self.assertFalse(status["coverage_ok"])
+        self.assertTrue(any(r["category"] == "coverage_gap" for r in rows))
+        self.assertTrue(all(not r.get("roots") for r in rows))
+
+
 if __name__ == "__main__":
     unittest.main()

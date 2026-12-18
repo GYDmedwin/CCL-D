@@ -22,15 +22,15 @@ from typing import Any
 if __package__:
     from .results import RankMaps, add_output_arguments, format_rows
     from .adaptive_wait import RollingTimes
-    from .admission import RankAdmission, late_entry_set, release_anchor, bracket_late_entries, IdleEntry
-    from .ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
+    from .admission import RankAdmission, late_entry_set, release_anchor, bracket_late_entries, IdleEntry, fresh_arrivals, fresh_cohort, WindowSupport, vote_horizon_ns
+    from .ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries
     from .tree_hang import tree_hang
     from .tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown
 else:
     from results import RankMaps, add_output_arguments, format_rows
     from adaptive_wait import RollingTimes
-    from admission import RankAdmission, late_entry_set, release_anchor, bracket_late_entries, IdleEntry
-    from ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
+    from admission import RankAdmission, late_entry_set, release_anchor, bracket_late_entries, IdleEntry, fresh_arrivals, fresh_cohort, WindowSupport, vote_horizon_ns
+    from ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries
     from tree_hang import tree_hang
     from tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown
 
@@ -509,7 +509,7 @@ def completed_mismatch(comm, op, states, world):
     return item
 
 
-def slow_decision(comm, op, states, label, window, members, cid, base, baseline, detections, cfg, rank_hosts=None, anchors=(), idle=None):
+def slow_decision(comm, op, states, label, window, members, cid, base, baseline, detections, cfg, rank_hosts=None, anchors=(), idle=None, predecessor=None):
     durs = {r: states[r]['duration_ns'] / 1e6 for r in members}
     tmax, tmin = max(durs.values()), min(durs.values())
     ratio = (tmax-base)/base
@@ -546,6 +546,20 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
     if idle is not None:
         _, comp, gap, anchors = idle
         check = 'verified_collective_bounds'
+    if (label == 'ring' and predecessor and baseline == 'dynamic' and len(members) > 2
+            and p > cfg.beta and tmin <= base * (1 + cfg.slow_threshold)
+            and (len(comp) == 1 or check == 'verified_local_entry')
+            and any(type(predecessor.get(r)) is int and type(states[r].get('start_mono_ns')) is int
+                    and states[r]['start_mono_ns'] - predecessor[r] <= base * cfg.slow_threshold * 1e6
+                    for r in comp)):
+        # Consecutive queued calls can inherit the same arrival skew. Do not
+        # turn one blocked producer into several independent votes.
+        item = result_common(comm, op, 'slow')
+        item.update(group=label, window=int(window), kind='detected', roots=[], candidate_kind='S1',
+                    compute_candidates=list(comp), entry_check='overlapping_predecessor',
+                    reason='insufficient new idle time after preceding operation', entry_gap_ms=gap,
+                    t_base_ms=base, t_min_ms=tmin, t_max_ms=tmax, baseline=baseline)
+        return item
     unverified = check in ('inconsistent_entry_or_completion', 'no_local_observer',
                            'ambiguous_duration_split')
     detection_key = f'{label}:uniform' if uniform_tree_slow else label
@@ -560,12 +574,24 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
             detections.pop('ring:unverified', None)
         entry = (not unverified and p > cfg.beta and tmin <= base * (1 + cfg.slow_threshold)
                  and (len(comp) == 1 or gap is not None))
-        if not entry or detections.get('ring:entry_rank') != tuple(comp):
+        # One rank may reappear after an unrelated episode. Age the
+        # repeated-entry vote on the same clock as the window itself.
+        now = states[0]['mono_ns']
+        elapsed = now - detections.get('ring:entry_ns', now)
+        # An intervening operation in which even the fastest member
+        # stalled starts a different episode. A normal call does not.
+        separated = detections.get('ring:entry_op', op) < detections.get('ring:service_op', -1) < op
+        if (not entry or detections.get('ring:entry_rank') != tuple(comp)
+                or separated or not 0 <= elapsed <= vote_horizon_ns(cfg)):
             detections.pop('ring:entry', None)
+            detections.pop('ring:entry_ns', None)
+            detections.pop('ring:entry_op', None)
             detections.pop('ring:entry_rank', None)
         if entry:
             detection_key = 'ring:entry'
             detections['ring:entry_rank'] = tuple(comp)
+            detections['ring:entry_ns'] = now
+            detections['ring:entry_op'] = op
             detections.pop(label, None)
     detections[detection_key] += 1
     item = result_common(comm, op, 'slow')
@@ -749,6 +775,9 @@ class SlowProfile:
         self.tree_wait = {}
         self.admission = None
         self.ring_mixed = None
+        self.entry_votes = None
+        self.service = None
+        self.uniform_wait = None
         self.common_rank = None
         self.pair = None
         self.pair_scale = None
@@ -799,10 +828,17 @@ class SlowWindows:
         self.warmup_ops = cfg.slow_warmup_ops
         self.profiles = OrderedDict()
         self.previous_tree = None
+        self.entry_predecessor = None
         self.previous_quiet = None
 
     def add(self, op, states, world, rank_hosts=None, snapshots=None, clocks=None):
         previous_ends = None
+        prev_entry, self.entry_predecessor = self.entry_predecessor, None
+        if (self.cfg.baseline_scope == 'signature' and world > 2
+                and str(states[0].get('algorithm')).lower() in ('tree', 'ring')
+                and str(states[0].get('op')).lower() == 'allreduce' and len(states) == world):
+            self.entry_predecessor = (op, {r: (e.get('start_mono_ns'), e.get('mono_ns'))
+                                           for r, e in states.items()})
         if states[0].get('tree_wait_probe') is True:
             if self.previous_tree is not None and self.previous_tree[0] == op - 1:
                 previous_ends = self.previous_tree[1]
@@ -866,10 +902,13 @@ class SlowWindows:
         # Keep a short, same-signature history per communicator. Capture a
         # winner's own prefix so future completions cannot leak into a decision.
         idle, anchors = None, ()
-        if (key and key[0] == 'allreduce' and key[1] > 0 and key[3] == 'ring'
-                and world > 2 and len(states) == world and rank_hosts
-                and len(set(rank_hosts.values())) > 1
-                and all(operation_profile(e) == key for e in states.values())):
+        # The release anchor and the service vote inspect this same complete
+        # operation. Validate every member once, never cache across operations.
+        ring_consistent = (key and key[0] == 'allreduce' and key[3] == 'ring'
+                           and world > 2 and len(states) == world and rank_hosts
+                           and len(set(rank_hosts.values())) > 1
+                           and all(operation_profile(e) == key for e in states.values()))
+        if ring_consistent and key[1] > 0:
             reference = release_anchor(op, states, rank_hosts)
             if reference is not None:
                 if profile.idle is None:
@@ -881,6 +920,51 @@ class SlowWindows:
                         profile.anchors.append(reference)
                     else:
                         anchors = tuple(profile.anchors)
+        # Verify the full operation before a Tree layer or Ring channel
+        # chooses a different maximum. Never compare absolute host clocks.
+        previous = (prev_entry[1] if prev_entry and prev_entry[0] == op - 1 else None)
+        if (key and key[0] == 'allreduce' and world > 2 and len(states) == world
+                and rank_hosts and previous and (key[3] == 'tree' or
+                (key[3] == 'ring' and ring_probe and cross_host))):
+            if key[3] == 'tree' and source == 'dynamic':
+                verified = fresh_cohort(states, rank_hosts, previous, base, self.cfg)
+                if verified and all(operation_profile(e) == key for e in states.values()):
+                    label = 'tree-entry'
+                    score = (verified[1], -op)
+                    if label not in profile.winners or score > profile.winners[label][0]:
+                        profile.winners[label] = (score, op, states, sorted(states), None, base,
+                                                  source, None, None, None, None, False, rank_hosts,
+                                                  (), verified, None)
+                    return
+            elif key[3] == 'ring' and profile.count:
+                if profile.service is None:
+                    profile.service = ServiceWindows(self.cfg)
+                entry = fresh_arrivals(states, rank_hosts, previous)
+                # Preserve the stronger same-rank, post-entry phase proof
+                # when a clock envelope is available. A whole-call direction
+                # cannot separate two phases on the very same rank.
+                if (not ring_consistent
+                        or (snapshots and clocks is not None and base > 0
+                            and min(e['duration_ns'] for e in states.values()) > 4 * base * 1e6
+                            and common_rank_vote(states, snapshots, rank_hosts, clocks,
+                                                 base, self.cfg.ring_wait_gap) is not None)):
+                    profile.service.invalidate()
+                else:
+                    selected = profile.service.consider(
+                        op, states, entry, source == 'dynamic', self.cfg,
+                        fast_base=profile.fast_reference, snapshots=snapshots,
+                        hosts=rank_hosts, anchors=anchors, previous=previous)
+                    if profile.service.observation is not None:
+                        item = result_common(self.comm, op, 'slow')
+                        item.update(profile.service.observation, window=int(self.window),
+                                    operation_profile=dict(zip(PROFILE_FIELDS, key)))
+                        self.emit(item)
+                    if selected:
+                        return
+        elif profile.service is not None:
+            # The first healthy call after a different collective cannot
+            # contribute entry evidence, but does not contradict a stall.
+            profile.service.consider(op, states, None, source == 'dynamic', self.cfg)
         if key and source == 'initial':
             return
         phased_tree = tree_probe and cross_host and self.cfg.tree_cross_host_phases
@@ -961,25 +1045,64 @@ class SlowWindows:
                     vote = dp_vote
                 if verified is not None:
                     group_base = verified[0]
+                predecessor = ({r: t[1] for r, t in previous.items()}
+                               if previous and label == 'ring' else None)
                 profile.winners[label] = (score, op, states, members, channel, group_base,
-                                          source, bounds, admission, adjacent, vote, pair, rank_hosts, anchors, verified)
+                                          source, bounds, admission, adjacent, vote, pair, rank_hosts,
+                                          anchors, verified, predecessor)
 
     def decisions(self):
         for key, profile in sorted(self.profiles.items()):
+            if profile.service is not None:
+                service = profile.service.flush(self.window, self.cfg)
+                if service is not None:
+                    op, states, fields = service
+                    profile.detections['ring:service_op'] = op
+                    item = result_common(self.comm, op, 'slow')
+                    item.update(fields, operation_profile=dict(zip(PROFILE_FIELDS, key)))
+                    yield key, 'ring-service', states, item
             for label, data in sorted(profile.winners.items()):
-                _, op, states, members, channel, base, source, bounds, admission, adjacent, vote, pair, rank_hosts, anchors, verified = data
+                _, op, states, members, channel, base, source, bounds, admission, adjacent, vote, pair, rank_hosts, anchors, verified, predecessor = data
                 item = None
+                if label == 'tree-entry':
+                    cohort, gap = verified
+                    if profile.entry_votes is None:
+                        profile.entry_votes = WindowSupport()
+                    count = profile.entry_votes.add(cohort, op, self.window, states[0]['mono_ns'], self.cfg)
+                    ds = [e['duration_ns'] / 1e6 for e in states.values()]
+                    item = result_common(self.comm, op, 'slow')
+                    item.update(group=label, window=int(self.window), t_base_ms=base, t_max_ms=max(ds),
+                                t_min_ms=min(ds), slowdown_ratio=(max(ds)-base)/base,
+                                detections=count, baseline=source, method='tree_late_entry_set',
+                                supporting_ops=list(profile.entry_votes.operations),
+                                evidence_scope='collective_admission', entry_check='verified_local_entry',
+                                entry_gap_ms=gap, operation_profile=dict(zip(PROFILE_FIELDS, key)))
+                    if count < self.cfg.repeats:
+                        item.update(kind='detected', roots=[], candidate_kind='S1',
+                                    compute_candidates=list(cohort), reason='waiting for repetition threshold')
+                    else:
+                        item.update(kind='S1', roots=list(cohort), compute_roots=list(cohort),
+                                    communication_roots=[])
+                    yield key, label, states, item
+                    continue
                 if adjacent and label == 'ring' and source == 'dynamic':
                     item = overlapping_wait(self.comm, op, states, adjacent, base, profile, self.window, self.cfg)
                 if item is None:
                     item = slow_decision(self.comm, op, states, label, self.window, members, channel,
-                                         base, source, profile.detections, self.cfg, rank_hosts, anchors, verified)
+                                         base, source, profile.detections, self.cfg, rank_hosts, anchors, verified, predecessor)
                 if pair:
                     if profile.pair is None:
                         profile.pair = PairVotes()
                     item = profile.pair.refine(item, vote, op, self.window, self.cfg.repeats)
                 elif label in ('ring', 'ring-wait'):
-                    item = profile.ring_wait.refine(item, states, op, self.window, bounds)
+                    voter = profile.ring_wait
+                    if label == 'ring-wait':
+                        if profile.uniform_wait is None:
+                            profile.uniform_wait = RingWaitAttribution(
+                                self.cfg.ring_wait_gap, self.cfg.slow_threshold,
+                                self.cfg.ring_wait_phases, self.cfg.alpha)
+                        voter = profile.uniform_wait
+                    item = voter.refine(item, states, op, self.window, bounds)
                     if label == 'ring' and profile.uniform_run is not None:
                         item = profile.uniform_run.refine(item, op, self.window, self.cfg.repeats)
                 elif label == 'ring-mixed' and item:
@@ -1191,8 +1314,19 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
                 hang.update(kind='resolved', roots=[], reason='all ranks completed in the input')
                 add_late_entry_evidence(hang, states, world, rank_hosts, cfg.hang_s)
             elif not_hung:
-                hang.update(kind='H2', roots=not_hung,
-                            reason='entered ranks include completions before threshold and outstanding operations')
+                # Progress asymmetry alone is not a signature mismatch. In
+                # particular, a partial batch can contain successes and lagging
+                # snapshots while every participant submitted identical work.
+                partition = operation_signature_partition(states, world, None, ENTRY_FIELDS)
+                if partition['status'] == 'minority':
+                    hang.update(kind='H2', roots=partition['minority_ranks'],
+                                operation_signature_groups=partition['groups'],
+                                signature_majority_ranks=partition['majority_ranks'],
+                                signature_heuristic='strict_majority_assumed_correct',
+                                reason='inconsistent collective signatures during partial completion')
+                else:
+                    hang.update(kind='undetermined', roots=[], completed_ranks=not_hung,
+                                reason='partial completion without verified signature mismatch')
             elif finished:
                 hang.update(kind='undetermined', roots=[],
                             reason='some completions occurred only after the hang threshold; success is unknown')

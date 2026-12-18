@@ -64,7 +64,7 @@ class RankAdmission:
 
 
 def late_entry_set(states, durations, hosts, base_ms, slow_threshold):
-    """Test for multiple late entrants in *one* Ring collective.
+    """Test for multiple late entrants in *one* collective.
 
     A short duration alone can mean early completion. Require the long-lived
     peers on each entrant's host to have been waiting before its entry.
@@ -219,3 +219,92 @@ class IdleEntry:
         if gap is not None:
             return ref, short, gap, anchors
         return None
+
+
+def fresh_arrivals(states, hosts, previous):
+    """Bound fresh local admission skew by idle time after the preceding call.
+
+    Compare clocks only within a host. Every host needs a witness. If a host
+    has no overlapping waiter or the preceding frontier is incomplete, the
+    absence of a late entrant cannot be established.
+    """
+    if not previous or previous.keys() != states.keys():
+        return None
+    by_host = {}
+    for r, e in states.items():
+        prior_start, prior = previous[r]
+        start, end = e.get('start_mono_ns'), e.get('mono_ns')
+        host = hosts.get(r)
+        if (not isinstance(host, str) or not host or
+                any(type(t) is not int or t < 0 for t in (prior_start, prior, start, end)) or prior_start > prior or
+                end - start != e.get('duration_ns') or start > end):
+            return None
+        by_host.setdefault(host, []).append((start, r))
+    fresh = {}
+    for peers in by_host.values():
+        if len(peers) < 2:
+            return None
+        start, r = max(peers)
+        if any(states[j]['mono_ns'] < start for _, j in peers):
+            return None
+        second = max(t for t, j in peers if j != r)
+        fresh[r] = max(0, start - max(second, previous[r][1])) / 1e6
+    return fresh
+
+
+def fresh_cohort(states, hosts, previous, base, cfg):
+    """Validate a group entry on one complete operation before Tree layer voting."""
+    if not previous or previous.keys() != states.keys() or base <= 0:
+        return None
+    ds = {r: e['duration_ns'] / 1e6 for r, e in states.items()}
+    lo, hi = min(ds.values()), max(ds.values())
+    if hi <= base * (1 + cfg.slow_threshold) or hi - lo <= cfg.beta * (hi - base):
+        return None
+    short, status, separation = late_entry_set(states, ds, hosts, base, cfg.slow_threshold)
+    if status != 'verified_local_entry' or separation is None:
+        return None
+    if not all(type(s) is int and type(e) is int and 0 <= s <= e for s, e in previous.values()):
+        return None
+    # Require both new idle time and a new relative launch gap. A queue can
+    # preserve the very same skew for multiple operations after recovery.
+    margin = base * cfg.slow_threshold * 1e6
+    if min(states[r]['start_mono_ns'] - previous[r][1] for r in short) <= margin:
+        return None
+    intervals = {r: e['start_mono_ns'] - previous[r][0] for r, e in states.items()}
+    if min(intervals[r] for r in short) - max(v for r, v in intervals.items() if r not in short) <= margin:
+        return None
+    return tuple(short), separation
+
+
+def vote_horizon_ns(cfg):
+    # Winners in adjacent windows can be almost two windows apart.
+    # A timeout shorter than that must not make confirmation impossible.
+    return min(cfg.baseline_s, max(2 * cfg.window_s, cfg.hang_s)) * 1e9
+
+
+class WindowSupport:
+    """A vote is one operation per distinct analysis window, never a poll.
+
+    The previous vote must still be in the live baseline horizon. Use only
+    rank 0's local clock, including when successive calls use different hosts.
+    """
+    def __init__(self):
+        self.last = None
+        self.count = 0
+        self.operations = deque(maxlen=16)
+
+    def reset(self):
+        self.last = None
+        self.count = 0
+        self.operations.clear()
+
+    def add(self, key, op, window, now, cfg):
+        if self.last:
+            old, prev_op, prev_window, start = self.last
+            if (old != key or op <= prev_op or window <= prev_window or
+                    not 0 < now - start <= vote_horizon_ns(cfg)):
+                self.reset()
+        self.last = key, op, window, now
+        self.operations.append(op)
+        self.count += 1
+        return self.count

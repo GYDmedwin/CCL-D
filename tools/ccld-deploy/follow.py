@@ -78,7 +78,7 @@ class Reader:
                     return True
         return False
 
-    def batch(self, target=None):
+    def batch(self, target=None, span=None):
         # Observe finality and payload in one SQLite snapshot. Do not poll a
         # possibly negative-cached directory entry to decide when to exit.
         with self.snapshot():
@@ -101,12 +101,29 @@ class Reader:
             end = min(head, first + READ_PARTS - 1, target if target is not None else head)
             meta = parts = ()
             if end > self.pos:
+                blocks = self.db.execute(
+                    "SELECT part,k,lo,op,body FROM parts WHERE part>? AND part<=? ORDER BY part",
+                    (self.pos, end),
+                ).fetchall()
+                # One part is atomic. A batch of several parts from a sparse
+                # source can otherwise exhaust the entire reorder buffer in
+                # a single pull. Leave the rest and its metadata unacknowledged.
+                if span and blocks:
+                    bounds = {}
+                    for part, k, lo, hi, _ in blocks:
+                        if k.endswith("/p2p"):
+                            continue
+                        comm = k.split("/")[0]
+                        a, b = bounds.get(comm, (lo, hi))
+                        a, b = min(a, lo), max(b, hi)
+                        if part > blocks[0][0] and b - a + 1 > span:
+                            end = part - 1
+                            break
+                        bounds[comm] = a, b
+                parts = [(k, op, blob) for part, k, _, op, blob in blocks if part <= end]
                 params = (self.pos, end)
                 meta = self.db.execute(
                     "SELECT kind,raw FROM meta WHERE part>? AND part<=? ORDER BY part,kind", params
-                ).fetchall()
-                parts = self.db.execute(
-                    "SELECT k,op,body FROM parts WHERE part>? AND part<=? ORDER BY part", params
                 ).fetchall()
         return end, head, meta, parts, bool(sealed), drops
 
@@ -115,7 +132,30 @@ class Overrun(Exception):
     pass
 
 
-def consume(engine, decoder, meta, parts, floors, anchors):
+def leading_readers(engine, count, exhausted):
+    """Leave a fast writer's backlog in SQLite until the next operation can close."""
+    if count < 2:
+        return set()
+    ahead, needed = set(), set()
+    for state in engine.comms.values():
+        if state.gap or len(state.pending) + len(state.completed_by_time) < state.MAX_PENDING // 2:
+            continue
+        owners = getattr(state, "rolling_owners", {})
+        current = state.pending.get(state.next_op, {})
+        done = {rank for rank, event in current.items() if event["event"] == "complete"}
+        # A stream with any missing member must remain readable. A source
+        # needed in another communicator wins over backpressure here.
+        waiting = {node for rank, node in owners.items() if rank not in done}
+        if len(owners) < state.world:
+            waiting.update(set(range(count)) - set(owners.values()))
+        waiting.difference_update(exhausted)
+        if waiting:
+            needed.update(waiting)
+            ahead.update(owners.values())
+    return ahead - needed
+
+
+def consume(engine, decoder, meta, parts, floors, anchors, source=0):
     count = 0
 
     def feed(raw):
@@ -128,6 +168,9 @@ def consume(engine, decoder, meta, parts, floors, anchors):
         if event["event"] == "comm_init":
             key = event["comm_hash"]
             state = engine.comms[key]
+            if not hasattr(state, "rolling_owners"):
+                state.rolling_owners = {}
+            state.rolling_owners[event["rank"]] = source
             if len(state.observed) == 1 and floors.get(key):
                 state.next_op = floors[key] + 1
                 if not engine.cfg.slow_warmup_ops and key in anchors:
@@ -282,7 +325,7 @@ class Journal:
 
 
 def monitor(base, readers, log, cfg, period, stopped):
-    from ccld.analyzer.live import LiveAnalysis, Endpoint
+    from ccld.analyzer.live import LiveAnalysis, Endpoint, Communicator
 
     total = 0
     heads = []
@@ -332,14 +375,18 @@ def monitor(base, readers, log, cfg, period, stopped):
                 )
                 print("CCLD_WATCH_READY", base / "watch.jsonl", flush=True)
                 announced = True
+            exhausted = set()
             while True:
                 before = time.monotonic()
                 if stopped():
                     log.save("stopped", readers, heads, engine, total, True)
                     return 130
                 try:
+                    paused = leading_readers(engine, len(readers), exhausted)
+                    limits = prior if log.rebuilding else [None] * len(readers)
                     batches = [
-                        r.batch(prior[i] if log.rebuilding else None) for i, r in enumerate(readers)
+                        r.batch(r.pos if i in paused else limits[i], Communicator.MAX_PENDING // 2)
+                        for i, r in enumerate(readers)
                     ]
                 except sqlite3.OperationalError as e:
                     if "locked" not in str(e) and "busy" not in str(e):
@@ -347,9 +394,15 @@ def monitor(base, readers, log, cfg, period, stopped):
                     time.sleep(min(0.1, period))
                     continue
                 heads = [b[1] for b in batches]
-                for r, ep, (end, _, meta, parts, _, drops) in zip(readers, endpoints, batches):
-                    total += consume(engine, ep.decoder, meta, parts, floors, anchors)
+                moved = False
+                exhausted.clear()
+                for i, (r, ep, batch) in enumerate(zip(readers, endpoints, batches)):
+                    end, head, meta, parts, sealed, drops = batch
+                    total += consume(engine, ep.decoder, meta, parts, floors, anchors, i)
+                    moved |= r.pos != end
                     r.pos = end
+                    if (sealed and end == head) or (log.rebuilding and end == prior[i]):
+                        exhausted.add(i)
                     if drops:
                         log.ok = False
                 caught = all(r.pos == h for r, h in zip(readers, heads))
@@ -357,6 +410,7 @@ def monitor(base, readers, log, cfg, period, stopped):
                 if log.rebuilding and [r.pos for r in readers] == prior:
                     engine.evaluate(allow_partial_hang=old_caught)
                     log.rebuilding = False
+                    exhausted.clear()
                     # Re-evaluate pending hangs only on a fresh, caught-up snapshot.
                     continue
                 engine.evaluate(allow_partial_hang=caught and not log.rebuilding)
@@ -373,7 +427,7 @@ def monitor(base, readers, log, cfg, period, stopped):
                 log.save(
                     "rebuilding" if log.rebuilding else "watching", readers, heads, engine, total
                 )
-                if caught:
+                if caught or not moved:
                     time.sleep(max(0, period - (time.monotonic() - before)))
         except Overrun as exc:
             # Never join pre-gap pending state to records from after the gap.
