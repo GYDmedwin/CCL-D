@@ -215,6 +215,7 @@ struct psmSyncCondition {
 
 struct ncclTaskColl {
   struct ncclTaskColl* next;
+  uint64_t ccldSeq;
   ncclFunc_t func;
   void const* sendbuff;
   void* recvbuff;
@@ -253,7 +254,16 @@ struct ncclTaskColl {
   void* eventHandle;
   uint8_t nChannels;
 };
+// Host metadata only. Neither the work FIFO nor the 2,088-byte wire layout changes.
+struct CcldPpEndpoint {
+  uint64_t sequence, ordinal, started, count, bytes;
+  int peer;
+  const char* datatype;
+  bool send;
+};
+
 struct ncclTaskP2p {
+  CcldPpEndpoint ccldEndpoint;
   struct ncclTaskP2p* next;
   ncclFunc_t func;
   void* buff;
@@ -291,6 +301,13 @@ struct ncclKernelPlan {
   };
   size_t kernelArgsSize;
   struct channelMasks channelMask;
+  uint16_t ccldSlotPlus1;
+  uint16_t ccldReserved;
+  uint64_t ccldSeq;
+  int ccldTaskCount;
+  int ccldFunc;
+  int ccldAlgorithm;
+  int ccldProtocol;
   bool hasProxyOps; // does any channel have a non-empty proxyOpQueue
   int threadPerBlock;
 
@@ -624,6 +641,7 @@ struct ncclComm {
   bool hasFineGrain;
 
   // Device side of the communicator (for cudaFree's)
+  void* ccldState;
   struct ncclDevComm* devComm; // actually = &ncclDevCommAndChannels::comm
   struct ncclSymDevComm symDevComm;
 

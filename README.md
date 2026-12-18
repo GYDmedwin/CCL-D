@@ -1,3 +1,5 @@
+> 本目录为 CCL-D 的 DTK 26.10 原生移植候选。请先阅读 [CCL-D 构建与接入](CCLD-DTK2610.md) 及[实测范围](tools/ccld-deploy/VALIDATION.md)。下方保留海光原始说明。
+
 # RCCL
 
 ROCm Communication Collectives Library

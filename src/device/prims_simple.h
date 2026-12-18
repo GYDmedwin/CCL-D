@@ -28,6 +28,20 @@ class Primitives<
   > {
   static constexpr int MaxRecv = Fan::MaxRecv, MaxSend = Fan::MaxSend;
   static constexpr int Input=0, Output=1;
+  static constexpr bool TreeFan = (MaxRecv == NCCL_MAX_DEV_ARITY && MaxSend == 1) ||
+                                  (MaxSend == NCCL_MAX_DEV_ARITY && MaxRecv == 1);
+#ifdef CCLD_FAULT_INJECTION
+  uint64_t ccldFaultCycles;
+  uint32_t ccldFaultKind;
+  bool ccldHangDone;
+#endif
+  // Keep native role bits (including PAT) separate from the telemetry flags.
+  static constexpr int CcldCountRole = 1 << 16,
+                       CcldRingWaitRole = 1 << 17,
+                       CcldTreeWaitRole = 1 << 18,
+                       CcldTreePeerShift = 19,
+                       CcldBufferedCountRole = 1 << 21;
+  unsigned ccldCountCalls = 0, ccldPublishedCalls = 0;
   static constexpr int RoleInput = 0x01,
                        RoleOutput = 0x02,
                        RoleWaitRecv = 0x04,
@@ -129,6 +143,16 @@ private:
 #endif
   }
 
+  __device__ __forceinline__ void publishBufferedCounts() {
+    if (ccldCountCalls == ccldPublishedCalls) return;
+    const unsigned subgroup = group == 0 ? 0 : 1;
+    const CcldChannel& local = ncclShmem.ccldCounts[subgroup];
+    CcldChannel* out = ncclShmem.ccldOut[subgroup];
+    __hip_atomic_store(&out->send, local.send, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(&out->recv, local.recv, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    ccldPublishedCalls = ccldCountCalls;
+  }
+
   template <int DirectRecv, int DirectSend, int Recv, int Send, int Src, int Dst>
   __device__ __forceinline__ void waitPeer(intptr_t srcIx, intptr_t dstIx, int offset, int nelts) {
     const bool isSendNotRecv = (Send && Recv) ? (flags & RoleWaitSend) : Send;
@@ -136,16 +160,29 @@ private:
     // coverity[dead_error_line]
     if ((flags & (Recv * RoleWaitRecv)) || (flags & (Send * RoleWaitSend))) {
       int spins = 0;
+      const bool track = __builtin_expect(flags & (CcldRingWaitRole | CcldTreeWaitRole), 0);
+      const bool treeTrack = TreeFan && (flags & CcldTreeWaitRole);
+      const unsigned peerSlot = unsigned(flags >> CcldTreePeerShift) & 3u;
+      uint64_t waitSpins = 0;
       repeat = 50;
       while (connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice) {
         __builtin_amdgcn_s_sleep(1);
         connStepCache = loadStepValue(connStepPtr);
+        if (track && (++waitSpins & 1023) == 0) {
+          if (treeTrack) ccldTreeWaitAdd(peerSlot, isSendNotRecv, 1024, true);
+          else ccldRingWaitAdd(group, isSendNotRecv, 1024, true);
+        }
         if (checkAbort(flags, Aborted, spins)) break;
+        if (spins == (1 << 14) && (flags & CcldBufferedCountRole)) publishBufferedCounts();
         //if (spins == 0) DEVICE_PRINTF("r=%d b=%d t=%d SPUN OUT got=%d want=%d\n", ncclShmem.comm.rank, blockIdx.x, threadIdx.x, int(connStepCache + (isSendNotRecv ? NCCL_STEPS : 0)), int(step+StepPerSlice));
         if (spins == 0 && repeat > 0) {
           repeat --;
           traceData(__LINE__, threadIdx.x, int(connStepCache + (isSendNotRecv ? NCCL_STEPS : 0)), int(step+StepPerSlice));
         }
+      }
+      if (track && (waitSpins & 1023)) {
+        if (treeTrack) ccldTreeWaitAdd(peerSlot, isSendNotRecv, waitSpins & 1023, false);
+        else ccldRingWaitAdd(group, isSendNotRecv, waitSpins & 1023, false);
       }
       __asm__ __volatile__("s_wakeup");
     }
@@ -228,6 +265,9 @@ private:
   __device__ __forceinline__ void genericOp(
       intptr_t srcIx, intptr_t dstIx, int nelem, bool postOp
     ) {
+#ifdef CCLD_FAULT_INJECTION
+    if (Send) ccldInject(ccldFaultKind, ccldFaultCycles, tid, ccldHangDone);
+#endif
     constexpr int DirectRecv = /*1 &&*/ Direct && DirectRecv1;
     constexpr int DirectSend = /*1 &&*/ Direct && DirectSend1;
     constexpr int Src = SrcBuf != -1;
@@ -441,6 +481,17 @@ private:
       postPeer<Recv, Send>(0 < workSize);
       offset += sliceSize;
       slice += 1;
+    }
+    if (__builtin_expect(flags & CcldCountRole, 0)) {
+      if (flags & CcldBufferedCountRole) {
+        CcldChannel& local = ncclShmem.ccldCounts[group == 0 ? 0 : 1];
+        local.send += Send != 0;
+        local.recv += Recv != 0;
+        ++ccldCountCalls;
+        if (ccldCountCalls == 1 || (ccldCountCalls & 63) == 0) publishBufferedCounts();
+      } else {
+        ccldCountShmem(group, Send != 0, Recv != 0);
+      }
     }
   }
 
@@ -757,6 +808,10 @@ public:
       uint8_t connIndexRecv = 0, uint8_t connIndexSend = 0, struct ncclDevWorkColl* collWork = nullptr,
       struct ncclDevWorkP2p* p2pWork = nullptr, int stepSize_ = 0, int mode = primsModeDefault
     ):
+#ifdef CCLD_FAULT_INJECTION
+    ccldFaultCycles(collWork ? collWork->ccldFaultCycles : 0),
+    ccldFaultKind(collWork ? collWork->ccldFaultKind : 0), ccldHangDone(false),
+#endif
     tid(tid), tidInBlock(threadIdx.x), nthreads(nthreads), /*compiler warnings*/
     stepSize(stepSize_ == 0 ? ncclShmem.comm.buffSizes[NCCL_PROTO_SIMPLE]/NCCL_STEPS/sizeof(T) : stepSize_), group(group), threadsPerBlock(blockDim.x){
 
@@ -801,6 +856,31 @@ public:
 
       if (flags & (RoleWaitRecv|RolePostRecv)) peer = recvPeers[index];
       if (flags & (RoleWaitSend|RolePostSend)) peer = sendPeers[index];
+      const unsigned subgroup = group == 0 ? 0 : 1;
+      if (tid == 0) {
+        CcldChannel* out = collWork && collWork->ccldCountMode == CcldCountSilent ? nullptr : ccldOutput(collWork, tid, group);
+        ncclShmem.ccldOut[subgroup] = out;
+        if (out) {
+          flags |= CcldCountRole;
+          if (collWork->ccldCountMode == CcldCountBuffered) flags |= CcldBufferedCountRole;
+        }
+      }
+      if (flags & (RoleWaitRecv | RoleWaitSend)) {
+        const bool credit = flags & RoleWaitSend;
+        if (TreeFan) {
+          const unsigned peerSlot = peer == ncclShmem.channel.tree.up ? 0 : index + 1;
+          if (auto* treeWait = ccldTreeWaitOutput(collWork, peerSlot)) {
+            ncclShmem.ccldTreePeerOut[peerSlot][credit] = treeWait;
+            flags |= CcldTreeWaitRole | (peerSlot << CcldTreePeerShift);
+          }
+        }
+        if (index == 0) {
+          if (auto* ringWait = ccldWaitOutput(collWork, group)) {
+            ncclShmem.ccldRingOut[subgroup][credit] = ringWait;
+            flags |= CcldRingWaitRole;
+          }
+        }
+      }
 
       // Coverity thinks that index could be -1 here but that's not actually the case.
       // coverity[negative_returns:FALSE]
@@ -881,6 +961,10 @@ public:
   }
 
   __forceinline__ __device__ ~Primitives() {
+    if (__builtin_expect(flags & CcldBufferedCountRole, 0)) publishBufferedCounts();
+    if (__builtin_expect(flags & CcldRingWaitRole, 0)) ccldRingWaitAdd(group, flags & RoleWaitSend, 0, true);
+    if (TreeFan && __builtin_expect(flags & CcldTreeWaitRole, 0))
+      ccldTreeWaitAdd(unsigned(flags >> CcldTreePeerShift) & 3u, flags & RoleWaitSend, 0, true);
     if (flags&PatMode) return;
     // Save steps for the next operation
     if (flags & (RolePostSend|RolePostRecv)) conn->step = step;

@@ -6,3 +6,8 @@ ext/
 
 # Visual Studio Code
 .vscode
+# Local build products
+/build-ccld-*/
+__pycache__/
+*.pyc
+/ccld/analyzer/_dense_batch.so

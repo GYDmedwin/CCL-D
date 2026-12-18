@@ -7,6 +7,12 @@
  ************************************************************************/
 
 #include "enqueue.h"
+#include "ccld.h"
+#include "ccld_pp_endpoint.h"
+
+hipEvent_t ccldGetKernelEndEvent(struct ncclComm*, struct ncclKernelPlan*);
+void ccldCommitKernelEndEvent(struct ncclComm*, struct ncclKernelPlan*, hipEvent_t);
+hipError_t ccldWaitPreviousKernelEnd(struct ncclComm*, hipStream_t);
 #include "argcheck.h"
 #include "coll_net.h"
 #include "graph/topo.h"
@@ -519,10 +525,26 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
       }
 
       NCCLCHECK(getAlgoInfo(comm, &agg, collNetSupport, nvlsSupport, nTasksPerChannel, simInfo));
-      if(agg.func==ncclFuncAllReduce && agg.acc != nullptr)
-        agg.devFuncId = ncclDevFuncId(agg.func, agg.opDev.op, agg.datatype, agg.algorithm, agg.protocol, 1, agg.pipeline);
-      else
-        agg.devFuncId = ncclDevFuncId(agg.func, agg.opDev.op, agg.datatype, agg.algorithm, agg.protocol, 0, agg.pipeline);
+      // A missing 2.27 kernel returns -1. Validate the signed lookup
+      // before storing it in the unsigned bit field or updating the device.
+      const int funcId = ncclDevFuncId(agg.func, agg.opDev.op, agg.datatype,
+          agg.algorithm, agg.protocol, agg.func == ncclFuncAllReduce && agg.acc != nullptr,
+          agg.pipeline);
+      if (funcId < 0) {
+        WARN("%s: unavailable kernel for %s %s %s %s/%s (acc=%d pipeline=%d)", __func__,
+            ncclFuncToString(agg.func), ncclDevRedOpToString(agg.opDev.op), ncclDatatypeToString(agg.datatype),
+            ncclAlgoToString(agg.algorithm), ncclProtoToString(agg.protocol), int(agg.acc != nullptr), int(agg.pipeline));
+        return ncclInvalidUsage;
+      }
+      agg.devFuncId = funcId;
+      if (!rcclIsArchSupportedForFunc(&agg, comm->archName)) {
+        WARN("%s: unsupported architecture (%s) for collective %s(%s, %s, %s, %s, Acc=%d, Pipeline=%d).",
+          __func__, comm->archName,
+          ncclFuncToString(agg.func), ncclAlgoToString(agg.algorithm), ncclProtoToString(agg.protocol),
+          ncclDevRedOpToString(agg.opDev.op), ncclDatatypeToString(agg.datatype), (agg.acc != nullptr), agg.pipeline);
+        return ncclInvalidUsage;
+      }
+
       {
         int funcIndex = (((agg.func*ncclNumDevRedOps + agg.opDev.op) * ncclNumTypes + agg.datatype) * (NCCL_NUM_ALGORITHMS-1) + agg.algorithm) * NCCL_NUM_PROTOCOLS + agg.protocol;
 #ifdef SOFT_TIO
@@ -531,19 +553,6 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
         } else
 #endif
         comm->devComm->funcindex = funcIndex;
-      }
-      
-      if (agg.devFuncId < 0) {
-        WARN("%s: unsupported collective. Please ensure the collective has been enabled in build.", __func__);
-        return ncclInvalidUsage;
-      }
-      
-      if (!rcclIsArchSupportedForFunc(&agg, comm->archName)) {
-        WARN("%s: unsupported architecture (%s) for collective %s(%s, %s, %s, %s, Acc=%d, Pipeline=%d).", 
-          __func__, comm->archName, 
-          ncclFuncToString(task->func), ncclAlgoToString(task->algorithm), ncclProtoToString(task->protocol), 
-          ncclDevRedOpToString(task->opDev.op), ncclDatatypeToString(task->datatype), (agg.acc != nullptr), agg.pipeline);
-        return ncclInvalidUsage;
       }
 
       int isCollnet=0, isNvls=0;
@@ -943,6 +952,17 @@ static ncclResult_t scheduleCollTasksToPlan(
     for (int i=0; i < task->nCleanupQueueElts; i++) {
       ncclIntruQueueEnqueue(&plan->cleanupQueue, ncclIntruQueueDequeue(&planner->collCleanupQueue));
     }
+    if (comm->ccldState) {
+      if (plan->ccldTaskCount == 0) {
+        plan->ccldSeq = task->ccldSeq;
+        plan->ccldFunc = task->func;
+        plan->ccldAlgorithm = task->algorithm;
+        plan->ccldProtocol = task->protocol;
+      } else {
+        ccldDiscardGroupedTask(comm, task->ccldSeq);
+      }
+      plan->ccldTaskCount += 1;
+    }
     ncclIntruQueueDequeue(&planner->collTaskQueue);
     ncclIntruQueueDequeue(&planner->collWorkQueue);
     nPlanColls -= 1;
@@ -1179,13 +1199,12 @@ static ncclResult_t addP2pToPlan(
     int incWorkCounter = -1;
     int channelId = ncclP2pChannelForPart(comm->p2pnChannels, base, part, comm->p2pnChannelsPerPeer, comm->nNodes);
     plan->channelMask.masks[channelId/64] |= uint64_t(1)<<(channelId%64);
-    // Add batch first.
     int funcIdx = ncclDevFuncId_P2p();
-    addWorkBatchToPlan(comm, plan, channelId, ncclDevWorkTypeP2p, funcIdx, workOffset, p2pRound, batchP2P);
     if (funcIdx < 0) {
-      WARN("%s: unsupported collective. Please ensure the collective has been enabled in build.", __func__);
+      WARN("%s: missing SendRecv kernel", __func__);
       return ncclInvalidUsage;
     }
+    addWorkBatchToPlan(comm, plan, channelId, ncclDevWorkTypeP2p, funcIdx, workOffset, p2pRound, batchP2P);
     // Add proxy ops.
     for (int dir=0; dir < nProxyOps; dir++) {
       // Partition steps across channels.
@@ -1325,6 +1344,10 @@ static ncclResult_t scheduleP2pTasksToPlan(
         }
         struct ncclTaskP2p* p2pTasks[2] = { recv, send };
         NCCLCHECK(addP2pToPlan(comm, plan, nChannelsMin, nChannelsMax, round, sendRank, sendBuff, sendBytes, recvRank, recvBuff, recvBytes, send ? send->opCount : 0, recv ? recv->opCount : 0, p2pTasks));
+        if (comm->ccldState && ccldPpEnabled(comm)) {
+          if (send) ccldPpToPlan(comm, plan, send->ccldEndpoint);
+          if (recv) ccldPpToPlan(comm, plan, recv->ccldEndpoint);
+        }
         if (send != nullptr) {
           ncclIntruQueueDequeue(&peers[sendRank].sendQueue);
           ncclIntruQueueEnqueue(&plan->p2pTaskQueue, send);
@@ -1576,6 +1599,7 @@ static void HIPRT_CB hostStreamPlanCallback(void *plan_) {
 
 static ncclResult_t reclaimPlan(struct ncclComm* comm, struct ncclCommCallback* me) {
   struct ncclKernelPlan* plan = (struct ncclKernelPlan*)me; // cast from first member `reclaim`
+  if (plan->ccldReserved) ccldPpAbandon(comm, plan);
   if (plan->persistent) {
     comm->sharedRes->persistentRefs -= 1;
     comm->localPersistentRefs -= 1;
@@ -1686,6 +1710,9 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       struct ncclKernelPlan* plan = ncclMemoryPoolAlloc<struct ncclKernelPlan>(&comm->memPool_ncclKernelPlan, &comm->memPermanent);
       plan->comm = comm;
       plan->reclaimer.fn = reclaimPlan;
+      plan->ccldReserved = plan->ccldSlotPlus1 = 0;
+      plan->ccldSeq = plan->ccldTaskCount = 0;
+      plan->ccldFunc = plan->ccldAlgorithm = plan->ccldProtocol = -1;
       plan->persistent = persistent;
       // finishPlan() promotes ncclDevWorkStorageType[Fifo|Persistent]->Args if the work can fit.
       plan->workStorageType = persistent ? ncclDevWorkStorageTypePersistent
@@ -1696,6 +1723,13 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
 
         struct ncclTaskColl* task = ncclIntruQueueHead(&planner->collTaskQueue);
         plan->isSymColl = true;
+        // Symmetric kernels have a distinct argument layout, never cast them to work batches.
+        if (comm->ccldState) {
+          plan->ccldSeq = task->ccldSeq;
+          plan->ccldFunc = task->func;
+          plan->ccldTaskCount = 1;
+          ccldPlan(comm, plan);
+        }
         plan->kernelFn = ncclSymGetKernelPtr((ncclSymKernelId)task->devFuncId, task->opDev.op, task->datatype);
         plan->threadPerBlock = task->nWarps*WARP_SIZE;
         for (int i = 0; i < MAXCHANNELS/64; i++)
@@ -1741,6 +1775,7 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
             NCCLCHECKGOTO(scheduleP2pTasksToPlan(comm, plan, &budget), result, failure);
           }
         }
+        if (comm->ccldState) ccldPlan(comm, plan);
         finishPlan(comm, plan);
         if (plan->workBytes != 0) {
           ncclIntruQueueEnqueue(&planner->planQueue, plan);
@@ -1769,7 +1804,8 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       NCCLCHECKGOTO(ncclStreamWaitStream(launchStream, deviceStream, comm->sharedRes->scratchEvent), result, failure);
     } else if (planner->streams->stream != comm->lastStream && comm->lastStream != nullptr && !persistent) {
       // Stream changed from last call, create dependency against last NCCL kernel launch
-      CUDACHECKGOTO(hipStreamWaitEvent(planner->streams->stream, comm->doneEvent, 0), result, failure);
+      CUDACHECKGOTO(comm->ccldState ? ccldWaitPreviousKernelEnd(comm, planner->streams->stream)
+                                  : hipStreamWaitEvent(planner->streams->stream, comm->doneEvent, 0), result, failure);
     }
 
     bool capturing = ncclCudaGraphValid(planner->capturingGraph);
@@ -1875,14 +1911,23 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
       CUDACHECK(cudaLaunchHostFunc(launchStream, hostProxySyncCallback, plan->syncCondition));
       plan->isProxySyncCbEnq = true;
     }
-    if (plan->collOpCount == 0) return ncclSuccess;
+    if (plan->collOpCount == 0) {
+      // Proxy-only P2P never reaches hipExtLaunchKernel. The stream fence
+      // must follow the copy and any proxy synchronization callback.
+      if (plan->ccldReserved) ccldPpCommit(comm, plan, launchStream);
+      return ncclSuccess;
+    }
   }
 
   auto event = latency_profiler::collTraceAquireEventBaseline(plan, launchStream);
   if (planner->numStreams == 1 && !plan->persistent) {
     latency_profiler::collTraceRecordStartEvent(comm, launchStream, event.get());
     comm->lastStream = planner->streams->stream;
-    CUDACHECKGOTO(hipExtLaunchKernel(plan->kernelFn, grid, block, extra, 0, launchStream, NULL, comm->doneEvent, 0), ret, do_return);
+    const hipEvent_t ending = comm->ccldState ? ccldGetKernelEndEvent(comm, plan) : comm->doneEvent;
+    CUDACHECKGOTO(hipExtLaunchKernel(plan->kernelFn, grid, block, extra, 0, launchStream, NULL, ending, 0), ret, do_return);
+    if (comm->ccldState) ccldCommitKernelEndEvent(comm, plan, ending);
+    if (plan->ccldReserved) ccldPpCommit(comm, plan, launchStream);
+    if (plan->ccldSlotPlus1 && ending == comm->doneEvent) ccldCallbackEnqueue(comm, plan, launchStream);
     latency_profiler::collTraceRecordEndEvent(comm, plan, launchStream, std::move(event));
     return ncclSuccess;
   }
@@ -1979,6 +2024,8 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
   //cuLaunchKernel(sym, grid.x, grid.y, grid.z, block.x, block.y, block.z, smem, launchStream, nullptr, extra);
   latency_profiler::collTraceRecordStartEvent(comm, launchStream, event.get());
   CUDACHECKGOTO(cudaLaunchKernel(sym, grid, block, extra, smem, launchStream), ret, do_return);
+  if (plan->ccldReserved) ccldPpCommit(comm, plan, launchStream);
+  if (plan->ccldSlotPlus1) ccldCallbackEnqueue(comm, plan, launchStream);
   latency_profiler::collTraceRecordEndEvent(comm, plan, launchStream, std::move(event));
 
 do_return:
@@ -2869,6 +2916,8 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
     // Must be in thread local group before tasks can be alloc'd in `comm->memScoped`.
     ncclGroupCommJoin(info->comm, ncclGroupTaskTypeCollective);
     struct ncclTaskP2p* p2p = ncclMemoryPoolAlloc<struct ncclTaskP2p>(&comm->memPool_ncclTaskP2p, &comm->memPermanent);
+    p2p->ccldEndpoint = {};
+    if (comm->ccldState && ccldPpEnabled(comm)) ccldPpEnter(comm, info, &p2p->ccldEndpoint);
     p2p->func = info->coll;
     p2p->buff = (void*)info->recvbuff;
     p2p->count = info->count;
@@ -3027,6 +3076,7 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
       // Must be in thread local group before tasks can be alloc'd in `comm->memScoped`.
       ncclGroupCommJoin(info->comm, ncclGroupTaskTypeCollective);
       struct ncclTaskColl* t = ncclMemoryPoolAlloc<struct ncclTaskColl>(&comm->memPool_ncclTaskColl, &comm->memPermanent);
+      t->ccldSeq = comm->ccldState ? ccldEnter(comm, info) : 0;
       t->func = info->coll;
       t->sendbuff = info->sendbuff;
       t->recvbuff = info->recvbuff;

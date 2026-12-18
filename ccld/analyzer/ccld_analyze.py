@@ -1,0 +1,1463 @@
+#!/usr/bin/env python3
+"""CCL-D decision rules over per-rank JSONL. See docs/telemetry.md.
+
+Duration and sequence numbers are local to a rank; no cross-host wall-clock
+comparisons are made. An absent or incomplete observation is not a zero count.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import socket
+import sys
+import time
+from collections import OrderedDict, defaultdict, deque
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+if __package__:
+    from .results import RankMaps, add_output_arguments, format_rows
+    from .adaptive_wait import RollingTimes
+    from .admission import RankAdmission, late_entry_set, release_anchor, bracket_late_entries, IdleEntry
+    from .ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
+    from .tree_hang import tree_hang
+    from .tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown
+else:
+    from results import RankMaps, add_output_arguments, format_rows
+    from adaptive_wait import RollingTimes
+    from admission import RankAdmission, late_entry_set, release_anchor, bracket_late_entries, IdleEntry
+    from ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
+    from tree_hang import tree_hang
+    from tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown
+
+
+@dataclass(frozen=True)
+class Config:
+    hang_s: float = 300.0
+    window_s: float = 60.0
+    baseline_ms: float = 1.0
+    slow_threshold: float = 3.0
+    repeats: int = 2
+    alpha: float = 0.4
+    beta: float = 0.6
+    baseline_rounds: int = 100
+    baseline_s: float = 120.0
+    rate_metric: str = 'paper'
+    flush_last_window: bool = False
+    baseline_skip: int = 0
+    ring_wait_gap: float = 0.2
+    slow_warmup_ops: int = 0
+    baseline_scope: str = 'communicator'
+    ring_wait_phases: bool = False
+    tree_wait_gap: float = 0.2
+    tree_cross_host_phases: bool = False
+    auto_pair_window: bool = False
+    rolling_baseline: bool = True
+
+
+def load_records(paths: list[Path], allow_partial: bool = False) -> tuple[list[dict], list[str]]:
+    events: list[dict] = []
+    problems: list[str] = []
+    for path in paths:
+        if path.suffix in ('.ccldt', '.ccldbin') or path.is_dir():
+            if __package__:
+                from ..tools.trace_storage import events as read_events, sources
+            else:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+                from trace_storage import events as read_events, sources
+            start = len(events)
+            try:
+                for line_no, record in enumerate(read_events(sources(path)), 1):
+                    events.append(dict(record, _source=str(path), _line=line_no))
+            except (OSError, ValueError) as exc:
+                del events[start:]
+                problems.append(f'{path}: {exc}')
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            problems.append(f'{path}: {exc}')
+            continue
+        lines = data.splitlines(keepends=True)
+        for line_no, line in enumerate(lines, 1):
+            if not line.endswith(b'\n'):
+                if not allow_partial:
+                    problems.append(f'{path}:{line_no}: incomplete line')
+                continue
+            try:
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise ValueError('event must be a JSON object')
+                for field in ('event', 'comm_hash', 'rank', 'world_size', 'mono_ns'):
+                    if field not in event:
+                        raise ValueError(f'missing {field}')
+                if type(event['rank']) is not int or type(event['world_size']) is not int:
+                    raise ValueError('rank and world_size must be integers')
+                if not (0 <= event['rank'] < event['world_size']):
+                    raise ValueError('rank outside communicator')
+                if type(event['mono_ns']) is not int or event['mono_ns'] < 0:
+                    raise ValueError('mono_ns must be a nonnegative integer')
+                if event['event'] in ('entered', 'snapshot', 'complete', 'heartbeat', 'dropped'):
+                    if type(event.get('op_count')) is not int or event['op_count'] < 0:
+                        raise ValueError('op_count must be a nonnegative integer')
+                if event['event'] in ('snapshot', 'complete'):
+                    if type(event.get('duration_ns')) is not int or event['duration_ns'] < 0:
+                        raise ValueError('duration_ns must be a nonnegative integer')
+                event['_source'] = str(path)
+                event['_line'] = line_no
+                events.append(event)
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                problems.append(f'{path}:{line_no}: {exc}')
+    return events, problems
+
+
+def barrier(rec: dict) -> bool:
+    return str(rec.get('op', '')).lower().replace('_', '') == 'allreduce' and rec.get('bytes', math.inf) <= 4
+
+
+def latest_by_rank(records: list[dict]) -> dict[int, dict]:
+    result: dict[int, dict] = {}
+    for event in records:
+        r = event['rank']
+        # Only compare timestamps from the same rank/process, never across hosts.
+        if r not in result or (event['mono_ns'], event.get('seq', 0)) >= (result[r]['mono_ns'], result[r].get('seq', 0)):
+            result[r] = event
+    return result
+
+
+def channel_map(event: dict) -> dict[int, dict]:
+    result = {}
+    for channel in event.get('channels', []):
+        if isinstance(channel, dict) and type(channel.get('id')) is int:
+            result[channel['id']] = channel
+    return result
+
+
+def channel_parents(event: dict) -> dict[int, int]:
+    parents = getattr(event.get('channels'), 'parents', None)
+    if parents is not None:
+        return parents()
+    return {cid: channel.get('tree_parent') for cid, channel in channel_map(event).items()}
+
+
+SIGNATURE_FIELDS = ('op', 'count', 'datatype', 'algorithm', 'protocol')
+ENTRY_FIELDS = SIGNATURE_FIELDS[:3]
+GROUPED_PLAN_SKIP = 'multiple_collectives'
+UNOBSERVED_COLLECTIVE = 'unsupported_collective'
+RECOVERABLE_DROP_REASONS = {GROUPED_PLAN_SKIP, 'frame_slot_busy'}
+
+
+def signature_fields(states, fields=SIGNATURE_FIELDS):
+    if states and states.get(0, {}).get('reduction_op') and all(
+            isinstance(e.get('reduction_op'), str) and e['reduction_op'].strip()
+            for e in states.values()):
+        return fields + ('reduction_op',)
+    return fields
+
+
+def acknowledged_exclusion(entry, dropped):
+    """Recognize a producer's explicit omission of one recorded operation."""
+    reason = dropped.get('reason')
+    if (entry is None or
+            entry['event'] != 'entered' or dropped['mono_ns'] < entry['mono_ns']):
+        return None
+    op, count, dtype = (entry.get(field) for field in ENTRY_FIELDS)
+    if (type(count) is not int or count < 0 or
+            any(not isinstance(value, str) or not value for value in (op, dtype))):
+        return None
+    if reason not in RECOVERABLE_DROP_REASONS and not (
+            reason == UNOBSERVED_COLLECTIVE and op.lower() in ('broadcast', 'alltoallpivot')
+            and not fence_record(entry)):
+        return None
+    return dict(entry, event='skipped', reason=reason)
+
+
+def aligned_exclusion(states, world):
+    """Retire an incomplete operation only with consistent evidence from all ranks."""
+    if set(states) != set(range(world)) or any(e['event'] not in ('complete', 'skipped') for e in states.values()):
+        return None
+    reasons = {e['reason'] for e in states.values() if e['event'] == 'skipped'}
+    if len(reasons) != 1:
+        return None
+    reason = next(iter(reasons))
+    if reason in (GROUPED_PLAN_SKIP, UNOBSERVED_COLLECTIVE) and any(
+            e['event'] != 'skipped' for e in states.values()):
+        return None
+    first = states[0]
+    fields = signature_fields(states, ENTRY_FIELDS)
+    if all(all(e.get(k) == first.get(k) for k in fields) for e in states.values()):
+        return reason
+    return None
+
+
+def exclusion_report(comm, op, reason):
+    item = result_common(comm, op, 'unsupported' if reason == GROUPED_PLAN_SKIP else 'coverage')
+    item.update(kind='skipped', roots=[], reason=reason)
+    if reason == UNOBSERVED_COLLECTIVE:
+        item['completion_observed'] = False
+    return item
+
+
+def recorded_exclusion(records, dropped, world):
+    drops = {e['rank']: e for e in dropped}
+    if len(drops) != len(dropped) or not drops.keys() <= set(range(world)):
+        return None
+    by_rank = defaultdict(list)
+    for event in records:
+        by_rank[event['rank']].append(event)
+    states = {}
+    for rank in range(world):
+        evidence = by_rank.get(rank, [])
+        if rank in drops:
+            skipped = acknowledged_exclusion(evidence[0], drops[rank]) if len(evidence) == 1 else None
+            if skipped is None:
+                return None
+            states[rank] = skipped
+        else:
+            finished = [event for event in evidence if event['event'] == 'complete']
+            if len(finished) != 1:
+                return None
+            states[rank] = finished[0]
+    return aligned_exclusion(states, world)
+
+
+def operation_signature_partition(states: dict[int, dict], world_size: int,
+                                  event_type: str | None = 'snapshot', fields=SIGNATURE_FIELDS) -> dict:
+    """Attribute an inconsistent signature only when a strict majority agrees."""
+    if set(states) != set(range(world_size)):
+        return {'status': 'incomplete', 'groups': []}
+    groups: dict[tuple, list[int]] = defaultdict(list)
+    fields = signature_fields(states, fields)
+    for rank in range(world_size):
+        event = states[rank]
+        count = event.get('count')
+        names = [event.get(k) for k in fields if k not in ('count', 'root')]
+        if ((event_type is not None and event.get('event') != event_type) or
+                type(count) is not int or count < 0 or
+                any(not isinstance(x, str) or not x.strip() for x in names)):
+            return {'status': 'incomplete', 'groups': []}
+        if 'root' in fields and (type(event.get('root')) is not int or not 0 <= event['root'] < world_size):
+            return {'status': 'incomplete', 'groups': []}
+        key = tuple(event[k] if k in ('count', 'root') else event[k].strip().lower() for k in fields)
+        groups[key].append(rank)
+    reported = [{'signature': list(key), 'ranks': ranks} for key, ranks in sorted(groups.items())]
+    if len(groups) == 1:
+        return {'status': 'consistent', 'groups': reported}
+    majority = next((ranks for ranks in groups.values() if len(ranks) > world_size / 2), None)
+    if majority is None:
+        return {'status': 'ambiguous', 'groups': reported}
+    roots = sorted(set(range(world_size)) - set(majority))
+    return {'status': 'minority', 'groups': reported, 'majority_ranks': sorted(majority), 'minority_ranks': roots}
+
+
+def fence_record(event):
+    return event.get('coverage') in ('completion_only', 'plan_completion_only')
+
+
+def fence_completion(states, world):
+    mixed = any(e.get('coverage') == 'plan_completion_only' for e in states.values())
+    fields = ENTRY_FIELDS + ('root',) if any('root' in e for e in states.values()) else ENTRY_FIELDS
+    return ((mixed or all(fence_record(e) for e in states.values())) and
+            operation_signature_partition(states, world, 'complete', fields)['status'] == 'consistent')
+
+
+def matches_fence_entry(entry, completion):
+    return (entry is not None and entry['event'] == 'entered'
+            and fence_record(completion)
+            and (fence_record(entry) or completion.get('coverage') == 'plan_completion_only')
+            and entry['mono_ns'] == completion.get('start_mono_ns')
+            and all(entry.get(field) == completion.get(field)
+                    for field in ENTRY_FIELDS + ('root', 'reduction_op')))
+
+
+def completion_checkpoint(states, world, cfg):
+    """Check later same-communicator progress without claiming the excluded op completed."""
+    for row in states.values():
+        start = row.get('start_mono_ns')
+        duration = row.get('duration_ns', -1)
+        if (row.get('_terminal_conflict') or barrier(row) or
+                str(row.get('op')).lower() not in ('allreduce', 'allgather', 'reducescatter') or
+                type(start) is not int or start < 0 or
+                duration != row['mono_ns'] - start or not 0 <= duration < cfg.hang_s * 1e9):
+            return False
+    return operation_signature_partition(states, world, 'complete')['status'] == 'consistent'
+
+
+def blocked_signature_mismatch(comm, op, states, world, blocked_by):
+    # All-rank metadata can exhibit a mismatch while the causal order is unknown.
+    partition = operation_signature_partition(states, world, None, ENTRY_FIELDS)
+    if partition['status'] != 'minority':
+        return None
+    item = result_common(comm, op, 'collective_mismatch')
+    item.update(kind='undetermined', roots=[], candidate_kind='H2',
+                candidate_ranks=partition['minority_ranks'],
+                operation_signature_groups=partition['groups'],
+                blocked_by_op_count=blocked_by,
+                reason='operation signatures differ; an earlier collective lacks completion evidence')
+    return item
+
+
+def add_late_entry_evidence(item, states, world, rank_hosts, threshold_s):
+    """Preserve an observed same-host late entry independently of slow-window voting."""
+    hosts = {rank_hosts.get(rank) for rank in states}
+    if world < 2 or len(hosts) != 1 or not next(iter(hosts)):
+        return
+    if operation_signature_partition(states, world, 'complete')['status'] != 'consistent':
+        return
+    starts = {rank: e.get('start_mono_ns') for rank, e in states.items()}
+    if any(type(start) is not int or start < 0 for start in starts.values()):
+        return
+    peer, late_rank = sorted(starts, key=starts.__getitem__)[-2:]
+    gap_ns = starts[late_rank] - starts[peer]
+    if gap_ns >= threshold_s * 1e9 and all(e['mono_ns'] >= starts[late_rank] for e in states.values()):
+        item.update(late_entry_ranks=[late_rank], entry_gap_ms=gap_ns / 1e6)
+
+
+@lru_cache(maxsize=256)
+def tree_peer_layers(parents: tuple[int, ...]) -> tuple[tuple[int, tuple[int, ...]], ...]:
+    """Compute and reuse peer layers for a channel's exact parent vector."""
+    world = len(parents)
+    if any(p < -1 or p >= world or p == r for r, p in enumerate(parents)):
+        raise ValueError('invalid or absent tree_parent')
+    if parents.count(-1) != 1:
+        raise ValueError('expected one root')
+
+    root = parents.index(-1)
+    depths: dict[int, int] = {root: 0}
+    layers: dict[int, list[int]] = defaultdict(list)
+    for rank in range(world):
+        node, path = rank, []
+        while node not in depths:
+            depths[node] = -1
+            path.append(node)
+            node = parents[node]
+        if depths[node] == -1:
+            raise ValueError('cycle in tree topology')
+        depth = depths[node]
+        for member in reversed(path):
+            depth += 1
+            depths[member] = depth
+        layers[depths[rank]].append(rank)
+    return tuple((depth, tuple(members)) for depth, members in sorted(layers.items()) if len(members) > 1)
+
+
+def comparable_groups(rank_events: dict[int, dict], world_size: int) -> tuple[list[tuple[str, list[int], int | None]], list[str]]:
+    """Return (label, ranks, channel) groups. Tree groups need parent on all ranks."""
+    algos = {str(event.get('algorithm', '')).lower() for event in rank_events.values()}
+    algos.discard('')
+    if len(algos) != 1:
+        return [], ['algorithm missing or differs across observed ranks']
+    algorithm = next(iter(algos))
+    if algorithm == 'ring':
+        return [('ring', sorted(rank_events), None)], []
+    if algorithm != 'tree':
+        return [], [f'unsupported comparison algorithm: {algorithm}']
+    if not world_size or set(rank_events) != set(range(world_size)):
+        return [], ['tree topology requires observations from every rank']
+    channels = [channel_parents(rank_events[r]) for r in range(world_size)]
+    ids = set(channels[0])
+    if not ids or any(set(c) != ids for c in channels):
+        return [], ['tree channel sets are missing or unequal']
+    groups: list[tuple[str, list[int], int | None]] = []
+    errors: list[str] = []
+    for cid in sorted(ids):
+        parents = tuple(channel[cid] for channel in channels)
+        if any(type(p) is not int for p in parents):
+            errors.append(f'channel {cid}: invalid or absent tree_parent')
+            continue
+        try:
+            layers = tree_peer_layers(parents)
+        except ValueError as error:
+            errors.append(f'channel {cid}: {error}')
+            continue
+        groups.extend((f'tree:channel={cid}:depth={depth}', list(members), cid)
+                      for depth, members in layers)
+    if not groups and not errors:
+        errors.append('tree has no layer with at least two ranks')
+    return groups, errors
+
+
+def slow_groups(states, world, rank_hosts=None):
+    groups, warnings = comparable_groups(states, world)
+    if warnings != ['tree has no layer with at least two ranks'] or world < 3:
+        return groups, warnings
+    rank_hosts = rank_hosts or {}
+    hosts = {rank_hosts.get(rank, event.get('host')) for rank, event in states.items()}
+    if len(hosts) == 1 and all(hosts):
+        return [('tree-chain', sorted(states), None)], []
+    return groups, warnings
+
+
+def count_score(event: dict, cid: int | None) -> float | None:
+    channels = channel_map(event)
+    chosen = [channels[cid]] if cid is not None and cid in channels else list(channels.values()) if cid is None else []
+    if not chosen:
+        return None
+    vals = []
+    for c in chosen:
+        a, b = c.get('send_count'), c.get('recv_count')
+        if type(a) is not int or type(b) is not int or min(a, b) < 0:
+            return None
+        vals.append(a + b)
+    return sum(vals)
+
+
+def rate_score(event: dict, cid: int | None, metric: str) -> float | None:
+    channels = channel_map(event)
+    chosen = [channels[cid]] if cid is not None and cid in channels else list(channels.values()) if cid is None else []
+    if not chosen:
+        return None
+    names = ('send_rate', 'recv_rate') if metric == 'paper' else ('send_delta_per_ms', 'recv_delta_per_ms')
+    values = []
+    for c in chosen:
+        for name in names:
+            val = c.get(name)
+            # A direction with no samples is unknown, not an artificial zero.
+            if type(val) in (int, float) and math.isfinite(val) and val >= 0:
+                values.append(float(val))
+    return sum(values) / len(values) if values else None
+
+
+def comparable_rate_scores(states: dict[int, dict], members: list[int], cid: int | None,
+                           metric: str) -> dict[int, float | None]:
+    """Do not rank different channel sets or mismatched missing observations."""
+    channels = {r: channel_map(states[r]) for r in members}
+    ids = [{cid} if cid is not None and cid in channels[r] else set(channels[r]) if cid is None else set()
+           for r in members]
+    if not ids or not ids[0] or any(group != ids[0] for group in ids[1:]):
+        return {r: None for r in members}
+    names = ('send_rate','recv_rate') if metric == 'paper' else ('send_delta_per_ms','recv_delta_per_ms')
+    for channel in ids[0]:
+        for name in names:
+            available = []
+            for rank in members:
+                value = channels[rank][channel].get(name)
+                available.append(type(value) in (int,float) and math.isfinite(value) and value >= 0)
+            if any(available) and not all(available):
+                return {r: None for r in members}
+    return {r: rate_score(states[r],cid,metric) for r in members}
+
+
+def min_candidates(scores: dict[int, float | None]) -> list[int]:
+    if not scores or any(v is None for v in scores.values()):
+        return []
+    m = min(scores.values())
+    return sorted(k for k, v in scores.items() if math.isclose(v, m, rel_tol=1e-12, abs_tol=1e-12))
+
+
+def result_common(comm: str, op_count: int | None, category: str) -> dict:
+    return {'comm_hash': comm, 'op_count': op_count, 'category': category,
+            'detection_latency_ms': None, 'location_latency_ms': None,
+            'timing_note': 'offline input has no analyzer-side fault/arrival timestamps'}
+
+
+def admission_mismatch(comm, op, states, world):
+    """An API count/type disagreement is observable before a watchdog or first GPU sample."""
+    if len(states) != world or not states or any(
+            e.get('event') not in ('entered', 'snapshot', 'complete') or
+            e.get('_terminal_conflict') or fence_record(e)
+            for e in states.values()):
+        return None
+    first = states.get(0, {})
+    if first.get('op') not in ('AllReduce', 'AllGather', 'ReduceScatter') or any(
+            e.get('op') != first['op'] for e in states.values()):
+        return None
+    fields = signature_fields(states, ENTRY_FIELDS)
+    if all(e is first or all(e.get(k) == first.get(k) for k in fields) for e in states.values()):
+        return None
+    partition = operation_signature_partition(states, world, None, ENTRY_FIELDS)
+    if partition['status'] not in ('minority', 'ambiguous'):
+        return None
+    row = result_common(comm, op, 'collective_mismatch')
+    row.update(kind='H2' if partition['status'] == 'minority' else 'undetermined',
+               roots=partition.get('minority_ranks', []), evidence_scope='api_signature',
+               operation_signatures={r: [e.get(k) for k in fields] for r, e in states.items()},
+               operation_signature_groups=partition['groups'],
+               reason='all ranks accounted for with inconsistent API signatures')
+    if not row['roots']:
+        row['reason'] = 'inconsistent API signatures with no strict majority'
+    if row['roots']:
+        row.update(signature_majority_ranks=partition['majority_ranks'],
+                   signature_heuristic='strict_majority_assumed_correct')
+    return row
+
+
+def completed_mismatch(comm, op, states, world):
+    """Check metadata disagreement even when every rank reports completion."""
+    first = states[0]
+    fields = signature_fields(states)
+    if all(event is first or all(event.get(k) == first.get(k) for k in fields)
+           for event in states.values()):
+        return None
+    started = time.perf_counter_ns()
+    partition = operation_signature_partition(states, world, event_type='complete')
+    if partition['status'] not in ('minority', 'ambiguous'):
+        return None
+    item = result_common(comm, op, 'collective_mismatch')
+    item.update(kind='H2' if partition['status'] == 'minority' else 'undetermined',
+                roots=partition.get('minority_ranks', []),
+                operation_signature_groups=partition['groups'],
+                reason='all ranks reported completion with inconsistent operation signatures',
+                location_latency_ms=(time.perf_counter_ns() - started) / 1e6)
+    if partition['status'] == 'minority':
+        item['signature_majority_ranks'] = partition['majority_ranks']
+        item['signature_heuristic'] = 'strict_majority_assumed_correct'
+    return item
+
+
+def slow_decision(comm, op, states, label, window, members, cid, base, baseline, detections, cfg, rank_hosts=None, anchors=(), idle=None):
+    durs = {r: states[r]['duration_ns'] / 1e6 for r in members}
+    tmax, tmin = max(durs.values()), min(durs.values())
+    ratio = (tmax-base)/base
+    if ratio <= cfg.slow_threshold:
+        return None
+    p = (tmax-tmin)/(tmax-base)
+    comp = min_candidates(durs)
+    entry_gap_ms = None
+    uniform_tree_slow = False
+    if label == 'tree-chain':
+        if p > cfg.beta and all(type(states[r].get('start_mono_ns')) is int for r in members):
+            starts = sorted((states[r]['start_mono_ns'], r) for r in members)
+            latest, late_rank = starts[-1]
+            gap_ms = (latest - starts[-2][0]) / 1e6
+            if gap_ms > base and comp == [late_rank] and all(states[r]['mono_ns'] >= latest for r in members):
+                entry_gap_ms = gap_ms
+        uniform_tree_slow = (entry_gap_ms is None and cfg.baseline_scope == 'signature' and
+                             baseline == 'dynamic' and tmin > base * (1 + cfg.slow_threshold))
+        if entry_gap_ms is None and not uniform_tree_slow:
+            return None
+    cohort, check, gap = (), None, None
+    if (label == 'ring' and baseline == 'dynamic' and p > cfg.beta and len(members) > 2
+            and len(states) == len(members) and len(comp) < len(members)):
+        profile = operation_profile(states[members[0]])
+        if (profile and profile[0] in ('allreduce', 'allgather', 'reducescatter')
+                and all(operation_profile(states[r]) == profile for r in members)):
+            cohort, check, gap = late_entry_set(states, durs, rank_hosts or {}, base, cfg.slow_threshold)
+            if check == 'no_local_observer' and profile[0] == 'allreduce':
+                gap = bracket_late_entries(states, rank_hosts, cohort, anchors, base, cfg.slow_threshold)
+                if gap is not None:
+                    check = 'verified_collective_bounds'
+            if gap is not None:
+                comp = cohort
+    if idle is not None:
+        _, comp, gap, anchors = idle
+        check = 'verified_collective_bounds'
+    unverified = check in ('inconsistent_entry_or_completion', 'no_local_observer',
+                           'ambiguous_duration_split')
+    detection_key = f'{label}:uniform' if uniform_tree_slow else label
+    if label == 'ring':
+        # A communication slowdown can leave one skewed round as ranks
+        # recover. It cannot corroborate a new, isolated late entrant.
+        # An unverified cohort is not a repetition of the fastest rank.
+        # Keep its observations out of both admission and service votes.
+        if unverified:
+            detection_key = 'ring:unverified'
+        else:
+            detections.pop('ring:unverified', None)
+        entry = (not unverified and p > cfg.beta and tmin <= base * (1 + cfg.slow_threshold)
+                 and (len(comp) == 1 or gap is not None))
+        if not entry or detections.get('ring:entry_rank') != tuple(comp):
+            detections.pop('ring:entry', None)
+            detections.pop('ring:entry_rank', None)
+        if entry:
+            detection_key = 'ring:entry'
+            detections['ring:entry_rank'] = tuple(comp)
+            detections.pop(label, None)
+    detections[detection_key] += 1
+    item = result_common(comm, op, 'slow')
+    item.update(group=label, window=int(window), t_base_ms=base, t_max_ms=tmax, t_min_ms=tmin,
+                slowdown_ratio=ratio, detections=detections[detection_key], baseline=baseline)
+    if idle is not None:
+        item['baseline_scope'] = 'signature_without_pending_predecessor'
+    if detections[detection_key] < cfg.repeats:
+        item.update(kind='detected', roots=[], reason='waiting for repetition threshold')
+        if gap is not None:
+            item.update(candidate_kind='S1', compute_candidates=comp, entry_check=check)
+        return item
+    if label in ('tree-wait', 'tree-mixed', 'ring-mixed', 'ring-wait'):
+        item.update(kind='S2' if label == 'ring-wait' else 'undetermined', roots=[],
+                    compute_roots=[], communication_roots=[], baseline_metric='fastest_rank')
+        return item
+    locate_start = time.perf_counter_ns()
+    if uniform_tree_slow:
+        item.update(kind='undetermined', roots=[], p=p, compute_roots=[], communication_roots=[],
+                    reason='all Tree ranks are slow and no peer layer is available for attribution',
+                    location_latency_ms=(time.perf_counter_ns() - locate_start) / 1e6)
+        return item
+    rates = comparable_rate_scores(states, members, cid, cfg.rate_metric)
+    comm_roots = min_candidates(rates)
+    if p > cfg.beta:
+        kind, roots = 'S1', comp
+    elif p < cfg.alpha:
+        kind, roots = ('S2', comm_roots) if comm_roots else ('undetermined', [])
+    else:
+        kind, roots = ('S3', sorted(set(comp+comm_roots))) if comm_roots else ('undetermined', [])
+    item.update(kind=kind, roots=roots, p=p, compute_roots=comp,
+                communication_roots=comm_roots, rate_metric=cfg.rate_metric, rate_scores=rates)
+    if check and kind == 'S1':
+        item['entry_check'] = check
+        if gap is not None:
+            item.update(method='ring_late_entry_set', entry_gap_ms=gap,
+                        evidence_scope='collective_admission')
+            if check == 'verified_collective_bounds':
+                item['anchor_ops'] = [n for n, _ in anchors]
+                item['entry_gap_is_lower_bound'] = True
+        elif unverified or len(comp) > 1:
+            item.update(kind='undetermined', roots=[], compute_roots=[], candidate_kind='S1',
+                        compute_candidates=cohort, reason='unverified multi-rank admission')
+        else:
+            item['compute_candidates'] = sorted(set(cohort) - set(comp))
+    if label == 'ring' and kind == 'S2' and not all(states[r].get('wait_probe') for r in members):
+        # A low sampled rate can reflect queuing before any visible primitive.
+        # Preserve the candidate when only the entry-to-first-sample interval
+        # exceeds the slow threshold. Directional wait evidence is independent.
+        limit_ns = base * (1 + cfg.slow_threshold) * 1e6
+        unconfirmed = []
+        for rank in comm_roots:
+            state = states[rank]
+            first = state.get('first_progress_observed_mono_ns')
+            if (first is not None and first - state['start_mono_ns'] > limit_ns
+                    and 0 < state['mono_ns'] - first <= limit_ns):
+                unconfirmed.append(rank)
+        if unconfirmed:
+            item.update(kind='undetermined', roots=[], communication_roots=[], compute_roots=[],
+                        candidate_kind='S2', candidate_ranks=comm_roots,
+                        late_first_progress_ranks=unconfirmed,
+                        reason='the observed post-progress interval does not establish a communication delay')
+    if entry_gap_ms is not None:
+        item.update(method='same_host_tree_entry_gap', entry_gap_ms=entry_gap_ms)
+    if p < 0 or p > 1:
+        item['baseline_warning'] = 'P is outside [0,1]; baseline is outside the observed duration range'
+    item['location_latency_ms'] = (time.perf_counter_ns() - locate_start) / 1e6
+    return item
+
+
+PROFILE_FIELDS = ('op', 'count', 'datatype', 'algorithm', 'protocol', 'n_channels', 'reduction_op')
+
+
+def operation_profile(event):
+    count = event.get('count')
+    channels = event.get('n_channels')
+    if channels is None:
+        channels = len(event.get('channels') or ())
+    names = tuple(event.get(field) for field in ('op', 'datatype', 'algorithm', 'protocol'))
+    if (type(count) is not int or count < 0 or type(channels) is not int or channels < 1 or
+            any(not isinstance(name, str) or not name.strip() for name in names)):
+        return None
+    op, datatype, algorithm, protocol = (name.strip().lower() for name in names)
+    reduction = str(event.get('reduction_op', '')).strip().lower()
+    return op, count, datatype, algorithm, protocol, channels, reduction
+
+
+def carry_progress_sample(event, sample):
+    """Fold the last observed zero and any contradictory evidence into one rank record."""
+    if sample is None or sample.get('event') != 'snapshot':
+        return event
+    if event.get('event') not in ('snapshot', 'complete'):
+        return event
+    if event.get('start_mono_ns') != sample.get('start_mono_ns'):
+        return event
+    channels = sample.get('channels')
+    if (sample.get('_progress_seen') or sample.get('first_progress_observed_mono_ns') is not None
+            or not channels or len(channels) != sample.get('n_channels')
+            or any(c.get('send_count') != 0 or c.get('recv_count') != 0 for c in channels)):
+        return dict(event, _progress_seen=True)
+    return dict(event, _last_zero_ns=max(event.get('_last_zero_ns', 0), sample['mono_ns']))
+
+
+def quiet_prefix(states):
+    """Require positive completion counters and a late all-zero sample on every rank."""
+    for e in states.values():
+        zero = e.get('_last_zero_ns')
+        if (zero is None or e.get('_progress_seen') or e.get('wait_probe') or e.get('tree_wait_probe')
+                or e.get('first_progress_observed_mono_ns') is not None
+                or not e['start_mono_ns'] + e['duration_ns'] // 2 < zero < e['mono_ns']):
+            return False
+        channels = e.get('channels')
+        if (not channels or len(channels) != e.get('n_channels')
+                or not all(c.get('send_count', 0) > 0 and c.get('recv_count', 0) > 0 for c in channels)):
+            return False
+    return True
+
+
+def shared_prefix(left, right):
+    """Local intervals only. Overlap is not a causal edge or a start timestamp."""
+    if left.keys() != right.keys():
+        return None
+    overlap, finish_gap = [], []
+    for rank, prior in left.items():
+        current = right[rank]
+        start = max(prior['start_mono_ns'], current['start_mono_ns'])
+        stop = min(prior['_last_zero_ns'], current['_last_zero_ns'])
+        if stop - start <= max(prior['duration_ns'], current['duration_ns']) // 2:
+            return None
+        overlap.append(stop - start)
+        finish_gap.append(abs(current['mono_ns'] - prior['mono_ns']))
+    return min(overlap) / 1e6, max(finish_gap) / 1e6
+
+
+def overlapping_wait(comm, op, states, adjacent, base, profile, window, cfg):
+    if not adjacent:
+        return None
+    limit = base * (1 + cfg.slow_threshold)
+    durations = [s['duration_ns'] / 1e6 for s in states.values()]
+    if min(durations) <= limit or max(durations) - min(durations) >= cfg.alpha * (max(durations) - base):
+        return None
+    neighbor, overlap, gap = min(adjacent, key=lambda row: row[2])
+    if overlap <= limit or gap > limit:
+        return None
+    # Keep ambiguous bursts out of rank-local slow counters. Repetition of
+    # the same signature still raises a group-level performance incident.
+    count = profile.detections['overlapping_wait'] + 1
+    profile.detections['overlapping_wait'] = count
+    repeated = count >= cfg.repeats
+    item = result_common(comm, op, 'slow' if repeated else 'observation')
+    item.update(kind='undetermined' if repeated else 'overlapping_wait', roots=[],
+                evidence_scope='overlapping_zero_progress', adjacent_op=neighbor,
+                group='ring', window=int(window), detections=count, baseline='dynamic',
+                t_base_ms=base, t_max_ms=max(durations), t_min_ms=min(durations),
+                common_prefix_ms=overlap, max_finish_gap_ms=gap,
+                reason='adjacent operations overlap before visible progress on all ranks')
+    return item
+
+
+def finalize_ring_roots(item):
+    """Only report confirmed components after directional and mixed-fault voting."""
+    for field, kind in (('compute', 'S1'), ('communication', 'S2')):
+        key = field + '_roots'
+        if item['kind'] not in (kind, 'S3') and item.get(key):
+            item[field + '_candidates'] = item[key]
+            item[key] = []
+
+
+class SlowProfile:
+    def __init__(self, cfg):
+        self.skip = cfg.baseline_skip
+        self.first = self.ready = None
+        self.count = 0
+        self.total_ms = 0.
+        self.fastest_total_ms = 0.
+        self.winners = {}
+        self.anchors = deque(maxlen=3)
+        self.idle = None
+        self.detections = defaultdict(int)
+        self.ring_wait = RingWaitAttribution(cfg.ring_wait_gap, cfg.slow_threshold, cfg.ring_wait_phases, cfg.alpha)
+        self.tree_wait = {}
+        self.admission = None
+        self.ring_mixed = None
+        self.common_rank = None
+        self.pair = None
+        self.pair_scale = None
+        self.uniform_run = None
+        self.rolling = RollingTimes()
+        self.fast_reference = 0.
+
+    def observe(self, when, states, cfg, collect_fastest=False):
+        if self.skip:
+            self.skip -= 1
+        elif self.ready is None:
+            if self.first is None:
+                self.first = when
+            cutoff = self.first + int(cfg.baseline_s * 1e9)
+            if when <= cutoff:
+                self.count += 1
+                self.total_ms += max(e['duration_ns'] for e in states.values()) / 1e6
+                if collect_fastest:
+                    self.fastest_total_ms += min(e['duration_ns'] for e in states.values()) / 1e6
+            if self.count == cfg.baseline_rounds or when >= cutoff:
+                self.ready = min(when, cutoff)
+        if self.total_ms and self.ready is not None and when > self.ready:
+            base = self.total_ms / self.count
+            self.fast_reference = self.fastest_total_ms / self.count
+            if cfg.rolling_baseline:
+                durations = [e['duration_ns'] for e in states.values()]
+                base, self.fast_reference = self.rolling.feed(
+                    max(durations) / 1e6, min(durations) / 1e6, base,
+                    self.fast_reference, 1 + cfg.slow_threshold)
+            return base, 'dynamic'
+        return cfg.baseline_ms, 'initial'
+
+
+class SlowWindows:
+    """Use rank 0's clock to select a worst round for each comparable group."""
+
+    MAX_PROFILES = 128
+
+    def __init__(self, comm, cfg, emit):
+        self.comm, self.cfg, self.emit = comm, cfg, emit
+        self.first = None
+        self.window = 0
+        self.window_ns = max(1, int(cfg.window_s * 1e9))
+        self.cadence = (PairCadence() if cfg.auto_pair_window and cfg.ring_wait_phases
+                        and cfg.baseline_scope == 'signature' and cfg.baseline_skip == 0
+                        and cfg.baseline_rounds < PairCadence.SAMPLES
+                        and self.window_ns > PairCadence.PERIOD_NS else None)
+        self.warmup_ops = cfg.slow_warmup_ops
+        self.profiles = OrderedDict()
+        self.previous_tree = None
+        self.previous_quiet = None
+
+    def add(self, op, states, world, rank_hosts=None, snapshots=None, clocks=None):
+        previous_ends = None
+        if states[0].get('tree_wait_probe') is True:
+            if self.previous_tree is not None and self.previous_tree[0] == op - 1:
+                previous_ends = self.previous_tree[1]
+            self.previous_tree = op, {rank: event['mono_ns'] for rank, event in states.items()}
+        if self.warmup_ops:
+            self.warmup_ops -= 1
+            return
+        when = states[0]['mono_ns']
+        if self.first is None:
+            self.first = when
+        window = (when - self.first) // self.window_ns
+        if window < self.window:
+            raise ValueError('a rank-0 completion arrived after its slow window closed')
+        if window > self.window:
+            self.flush()
+            self.window = window
+        key = operation_profile(states[0]) if self.cfg.baseline_scope == 'signature' else ()
+        if key is None:
+            return
+        profile = self.profiles.get(key)
+        if profile is None:
+            if len(self.profiles) == self.MAX_PROFILES:
+                self.profiles.popitem(last=False)
+            profile = self.profiles[key] = SlowProfile(self.cfg)
+        else:
+            self.profiles.move_to_end(key)
+        if self.cadence and self.cadence.pending is not None:
+            interval = self.cadence.observe(op, states, rank_hosts or {}, profile, key,
+                                            when - self.first, self.cfg)
+            if interval:
+                self.window_ns = interval
+        tree_probe = key and states[0].get('tree_wait_probe') is True
+        ring_probe = key and self.cfg.ring_wait_phases and states[0].get('wait_probe') is True
+        hosts = {rank_hosts.get(rank) for rank in states} if rank_hosts and (tree_probe or ring_probe) else set()
+        cross_host = len(hosts) > 1 and all(isinstance(host, str) and host for host in hosts)
+        track_admission = bool(tree_probe or (ring_probe and cross_host))
+        previous_count = profile.count
+        accepted = profile.rolling.accepted
+        base, source = profile.observe(when, states, self.cfg, track_admission)
+        if (ring_probe and world == 2 and not cross_host
+                and (profile.count > previous_count or profile.rolling.accepted > accepted)
+                and states[0].get('algorithm') == 'Ring' and states[0].get('protocol') == 'Simple'):
+            if profile.pair_scale is None:
+                profile.pair_scale = PairScale()
+            profile.pair_scale.add(states, rank_hosts or {})
+        admission = None
+        if track_admission:
+            if profile.admission is None:
+                profile.admission = RankAdmission()
+            admission = profile.admission.observe(op, states, source == 'dynamic')
+        adjacent = []
+        previous, self.previous_quiet = self.previous_quiet, None
+        if (key and key[0] == 'allreduce' and key[3] == 'ring'
+                and states[0].get('_last_zero_ns') is not None and quiet_prefix(states)):
+            if previous is not None and previous[0] == op - 1:
+                shared = shared_prefix(previous[1], states)
+                if shared is not None:
+                    adjacent.append((op - 1, *shared))
+                    previous[2].append((op, *shared))
+            self.previous_quiet = op, states, adjacent
+        # Keep a short, same-signature history per communicator. Capture a
+        # winner's own prefix so future completions cannot leak into a decision.
+        idle, anchors = None, ()
+        if (key and key[0] == 'allreduce' and key[1] > 0 and key[3] == 'ring'
+                and world > 2 and len(states) == world and rank_hosts
+                and len(set(rank_hosts.values())) > 1
+                and all(operation_profile(e) == key for e in states.values())):
+            reference = release_anchor(op, states, rank_hosts)
+            if reference is not None:
+                if profile.idle is None:
+                    profile.idle = IdleEntry()
+                if self.cfg.rolling_baseline:
+                    idle = profile.idle.observe(reference, states, rank_hosts, base, source, self.cfg)
+                if source == 'dynamic':
+                    if max(e['duration_ns'] for e in states.values()) <= base * 1e6:
+                        profile.anchors.append(reference)
+                    else:
+                        anchors = tuple(profile.anchors)
+        if key and source == 'initial':
+            return
+        phased_tree = tree_probe and cross_host and self.cfg.tree_cross_host_phases
+        groups, warnings = ([], []) if phased_tree else slow_groups(states, world, rank_hosts)
+        tree_base = ring_base = None
+        tree_bounds = None
+        if tree_probe and source == 'dynamic' and profile.fastest_total_ms:
+            fastest = profile.fast_reference
+            if uniform_slowdown(states, rank_hosts or {}, fastest, self.cfg.slow_threshold,
+                               previous_ends, admission):
+                tree_base = fastest
+                groups = [group for group in groups if group[0] != 'tree-chain']
+                groups.append(('tree-wait', sorted(states), None))
+            elif admission is not None and admission.confirmed_rank is not None and (snapshots or clocks is not None):
+                bounds = tree_phase(states, snapshots, rank_hosts or {}, admission.confirmed_rank, clocks)
+                if bounds is not None:
+                    tree_bounds = bounds
+                    tree_base = fastest
+                    groups.append(('tree-mixed', sorted(states), None))
+        if (ring_probe and cross_host and source == 'dynamic' and profile.fastest_total_ms
+                and admission is not None):
+            fastest = profile.fast_reference
+            all_slow = min(event['duration_ns'] for event in states.values()) > fastest * (1 + self.cfg.slow_threshold) * 1e6
+            if all_slow:
+                if admission.confirmed_rank is not None:
+                    ring_base = fastest
+                    groups = [('ring-mixed', sorted(states), None)]
+                elif admission.delayed_rank is None and admission.spread_ns <= max(3_000_000, fastest * 1e6):
+                    ring_base = fastest
+                    groups = [('ring-wait', sorted(states), None)]
+        if not groups and not phased_tree:
+            item = result_common(self.comm, op, 'coverage')
+            item.update(kind='undetermined', roots=[], reason='slow comparison unavailable', warnings=warnings)
+            self.emit(item)
+        for label, members, channel in groups:
+            if len(members) < 2:
+                continue
+            durations = [states[r]['duration_ns'] for r in members]
+            if ring_probe and label == 'ring' and source == 'dynamic':
+                if profile.uniform_run is None:
+                    profile.uniform_run = UniformRingRun()
+                profile.uniform_run.add(states, op, self.window, base, self.cfg)
+            if label == 'tree-mixed' and cross_host:
+                score = (tree_bounds.limits is not None, tree_bounds.confirmed_admission,
+                         tree_bounds.tail_ns, -op)
+            else:
+                score = (min(durations) if label in ('tree-wait', 'ring-mixed', 'ring-wait') else
+                         max(durations) - min(durations)), -op
+            pair = bool(ring_probe and world == 2 and label == 'ring' and source == 'dynamic')
+            dp_vote = None
+            if pair and max(durations) > base * (1 + self.cfg.slow_threshold) * 1e6:
+                dp_vote = pair_vote(states, snapshots, rank_hosts or {}, base,
+                                    self.cfg.slow_threshold, profile.pair_scale)
+                if dp_vote:
+                    # A validated bilateral stall can have near-zero duration skew.
+                    score = max(durations), -op
+            verified = idle if label == 'ring' and len(members) == world else None
+            if label == 'ring' and key and key[0] == 'allreduce' and world > 2 and self.cfg.rolling_baseline:
+                # Keep a verified admission over a larger, non-anomalous
+                # skew from the queued suffix of that same window.
+                qualifies = verified is not None or max(durations) > base * (1 + self.cfg.slow_threshold) * 1e6
+                score = (qualifies, score)
+            if label not in profile.winners or score > profile.winners[label][0]:
+                bounds = phase_boundaries(states, snapshots, rank_hosts or {}) if label == 'ring' and snapshots else None
+                if label == 'tree-mixed':
+                    bounds = tree_bounds
+                group_base = tree_base if label in ('tree-wait', 'tree-mixed') else base
+                if label in ('ring-mixed', 'ring-wait'):
+                    group_base = ring_base
+                vote = None
+                if (ring_probe and snapshots and label in ('ring', 'ring-mixed') and
+                        min(durations) > 4 * group_base * 1e6):
+                    vote = common_rank_vote(states, snapshots, rank_hosts or {}, clocks,
+                                            group_base, self.cfg.ring_wait_gap)
+                    if label == 'ring-mixed' and vote != admission.confirmed_rank:
+                        vote = None
+                if pair:
+                    vote = dp_vote
+                if verified is not None:
+                    group_base = verified[0]
+                profile.winners[label] = (score, op, states, members, channel, group_base,
+                                          source, bounds, admission, adjacent, vote, pair, rank_hosts, anchors, verified)
+
+    def decisions(self):
+        for key, profile in sorted(self.profiles.items()):
+            for label, data in sorted(profile.winners.items()):
+                _, op, states, members, channel, base, source, bounds, admission, adjacent, vote, pair, rank_hosts, anchors, verified = data
+                item = None
+                if adjacent and label == 'ring' and source == 'dynamic':
+                    item = overlapping_wait(self.comm, op, states, adjacent, base, profile, self.window, self.cfg)
+                if item is None:
+                    item = slow_decision(self.comm, op, states, label, self.window, members, channel,
+                                         base, source, profile.detections, self.cfg, rank_hosts, anchors, verified)
+                if pair:
+                    if profile.pair is None:
+                        profile.pair = PairVotes()
+                    item = profile.pair.refine(item, vote, op, self.window, self.cfg.repeats)
+                elif label in ('ring', 'ring-wait'):
+                    item = profile.ring_wait.refine(item, states, op, self.window, bounds)
+                    if label == 'ring' and profile.uniform_run is not None:
+                        item = profile.uniform_run.refine(item, op, self.window, self.cfg.repeats)
+                elif label == 'ring-mixed' and item:
+                    if profile.ring_mixed is None:
+                        profile.ring_mixed = RankMixedWait(self.cfg.ring_wait_gap)
+                    item = profile.ring_mixed.refine(item, states, op, self.window, admission.confirmed_rank)
+                elif label in ('tree-wait', 'tree-mixed') and item:
+                    if label not in profile.tree_wait:
+                        profile.tree_wait[label] = TreeWaitAttribution(self.cfg.tree_wait_gap)
+                    item = profile.tree_wait[label].refine(item, states, op, self.window, bounds)
+                if not pair and label in ('ring', 'ring-mixed') and (vote is not None or profile.common_rank):
+                    if profile.common_rank is None:
+                        profile.common_rank = CommonRankWait()
+                    item = profile.common_rank.refine(item, vote, op, self.window, self.cfg.repeats)
+                if item:
+                    if label in ('ring', 'ring-wait', 'ring-mixed'):
+                        finalize_ring_roots(item)
+                    if pair and item.get('roots'):
+                        item['pair_entry_ns'] = [states[r].get('start_mono_ns') for r in (0, 1)]
+                    if self.cadence and self.cadence.enabled:
+                        item['pair_window_ns'] = self.window_ns
+                        item['pair_calibration_ops'] = self.cadence.SAMPLES - 1
+                    if key:
+                        item['operation_profile'] = dict(zip(PROFILE_FIELDS, key))
+                    yield key, label, states, item
+            profile.winners.clear()
+
+    def flush(self):
+        for _, _, _, item in self.decisions():
+            self.emit(item)
+
+
+def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=()) -> list[dict]:
+    sizes = {e['world_size'] for e in events}
+    if len(sizes) != 1:
+        return [{'comm_hash': comm, 'category': 'invalid', 'reason': 'inconsistent world_size'}]
+    world = sizes.pop()
+    by_op: dict[int, list[dict]] = defaultdict(list)
+    dropped: dict[int, list[dict]] = defaultdict(list)
+    # Include init and heartbeat to distinguish an observed but lagging rank.
+    history = defaultdict(list)
+    rank_hosts = {}
+    for e in events:
+        # Directional PP ordinals cannot advance a collective's rank frontier.
+        if e.get('native_p2p'):
+            continue
+        history[e['rank']].append(e)
+        if e['event'] == 'comm_init':
+            rank_hosts[e['rank']] = e.get('host')
+        if e['event'] == 'dropped':
+            dropped[e['op_count']].append(e)
+        if e['event'] in ('entered', 'snapshot', 'complete'):
+            by_op[e['op_count']].append(e)
+    latest_progress = {}
+    for rank, hist in history.items():
+        progress = [e for e in hist if 'op_count' in e]
+        latest_progress[rank] = max((e['op_count'] for e in progress), default=0)
+
+    output: list[dict] = []
+    gap_boundaries = []
+    for event in events:
+        if event['event'] == 'coverage_gap':
+            boundary = event.get('op_count')
+            gap_boundaries.append(boundary if type(boundary) is int and boundary >= 0 else 0)
+            output.append({'comm_hash': comm, 'op_count': event.get('op_count'),
+                           'rank': event['rank'], 'category': 'coverage_gap',
+                           'kind': 'undetermined', 'roots': [],
+                           'reason': event.get('reason', 'untraced activity')})
+    completed: list[tuple[int, dict[int, dict], int]] = []
+    earliest_incomplete = None
+    unobserved_collective = None
+    previous_op = None
+    continuous_after_exclusion = True
+    tree_references = deque(tree_references, maxlen=4)
+    for op in sorted(by_op.keys() | dropped.keys()):
+        if unobserved_collective is not None and op != previous_op + 1:
+            continuous_after_exclusion = False
+        previous_op = op
+        records = by_op.get(op, [])
+        if gap_boundaries and op > min(gap_boundaries):
+            item = result_common(comm, op, 'invalid')
+            item.update(kind='undetermined', roots=[],
+                        reason='an earlier coverage gap may have broken cross-rank operation alignment',
+                        coverage_gap_after_op_count=min(gap_boundaries))
+            output.append(item)
+            if earliest_incomplete is None:
+                earliest_incomplete = op
+            continue
+        if op in dropped:
+            reason = recorded_exclusion(records, dropped[op], world)
+            if reason:
+                output.append(exclusion_report(comm, op, reason))
+                if reason == UNOBSERVED_COLLECTIVE and unobserved_collective is None:
+                    unobserved_collective = op
+                continue
+            item = result_common(comm, op, 'invalid')
+            item.update(kind='undetermined', roots=[], reason='telemetry explicitly dropped',
+                        dropped=[{'rank': e['rank'], 'reason': e.get('reason')} for e in dropped[op]])
+            output.append(item)
+            if earliest_incomplete is None:
+                earliest_incomplete = op
+            continue
+        # Prefer complete over a stale snapshot regardless of logging order.
+        states = {}
+        for r in {e['rank'] for e in records}:
+            rr = [e for e in records if e['rank'] == r]
+            done = [e for e in rr if e['event'] == 'complete']
+            state = latest_by_rank(done or rr)[r]
+            if done and cfg.baseline_scope == 'signature':
+                for sample in rr:
+                    if sample['event'] == 'snapshot':
+                        state = carry_progress_sample(state, sample)
+            states[r] = state
+        measured = [e for e in states.values() if e['event'] in ('snapshot', 'complete')]
+        is_barrier = bool(measured) and all(barrier(e) for e in measured)
+        all_complete = len(states) == world and all(e['event'] == 'complete' for e in states.values())
+        blocked_by = earliest_incomplete if earliest_incomplete is not None else unobserved_collective
+        if any(fence_record(e) for e in records):
+            enters = [e for e in records if e['event'] == 'entered']
+            entries = {e['rank']: e for e in enters}
+            terminals = [e for e in records if e['event'] == 'complete']
+            if (len(enters) == len(entries) and len(terminals) == world and fence_completion(states, world) and
+                    all(matches_fence_entry(entries.get(rank), e)
+                        for rank, e in states.items() if fence_record(e))):
+                continue
+            if all_complete:
+                item = result_common(comm, op, 'invalid')
+                item.update(kind='undetermined', roots=[], reason='inconsistent launch fence evidence')
+                output.append(item)
+            if earliest_incomplete is None:
+                earliest_incomplete = op
+            continue
+        if unobserved_collective is not None and earliest_incomplete is None:
+            mismatch = blocked_signature_mismatch(comm, op, states, world, unobserved_collective)
+            if mismatch:
+                output.append(mismatch)
+            terminals = [e for e in records if e['event'] == 'complete']
+            if continuous_after_exclusion and len(terminals) == world and completion_checkpoint(states, world, cfg):
+                unobserved_collective = None
+                continue
+        if not all_complete and not is_barrier and earliest_incomplete is None:
+            earliest_incomplete = blocked_by if blocked_by is not None else op
+        if any(e.get('op') == 'P2PAllPeers' for e in records):
+            item = result_common(comm, op, 'unsupported')
+            item.update(kind='undetermined', roots=[],
+                        reason='all-peer P2P progress is not a validated Ring or Tree diagnosis')
+            output.append(item)
+            continue
+        if blocked_by is None and not all_complete and not is_barrier:
+            disagreement = admission_mismatch(comm, op, states, world)
+            if disagreement:
+                output.append(disagreement)
+                continue
+        if not measured or is_barrier:
+            continue
+        if all_complete and blocked_by is None:
+            mismatch = completed_mismatch(comm, op, states, world)
+            if mismatch:
+                output.append(mismatch)
+                continue
+            # Rank 0's local completion clock defines window boundaries.
+            completed.append((op, states, states[0]['mono_ns']))
+            if str(states[0].get('algorithm', '')).lower() == 'tree':
+                tree_references.append(states)
+        long_events = [e for e in measured if e['duration_ns'] >= cfg.hang_s * 1e9]
+        if not long_events:
+            continue
+        locate_start = time.perf_counter_ns()
+        hang = result_common(comm, op, 'hang')
+        hang['threshold_s'] = cfg.hang_s
+        hang['observed_elapsed_ms'] = max(e['duration_ns'] for e in long_events) / 1e6
+        if blocked_by is not None:
+            hang.update(kind='undetermined', roots=[], blocked_by_op_count=blocked_by,
+                        reason='an earlier operation is incomplete; later rank differences may be consequences')
+            add_late_entry_evidence(hang, states, world, rank_hosts, cfg.hang_s)
+            hang['location_latency_ms'] = (time.perf_counter_ns() - locate_start) / 1e6
+            output.append(hang)
+            continue
+        unknown = [r for r in range(world) if r not in history]
+        missing = [r for r in range(world) if r not in states and r in history and latest_progress[r] < op]
+        advanced = [r for r in range(world) if r not in states and latest_progress.get(r, 0) >= op]
+        if unknown or advanced:
+            hang.update(kind='undetermined', roots=[], unknown_ranks=unknown,
+                        missing_trace_ranks=advanced, reason='missing telemetry cannot establish entry state')
+        elif len(missing) > 1:
+            # Absence in this domain alone cannot distinguish upstream waiters,
+            # lost telemetry and several independent failures. Keep all candidates.
+            hang.update(kind='undetermined', roots=[], candidate_kind='H1',
+                        candidate_ranks=missing, missing_ranks=missing, evidence_scope='local_absence',
+                        reason='multiple ranks lack entry evidence, upstream dependency unresolved')
+        elif missing:
+            hang.update(kind='H1', roots=missing, missing_ranks=missing, evidence_scope='local_absence',
+                        provisional=True,
+                        reason='last observed operation count is behind; stale logs/process death can look identical')
+        elif len(states) != world:
+            hang.update(kind='undetermined', roots=[], reason='incomplete rank evidence')
+        else:
+            finished = sorted(r for r, e in states.items() if e['event'] == 'complete')
+            # Preserve the per-rank operation metadata even when all ranks
+            # hang and channel counts cannot be compared. This is evidence,
+            # not an automatic classification or root-cause decision.
+            fields = signature_fields(states)
+            signatures = {r: [e.get(x) for x in fields] for r, e in states.items()}
+            hang['operation_signatures'] = signatures
+            # A completion after the hang threshold is not evidence that this
+            # rank was un-hung: an error/abort can release a pending callback.
+            not_hung = [r for r in finished if states[r]['duration_ns'] < cfg.hang_s * 1e9]
+            if len(finished) == world:
+                hang.update(kind='resolved', roots=[], reason='all ranks completed in the input')
+                add_late_entry_evidence(hang, states, world, rank_hosts, cfg.hang_s)
+            elif not_hung:
+                hang.update(kind='H2', roots=not_hung,
+                            reason='entered ranks include completions before threshold and outstanding operations')
+            elif finished:
+                hang.update(kind='undetermined', roots=[],
+                            reason='some completions occurred only after the hang threshold; success is unknown')
+            else:
+                partition = operation_signature_partition(states, world)
+                hang['operation_signature_groups'] = partition['groups']
+                if partition['status'] == 'minority':
+                    hang.update(kind='H2', roots=partition['minority_ranks'],
+                                signature_majority_ranks=partition['majority_ranks'],
+                                signature_heuristic='strict_majority_assumed_correct',
+                                reason='all ranks are hung and minority operation signatures differ from a strict majority')
+                    hang['location_latency_ms'] = (time.perf_counter_ns() - locate_start) / 1e6
+                    output.append(hang)
+                    continue
+                if partition['status'] in ('incomplete', 'ambiguous'):
+                    hang.update(kind='undetermined', roots=[],
+                                reason=('incomplete operation signatures' if partition['status'] == 'incomplete'
+                                        else 'conflicting operation signatures have no strict majority'))
+                    hang['location_latency_ms'] = (time.perf_counter_ns() - locate_start) / 1e6
+                    output.append(hang)
+                    continue
+                if str(states[0].get('algorithm', '')).lower() == 'tree':
+                    hang.update(tree_hang(states, tree_references, cfg.hang_s * 1e9))
+                    hang['location_latency_ms'] = (time.perf_counter_ns() - locate_start) / 1e6
+                    output.append(hang)
+                    continue
+                groups, errors = comparable_groups(states, world)
+                comparisons = []
+                for label, members, cid in groups:
+                    channel_sets = [set(channel_map(states[r])) for r in members]
+                    same_channels = cid is not None or (channel_sets and all(x == channel_sets[0] for x in channel_sets))
+                    scores = {r: count_score(states[r], cid) if same_channels else None for r in members}
+                    comparisons.append({'group': label, 'roots': min_candidates(scores), 'scores': scores})
+                comparable = bool(comparisons and any(c['roots'] for c in comparisons))
+                hang.update(kind='H3' if comparable else 'undetermined',
+                            roots=sorted({r for c in comparisons for r in c['roots']}),
+                            comparisons=comparisons, warnings=errors,
+                            reason=('minimum send+recv counts; tied ranks are all candidates' if comparable
+                                    else 'no comparable per-rank channel counts'))
+                if comparable:
+                    # A two-member Ring provides only one peer witness. A zero
+                    # counter cannot distinguish waiting for input from a stalled
+                    # primitive. A tie across the entire group is also uninformative.
+                    candidates = hang['roots']
+                    zero_pair = (world == 2 and any(
+                        c['scores'].get(rank) == 0 for c in comparisons for rank in candidates))
+                    if zero_pair or len(candidates) == world:
+                        hang.update(kind='undetermined', roots=[], candidate_kind='H3',
+                                    candidate_ranks=candidates, evidence_scope='progress_only',
+                                    reason=('two-rank zero progress has no independent witness of kernel start'
+                                            if zero_pair else 'identical progress does not isolate a rank'))
+        hang['location_latency_ms'] = (time.perf_counter_ns() - locate_start) / 1e6
+        output.append(hang)
+
+    slow = SlowWindows(comm, cfg, output.append)
+    for op, states, _ in sorted(completed, key=lambda x: x[2]):
+        snapshots = None
+        if cfg.ring_wait_phases and (states[0].get('wait_probe') is True or states[0].get('tree_wait_probe') is True):
+            snapshots = defaultdict(list)
+            for event in by_op[op]:
+                if event['event'] == 'snapshot' and (event.get('wait_probe') is True or event.get('tree_wait_probe') is True):
+                    snapshots[event['rank']].append(event)
+        slow.add(op, states, world, rank_hosts, snapshots)
+    if cfg.flush_last_window:
+        slow.flush()
+    return output
+
+
+def analyze(events: list[dict], cfg: Config, *, rank_maps=None) -> list[dict]:
+    grouped = defaultdict(list)
+    for event in events:
+        comm = str(event['comm_hash'])
+        if rank_maps is not None and (event['event'] == 'comm_init' or comm not in grouped):
+            rank_maps.observe(event)
+        grouped[comm].append(event)
+    return [result for comm, records in sorted(grouped.items()) for result in analyze_comm(comm, records, cfg)]
+
+
+
+def annotate_live_latency(item: dict, events: list[dict], faults: list[dict],
+                          observer_host: str, detection_ns: int) -> dict:
+    """Measure only when injection and observer share the Linux monotonic clock.
+
+    For each marker, infer the target collective as one greater than the last
+    entered collective on that rank before the marker. Refuse ambiguous comms.
+    """
+    matches = []
+    for fault in faults:
+        rank, host, when = fault.get('rank'), fault.get('host'), fault.get('mono_ns')
+        if type(rank) is not int or type(when) is not int or host != observer_host or when > detection_ns:
+            continue
+        rank_events = [e for e in events if e['rank'] == rank and e['mono_ns'] <= when
+                       and e['event'] in ('comm_init', 'entered')]
+        comms = {str(e['comm_hash']) for e in rank_events}
+        if len(comms) != 1 or item.get('comm_hash') not in comms:
+            continue
+        before = [e['op_count'] for e in rank_events if e['event'] == 'entered']
+        target = max(before, default=0) + 1
+        if item.get('op_count') == target:
+            matches.append(fault)
+    if matches:
+        fault = max(matches, key=lambda f: f['mono_ns'])
+        item = dict(item)
+        item['detection_latency_ms'] = (detection_ns - fault['mono_ns']) / 1e6
+        item['timing_note'] = ('same-host CLOCK_MONOTONIC injection to analyzer observation; '
+                               'includes file polling and assumes one active communicator')
+        item['fault_marker'] = {'kind': fault.get('kind'), 'rank': fault['rank'],
+                                'host': fault['host'], 'iteration': fault.get('iteration')}
+    return item
+
+
+def load_fault_markers(paths: list[Path]) -> list[dict]:
+    markers = []
+    for path in paths:
+        files = sorted(path.rglob('*.ndjson')) if path.is_dir() else [path]
+        for f in files:
+            try:
+                lines = f.read_bytes().splitlines(keepends=True)
+                for line in lines:
+                    if not line.endswith(b'\n'):
+                        continue
+                    event = json.loads(line)
+                    if isinstance(event, dict):
+                        markers.append(event)
+            except (OSError, ValueError, UnicodeDecodeError) as exc:
+                print(f'{f}: fault marker: {exc}', file=sys.stderr)
+    return markers
+
+
+def multiplier_threshold(value, name):
+    """Public values are total durations. Config retains the historical excess ratio."""
+    try:
+        multiplier = float(value)
+    except (ValueError, TypeError):
+        multiplier = float('nan')
+    if not math.isfinite(multiplier) or multiplier <= 1:
+        raise ValueError(f'{name} must be a finite multiplier greater than 1')
+    return multiplier - 1.0
+
+
+def slow_settings(*, multiplier=None, threshold=None, repeats=None):
+    """Resolve once on startup, with explicit arguments winning per setting."""
+    if threshold is not None:
+        if multiplier is not None:
+            raise ValueError('choose only one of --slow-threshold and --slow-multiplier')
+        if not math.isfinite(threshold) or threshold < 0:
+            raise ValueError('--slow-threshold must be finite and nonnegative')
+    elif multiplier is not None:
+        threshold = multiplier_threshold(multiplier, '--slow-multiplier')
+    else:
+        threshold = multiplier_threshold(
+            os.getenv('CCLD_SLOW_MULTIPLIER', 1 + Config.slow_threshold), 'CCLD_SLOW_MULTIPLIER')
+    if repeats is None:
+        try:
+            repeats = int(os.getenv('CCLD_SLOW_REPEATS', Config.repeats))
+        except ValueError:
+            raise ValueError('CCLD_SLOW_REPEATS must be a positive integer') from None
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError('--repeats or CCLD_SLOW_REPEATS must be a positive integer')
+    return threshold, repeats
+
+
+def add_decision_arguments(p):
+    p.add_argument('--hang-s', type=float, default=300)
+    p.add_argument('--window-s', type=float, default=60)
+    p.add_argument('--baseline-ms', type=float, required=True)
+    slow = p.add_mutually_exclusive_group()
+    slow.add_argument('--slow-multiplier', type=float, metavar='M',
+                      help='completed operation must exceed M times its baseline (M > 1, CCLD_SLOW_MULTIPLIER, default 4)')
+    slow.add_argument('--slow-threshold', type=float, metavar='DELTA',
+                      help='legacy excess ratio, e.g. 3 means a total of 4 times baseline')
+    p.add_argument('--repeats', type=int,
+                   help='slow detections required (CCLD_SLOW_REPEATS, default 2). DP2 direction still requires two confirmations')
+    p.add_argument('--alpha', type=float, default=.4)
+    p.add_argument('--beta', type=float, default=.6)
+    p.add_argument('--baseline-rounds', type=int, default=100)
+    p.add_argument('--baseline-skip', type=int, default=0, help='exclude initial warmup rounds from dynamic baseline')
+    p.add_argument('--slow-warmup-ops', type=int, default=0,
+                   help='skip these initial completed operations per communicator for slow analysis')
+    p.add_argument('--baseline-s', type=float, default=120)
+    p.add_argument('--freeze-baseline', action='store_true',
+                   help='retain the initial calibration without subsequent rolling updates')
+    p.add_argument('--baseline-scope', choices=('communicator', 'signature'), default='communicator',
+                   help='learn independently by operation signature and wait for each baseline')
+    p.add_argument('--rate-metric', choices=('paper', 'delta'), default='paper')
+    p.add_argument('--ring-wait-gap', type=float, default=0.2,
+                   help='minimum normalized directional wait score gap')
+    p.add_argument('--ring-wait-phases', action='store_true',
+                   help='require same-host post-entry wait snapshots for mixed Ring slowdown')
+    p.add_argument('--tree-wait-gap', type=float, default=0.2,
+                   help='minimum relative difference between the top Tree wait scores')
+
+
+def decision_config(p, args, flush_last_window=False):
+    try:
+        threshold, repeats = slow_settings(multiplier=getattr(args, 'slow_multiplier', None),
+                                           threshold=args.slow_threshold, repeats=args.repeats)
+    except ValueError as exc:
+        p.error(str(exc))
+    if (any(not math.isfinite(x) or x <= 0 for x in
+            (args.hang_s, args.window_s, args.baseline_ms, args.baseline_s, args.ring_wait_gap, args.tree_wait_gap)) or
+            args.baseline_rounds < 1 or args.baseline_skip < 0 or args.slow_warmup_ops < 0 or
+            not (0 <= args.alpha < args.beta <= 1)):
+        p.error('durations, baseline and counts must be positive; require 0 <= alpha < beta <= 1')
+    return Config(args.hang_s, args.window_s, args.baseline_ms, threshold,
+                  repeats, args.alpha, args.beta, args.baseline_rounds, args.baseline_s,
+                  args.rate_metric, flush_last_window, args.baseline_skip, args.ring_wait_gap,
+                  args.slow_warmup_ops, args.baseline_scope, args.ring_wait_phases, args.tree_wait_gap,
+                  getattr(args, 'tree_cross_host_phases', False), rolling_baseline=not getattr(args, 'freeze_baseline', False))
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('paths', nargs='+', type=Path, help='JSONL, native .ccldbin or archived .ccldt files or directories')
+    add_decision_arguments(p)
+    add_output_arguments(p)
+    p.add_argument('--flush-last-window', action='store_true', help='analyze incomplete last window (offline experiments)')
+    p.add_argument('--follow', action='store_true', help='poll for complete new JSONL lines')
+    p.add_argument('--fault-events', nargs='*', type=Path, default=[], help='injector .ndjson files/directories for same-host live latency')
+    p.add_argument('--poll-s', type=float, default=1)
+    args = p.parse_args()
+    if args.follow and args.group_summary:
+        p.error('--group-summary requires a completed input')
+    try:
+        maps = RankMaps(args.rank_map)
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
+    if not math.isfinite(args.poll_s) or args.poll_s <= 0:
+        p.error('--poll-s must be positive')
+    cfg = decision_config(p, args, args.flush_last_window)
+    emitted = set()
+    reported_problems = set()
+    while True:
+        files = []
+        for path in args.paths:
+            if path.is_dir() and not (any(path.rglob('*.ccldt')) or any(path.rglob('*.ccldbin'))):
+                files.extend(path.rglob('*.jsonl'))
+            else:
+                files.append(path)
+        files = sorted(set(files))
+        events, problems = load_records(files, allow_partial=args.follow)
+        for problem in problems:
+            if not args.follow or problem not in reported_problems:
+                print(problem, file=sys.stderr)
+                reported_problems.add(problem)
+        if problems and any(p.suffix in ('.ccldt', '.ccldbin') or p.is_dir() for p in files):
+            return 1  # never diagnose a subset after a corrupt archive
+        markers = load_fault_markers(args.fault_events) if args.follow else []
+        output = []
+        for item in analyze(events, cfg, rank_maps=maps):
+            if args.follow and sys.platform.startswith('linux') and item.get('category') in ('hang', 'slow'):
+                item = annotate_live_latency(item, events, markers, socket.gethostname(), time.monotonic_ns())
+            key = (item.get('comm_hash'), item.get('op_count'), item.get('category'), item.get('kind'), item.get('group'), item.get('window'), item.get('rank'), tuple(item.get('roots', [])))
+            if args.follow:
+                key += (maps.resolve(str(item.get('comm_hash')))[0],)
+            if not args.follow or key not in emitted:
+                output.append(item)
+                if args.follow:
+                    emitted.add(key)
+        for line in format_rows(output, maps, args):
+            print(line, flush=True)
+        if not args.follow:
+            return 1 if problems else 0
+        time.sleep(args.poll_s)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -24,6 +24,8 @@ gensrc = sys.argv[1]
 
 if os.path.exists(gensrc):
   for name in os.listdir(gensrc):
+    if name == "symmetric" and os.path.isdir(os.path.join(gensrc, name)):
+      continue  # The separate symmetric generator owns this directory.
     os.remove(os.path.join(gensrc, name))
     #os.truncate(os.path.join(gensrc, name), 0)
 else:

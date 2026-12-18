@@ -434,7 +434,22 @@ configure_file(src/nccl.h.in ${PROJECT_BINARY_DIR}/include/nccl.h)      # Used b
 # Collect list of all source files
 #==================================================================================================
 # E.g: find src -type f \( -name "*.cc" -o -name "*.h" -o -name "*.hpp" \) | sort
+option(CCLD_FAULT_INJECTION "Enable isolated CCL-D test faults" OFF)
 set(SRC_FILES
+  src/misc/ccld.cc
+  src/include/ccld.h
+  src/include/ccld_alloc.h
+  src/include/ccld_budget.h
+  src/include/ccld_cadence.hpp
+  src/include/ccld_frame_pool.h
+  src/include/ccld_global_rank.h
+  src/include/ccld_launch_fence.h
+  src/include/ccld_log.h
+  src/include/ccld_pending.h
+  src/include/ccld_plan.h
+  src/include/ccld_queue.h
+  src/include/ccld_stream.h
+  src/include/ccld_witness.hpp
   src/allocator.cc
   src/bootstrap.cc
   src/channel.cc
@@ -748,8 +763,13 @@ foreach(SRC_FILE ${SRC_FILES})
   string(REPLACE "\.cu" "\.cu.cpp" HIP_FILE ${HIP_FILE})
   list(APPEND HIP_SOURCES ${HIP_FILE})
 
-  # Create a custom command to create hipified source code
-  if (FAULT_INJECTION)
+  # CCL-D uses native HIP directly. Keep the vendor conversion for all vendor sources.
+  if(SRC_FILE MATCHES "^src/(misc/ccld.cc|include/ccld.*)$")
+    add_custom_command(OUTPUT ${HIP_FILE}
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${HIP_FILE_DIR}"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/${SRC_FILE}" "${HIP_FILE}"
+      DEPENDS "${CMAKE_SOURCE_DIR}/${SRC_FILE}" VERBATIM)
+  elseif (FAULT_INJECTION)
     add_custom_command(
       OUTPUT ${HIP_FILE}
       COMMAND mkdir -p ${HIP_FILE_DIR}
@@ -1324,6 +1344,11 @@ target_link_libraries(rccl PRIVATE   Threads::Threads)
 target_link_libraries(rccl INTERFACE hip::host)
 target_link_libraries(rccl PRIVATE   hip::device)
 target_link_libraries(rccl PRIVATE   dl)
+target_link_libraries(rccl PRIVATE atomic)
+target_include_directories(rccl PRIVATE "${CMAKE_SOURCE_DIR}/src/include/ccld_pp")
+if(CCLD_FAULT_INJECTION)
+  target_compile_definitions(rccl PRIVATE CCLD_FAULT_INJECTION)
+endif()
 target_link_libraries(rccl PRIVATE   ${ROCM_SMI_LIBRARIES})
 # target_link_libraries(rccl PRIVATE fmt::fmt-header-only)
 if(ENABLE_MSCCLPP)

@@ -1,0 +1,697 @@
+"""Pull CCL-D events from training nodes and diagnose collectives in memory."""
+import argparse
+import asyncio
+from collections import Counter, OrderedDict, defaultdict, deque
+from dataclasses import dataclass, field
+import heapq
+import json
+import math
+from pathlib import Path
+import signal
+import sys
+import time
+
+from .ccld_analyze import (acknowledged_exclusion, add_decision_arguments, add_late_entry_evidence,
+                           admission_mismatch, aligned_exclusion, analyze_comm, barrier, carry_progress_sample,
+                           blocked_signature_mismatch, completed_mismatch, fence_completion, fence_record,
+                           completion_checkpoint, decision_config, exclusion_report, matches_fence_entry, result_common,
+                           SlowWindows, UNOBSERVED_COLLECTIVE)
+from .clock_bounds import ClockBounds
+from .results import RankMaps
+from .cross_domain import CrossDomainWaits, missing_at
+from .wait_history import WaitHistory, TRANSPARENT
+from .tree_s1_vote import CLASSIFIED, vote
+from ..tools.decode_async_wait import RECORD_BYTES, WaitDecoder
+from ..tools.live_transport import connections, job_token, pull, sample_clock
+from ..tools.pathvector.pp_attribution import PipelineLive
+
+
+class SlowWindow(SlowWindows):
+    def flush(self):
+        tree_states, tree_decisions = defaultdict(dict), defaultdict(list)
+        for key, label, states, item in self.decisions():
+            if label.startswith('tree:') and item['kind'] in CLASSIFIED:
+                tree_states[key][item['op_count']] = states
+                tree_decisions[key].append(item)
+                item = dict(item, kind='group_candidate', group_kind=item['kind'],
+                            root_scope='tree_layer', candidate_ranks=item['roots'], roots=[])
+            self.emit(item)
+        for key, decisions in tree_decisions.items():
+            outcome = self.tree_decision(tree_states[key], decisions)
+            if 'operation_profile' in decisions[0]:
+                outcome['operation_profile'] = decisions[0]['operation_profile']
+            self.emit(outcome)
+
+    def tree_decision(self, states_by_op, decisions):
+        ops = sorted(states_by_op)
+        op = ops[0] if len(ops) == 1 else None
+        item = result_common(self.comm, op, 'slow')
+        item.update(kind='undetermined', roots=[], root_scope='communicator', window=self.window,
+                    method='tree_s1_channel_vote')
+        if op is None:
+            item.update(operation_counts=ops, status='incomplete', reason='Tree groups selected different operations')
+            return item
+        started = time.perf_counter_ns()
+        try:
+            outcome = vote(states_by_op[op], decisions)
+        except ValueError as exc:
+            item.update(status='incomplete', reason=str(exc))
+            return item
+        item.update(outcome)
+        item['location_latency_ms'] = (time.perf_counter_ns() - started) / 1e6
+        if outcome['status'] == 'candidate':
+            item['kind'] = 'S1'
+        return item
+
+
+class Communicator:
+    MAX_PENDING = 2048
+    MAX_PHASE_OPERATIONS = 16
+    MAX_PHASE_SNAPSHOTS = 32
+    RANK_LOSS_GRACE_NS = 1_000_000_000
+
+    def __init__(self, comm, world, cfg, emit, clocks=None):
+        self.comm, self.world, self.cfg, self.output = comm, world, cfg, emit
+        self.rank_maps = RankMaps()
+        self.clocks = clocks
+        self.observed = {}
+        self.rank_hosts = {}
+        self.ended = set()
+        self.rank_losses = {}
+        self.rank_loss_check = None
+        self.pending = defaultdict(dict)
+        self.phase_samples = OrderedDict() if cfg.ring_wait_phases or cfg.tree_cross_host_phases else None
+        self.completed_by_time = []
+        self.tree_references = deque(maxlen=4)
+        self.rank0_entry_ns = 0
+        self.next_op = 1
+        self.last_hang = None
+        self.unobserved_collective = None
+        self.last_blocked_signature = None
+        self.admission_reported = None
+        self.window = SlowWindow(comm, cfg, self.emit)
+        self.gap = False
+
+    def emit(self, item):
+        self.output(self.rank_maps.enrich(item))
+
+    def mark_gap(self, op, reason, **fields):
+        if self.gap:
+            return
+        self.gap = True
+        self.pending.clear()
+        if self.phase_samples is not None:
+            self.phase_samples.clear()
+        self.completed_by_time.clear()
+        self.tree_references.clear()
+        self.window.profiles.clear()
+        item = {'category': 'coverage_gap', 'kind': 'undetermined', 'roots': [],
+                'comm_hash': self.comm, 'op_count': op, 'reason': reason}
+        self.emit(dict(item, **fields))
+
+    def add(self, event):
+        rank, op, kind = event['rank'], event['op_count'], event['event']
+        if event['world_size'] != self.world:
+            self.mark_gap(op, 'inconsistent communicator size')
+            return
+        if kind == 'comm_init':
+            self.rank_maps.observe(event)
+            if rank in self.observed:
+                self.mark_gap(op, 'duplicate rank stream for a communicator')
+            self.observed[rank] = 0
+            self.rank_hosts[rank] = event.get('host')
+        elif rank not in self.observed or rank in self.ended:
+            self.mark_gap(op, 'event outside an initialized rank stream')
+            return
+        if kind == 'rank_stream_lost':
+            self.ended.add(rank)
+            if not self.gap:
+                self.rank_losses[rank] = event
+                self.rank_loss_check = None
+            return
+        if kind == 'comm_end':
+            self.ended.add(rank)
+        self.observed[rank] = max(self.observed[rank], op)
+        if self.gap:
+            return
+        if kind == 'dropped':
+            states = self.pending.get(op)
+            skipped = acknowledged_exclusion(states.get(rank) if states is not None else None, event)
+            if skipped is not None:
+                states[rank] = skipped
+                return
+            if (event.get('reason') == UNOBSERVED_COLLECTIVE and op >= self.next_op and
+                    (states is None or rank not in states) and len(self.pending) < self.MAX_PENDING):
+                self.pending[op][rank] = event
+                return
+            self.mark_gap(op, event.get('reason', 'missing telemetry'))
+        elif kind == 'coverage_gap':
+            self.mark_gap(op, event.get('reason', 'missing telemetry'))
+        elif kind in ('entered', 'snapshot', 'complete'):
+            if op < self.next_op:
+                self.mark_gap(op, 'telemetry arrived after the operation closed')
+                return
+            # Drain a complete prefix before declaring loss due to a large read.
+            # Do not evaluate partial hangs while the transport is catching up.
+            if (op not in self.pending and len(self.pending) + len(self.completed_by_time) >= self.MAX_PENDING
+                    and len(self.pending.get(self.next_op, ())) == self.world):
+                self.evaluate(False)
+                if self.gap:
+                    return
+            states = self.pending[op]
+            previous = states.get(rank)
+            if previous is not None and previous['event'] == 'dropped':
+                skipped = acknowledged_exclusion(event, previous)
+                if skipped is None:
+                    self.mark_gap(op, 'operation exclusion does not match its entry')
+                else:
+                    states[rank] = skipped
+                return
+            if previous is not None and previous['event'] == 'skipped':
+                self.mark_gap(op, 'progress after an explicit exclusion')
+                return
+            if previous is not None and (
+                    fence_record(event) or fence_record(previous)):
+                if kind == 'entered' and previous['event'] == 'complete' and not previous.get('_entry_matched'):
+                    if matches_fence_entry(event, previous):
+                        states[rank] = dict(previous, _entry_matched=True)
+                        return
+                    self.mark_gap(op, 'launch fence completion does not match its entry')
+                    return
+                if kind != 'complete' or not matches_fence_entry(previous, event):
+                    self.mark_gap(op, 'launch fence completion does not match its entry')
+                    return
+                event = dict(event, _entry_matched=True)
+            if kind == 'complete' and previous is not None and previous['event'] == 'complete':
+                event = dict(event, _terminal_conflict=True)
+            if (previous is None or kind == 'complete' or
+                    (previous['event'] != 'complete' and event['mono_ns'] >= previous['mono_ns'])):
+                if self.cfg.baseline_scope == 'signature' and previous and previous['event'] == 'snapshot':
+                    event = carry_progress_sample(event, previous)
+                states[rank] = event
+            if (self.phase_samples is not None and kind == 'snapshot' and
+                    (event.get('wait_probe') is True or event.get('tree_wait_probe') is True)):
+                if op not in self.phase_samples and len(self.phase_samples) == self.MAX_PHASE_OPERATIONS:
+                    self.phase_samples.popitem(last=False)
+                samples = self.phase_samples.setdefault(op, {})
+                self.phase_samples.move_to_end(op)
+                series = samples.setdefault(rank, deque(maxlen=self.MAX_PHASE_SNAPSHOTS))
+                if self.world == 2 and event.get('wait_probe') and len(series) == series.maxlen:
+                    # Preserve the prefix before the peer arrives and the latest tail.
+                    del series[8]
+                series.append(event)
+            if len(self.pending) + len(self.completed_by_time) > self.MAX_PENDING:
+                self.mark_gap(op, 'too many operations waiting for complete rank coverage')
+
+    def diagnose_hang(self, states):
+        if not any(e.get('duration_ns', 0) >= self.cfg.hang_s * 1e9 for e in states.values()):
+            return
+        progress = [{'comm_hash': self.comm, 'rank': rank, 'world_size': self.world,
+                     'op_count': op, 'mono_ns': 0, 'event': 'heartbeat'}
+                    for rank, op in self.observed.items()]
+        for item in analyze_comm(self.comm, progress + list(states.values()), self.cfg,
+                                 tree_references=self.tree_references):
+            if item['category'] != 'hang':
+                continue
+            if item['kind'] == 'resolved':
+                add_late_entry_evidence(item, states, self.world, self.rank_hosts, self.cfg.hang_s)
+            if (self.last_hang is not None and self.last_hang[:2] == (item['op_count'], 'H1')
+                    and item['kind'] == 'H2'):
+                known_signatures = {
+                    tuple(signature) for signature in item.get('operation_signatures', {}).values()
+                    if all(value is not None and value != '' for value in signature)
+                }
+                if len(known_signatures) <= 1:
+                    continue
+            # A provisional absence set remains available to explicit wait-edge
+            # matching even when it is unsafe to promote the set to roots.
+            key = (item['op_count'], item.get('candidate_kind', item['kind']),
+                   tuple(item.get('missing_ranks', item['roots'])))
+            if key != self.last_hang:
+                self.last_hang = key
+                self.emit(item)
+
+    def report_blocked_signature(self, states):
+        item = blocked_signature_mismatch(self.comm, self.next_op, states, self.world, self.unobserved_collective)
+        if item is not None and item != self.last_blocked_signature:
+            self.last_blocked_signature = item
+            self.emit(item)
+
+    def surviving_snapshots(self, loss):
+        rank, last_op = loss['rank'], loss['last_op_count']
+        samples = {}
+        # Abrupt termination can discard multiple queued records. The last
+        # received ordinal is a lower bound on the rank's execution.
+        for op, states in self.pending.items():
+            if op < last_op or states.get(rank, {}).get('event') in ('complete', 'skipped'):
+                continue
+            samples.update({(op, peer): event['mono_ns'] for peer, event in states.items()
+                            if peer not in self.ended and event['event'] == 'snapshot'})
+        return samples
+
+    def evaluate_rank_losses(self, caught_up, observer_ns=None):
+        shut_down = len(self.ended) == self.world
+        if not caught_up and not shut_down:
+            return
+        losses = [{'rank': rank, 'last_op_count': item['op_count'], 'process_exited': item['process_exited']}
+                  for rank, item in sorted(self.rank_losses.items())]
+        verified = [item for item in losses if item['process_exited']]
+        diagnosed = (self.last_hang is not None and self.last_hang[0] >= self.next_op and
+                     self.last_hang[1] in ('H2', 'H3'))
+        roots = []
+        if verified and not shut_down and not diagnosed and len(self.observed) == self.world:
+            now = time.monotonic_ns() if observer_ns is None else observer_ns
+            current = {item['rank']: self.surviving_snapshots(item) for item in verified}
+            if self.rank_loss_check is None:
+                self.rank_loss_check = now, current
+            seen, prior = self.rank_loss_check
+            if now - seen < self.RANK_LOSS_GRACE_NS:
+                return
+            # Let terminal records drain before attributing a disrupted
+            # collective. Require live peer evidence newer than the first
+            # caught-up view, comparing timestamps only on that peer.
+            roots = [rank for rank, samples in current.items()
+                     if any(when > prior[rank].get(key, -1) for key, when in samples.items())]
+        self.rank_losses.clear()
+        self.rank_loss_check = None
+        if roots:
+            self.mark_gap(None, 'verified process exit with surviving peers in outstanding collective work',
+                          category='rank_liveness', kind='rank_exit', roots=roots, rank_streams=losses)
+        else:
+            reason = ('rank stream ended without verified process exit' if not verified else
+                      'rank process exited without evidence of an interrupted collective')
+            self.mark_gap(None, reason, rank_streams=losses)
+
+    def evaluate(self, allow_partial_hang, observer_ns=None):
+        if self.rank_losses:
+            self.evaluate_rank_losses(allow_partial_hang, observer_ns)
+            if self.rank_losses:
+                return
+        if self.gap:
+            return
+        while (states := self.pending.get(self.next_op)) is not None:
+            kinds = {e['event'] for e in states.values()}
+            lifecycle_only = any(fence_record(e) for e in states.values())
+            if len(states) != self.world or not kinds <= {'complete', 'skipped'}:
+                if allow_partial_hang and not kinds.intersection(('skipped', 'dropped')) and not lifecycle_only:
+                    if self.unobserved_collective is not None:
+                        self.report_blocked_signature(states)
+                    elif self.admission_reported != self.next_op:
+                        mismatch = admission_mismatch(self.comm, self.next_op, states, self.world)
+                        if mismatch:
+                            self.admission_reported = self.next_op
+                            self.emit(mismatch)
+                        else:
+                            self.diagnose_hang(states)
+                break
+            op = self.next_op
+            reason = aligned_exclusion(states, self.world) if 'skipped' in kinds else None
+            if 'skipped' in kinds and reason is None:
+                self.mark_gap(op, 'operation exclusions did not align across ranks')
+                return
+            if lifecycle_only:
+                if not fence_completion(states, self.world):
+                    self.mark_gap(op, 'inconsistent launch fence evidence')
+                    return
+                if not all(e.get('_entry_matched') for e in states.values() if fence_record(e)):
+                    break
+            if self.unobserved_collective is not None and not (reason or lifecycle_only) and not allow_partial_hang:
+                break
+            if self.unobserved_collective is not None and not (reason or lifecycle_only):
+                self.report_blocked_signature(states)
+            self.next_op += 1
+            del self.pending[op]
+            start = states[0]['mono_ns' if states[0]['event'] == 'skipped' else 'start_mono_ns']
+            if start < self.rank0_entry_ns:
+                self.mark_gap(op, 'rank-0 entry times were out of order')
+                return
+            self.rank0_entry_ns = start
+            if reason:
+                self.emit(exclusion_report(self.comm, op, reason))
+                if reason == UNOBSERVED_COLLECTIVE and self.unobserved_collective is None:
+                    self.unobserved_collective = op
+                continue
+            if lifecycle_only:
+                continue
+            if self.unobserved_collective is not None:
+                if completion_checkpoint(states, self.world, self.cfg):
+                    self.unobserved_collective = None
+                    self.last_blocked_signature = None
+                continue
+            if all(barrier(e) for e in states.values()):
+                continue
+            mismatch = completed_mismatch(self.comm, op, states, self.world)
+            if mismatch:
+                if self.admission_reported != op:
+                    self.emit(mismatch)
+            else:
+                self.diagnose_hang(states)
+                heapq.heappush(self.completed_by_time, (states[0]['mono_ns'], op, states))
+                if str(states[0].get('algorithm', '')).lower() == 'tree':
+                    self.tree_references.append(states)
+        # Sampling cyclic slots can observe a later op's completion first.
+        # A future rank-0 completion cannot precede its own entry, and the
+        # finalized entries above advance in operation order.
+        watermark = math.inf if len(self.ended) == self.world else self.rank0_entry_ns
+        while self.completed_by_time and self.completed_by_time[0][0] <= watermark:
+            _, op, states = heapq.heappop(self.completed_by_time)
+            snapshots = self.phase_samples.pop(op, None) if self.phase_samples is not None else None
+            try:
+                self.window.add(op, states, self.world, self.rank_hosts, snapshots, self.clocks)
+            except ValueError as exc:
+                self.mark_gap(op, str(exc))
+                break
+
+
+class LiveAnalysis:
+    def __init__(self, cfg, emit, pipeline_layout=None, pipeline_warmup_pairs=0):
+        self.pipeline = (PipelineLive(pipeline_layout, emit, pipeline_warmup_pairs)
+                         if pipeline_layout is not None else None)
+        self.cfg, self.emit = cfg, self.pipeline.annotate if self.pipeline is not None else emit
+        self.comms = {}
+        self.cross_domain = CrossDomainWaits()
+        self.history = WaitHistory()
+        self.cut_time = None
+        self.clocks = ClockBounds() if (cfg.tree_cross_host_phases or cfg.ring_wait_phases) else None
+        self.events = Counter()
+        self.completed = Counter()
+        self.first_complete_ns = None
+        self.gaps = 0
+
+    def add(self, event):
+        self.events[event['event']] += 1
+        if self.pipeline is not None:
+            self.pipeline.add(event)
+        if event.get('native_p2p'):
+            if event['event'] == 'complete':
+                self.completed[event['op']] += 1
+            return
+        if self.history.tickets and (event['event'] in ('entered', 'complete') or
+                                     event.get('wait_source') in TRANSPARENT):
+            self.history.observe(event, self.cut_time if self.cut_time is not None else time.monotonic_ns())
+        if event['event'] == 'wait_observation':
+            if self.pipeline is None or not (event['producer_op'] & (1 << 63)):
+                self.cross_domain.add(event)
+            return
+        if event['event'] == 'complete':
+            self.completed[event['op']] += 1
+            if self.first_complete_ns is None:
+                self.first_complete_ns = time.monotonic_ns()
+        comm = event['comm_hash']
+        if comm not in self.comms:
+            self.comms[comm] = Communicator(comm, event['world_size'], self.cfg, self.emit, self.clocks)
+        self.comms[comm].add(event)
+
+    def receive(self, endpoint, records):
+        for offset in range(0, len(records), RECORD_BYTES):
+            event = endpoint.decoder.consume(records[offset:offset + RECORD_BYTES])
+            if event is not None:
+                self.add(event)
+
+    def evaluate(self, allow_partial_hang=True, *, observer_ns=None, resolve=True):
+        self.absent = {}
+        now = time.monotonic_ns() if observer_ns is None else observer_ns
+        if allow_partial_hang and self.pipeline is not None:
+            self.pipeline.observe_tp(self.comms)
+            self.pipeline.evaluate(now, poll=False)
+        for comm, state in list(self.comms.items()):
+            state.evaluate(allow_partial_hang, observer_ns)
+            if state.admission_reported is not None:
+                self.history.invalidate(comm, state.admission_reported)
+            if allow_partial_hang and state.last_hang:
+                n, kind, ranks = state.last_hang
+                if kind == 'H1' and n != state.admission_reported and len(ranks) == 1 and missing_at(state, n, ranks[0]):
+                    self.absent[comm, n] = ranks[0]
+                if kind in ('H2', 'H3'):
+                    self.history.invalidate(comm, n)
+            if len(state.ended) == state.world:
+                if state.pending:
+                    state.mark_gap(state.next_op, 'rank streams closed with incomplete operations')
+                if self.cfg.flush_last_window and not state.gap:
+                    state.window.flush()
+                self.gaps += int(state.gap)
+                del self.comms[comm]
+        if allow_partial_hang and resolve:
+            if self.pipeline is not None:
+                self.pipeline.evidence.sync(self.pipeline.global_absent(self.absent), now)
+                self.pipeline.evidence.poll(now)
+                invalid = self.pipeline.gapped | {c for c, s in self.comms.items() if s.gap or s.ended}
+                ready = self.history.cut(self.absent, now, invalid, self.emit)
+                keys = self.history.request(ready, now, self.pipeline, self.emit)
+                proofs = {k:self.history.proof(k, now, self.comms) for k in keys}
+                self.history.commit(proofs, now, self.pipeline, self.emit)
+            self.cross_domain.evaluate(self.comms, self.emit, self.pipeline)
+
+    async def process(self, allow_partial_hang):
+        self.evaluate(allow_partial_hang)
+
+    async def finish(self, endpoints):
+        for endpoint in endpoints:
+            endpoint.decoder.finish()
+
+    async def close(self):
+        pass
+
+
+@dataclass
+class Endpoint:
+    host: str
+    port: int
+    cursor: int = 0
+    epoch: bytes = b''
+    decoder: WaitDecoder = field(default_factory=lambda: WaitDecoder(defer_channels=True))
+
+    def accept(self, response, analysis):
+        name = f'{self.host}:{self.port}'
+        if self.epoch and self.epoch != response.epoch:
+            raise ValueError(f'{name} agent restarted')
+        if response.failed:
+            raise ValueError(f'{name} reported an incomplete rank stream')
+        if not response.oldest <= self.cursor <= response.end:
+            raise ValueError(f'{name} telemetry cursor fell outside the retained buffer')
+        self.epoch = response.epoch
+        analysis.receive(self, response.records)
+        self.cursor += response.count
+        return self.cursor == response.end
+
+
+async def monitor(endpoints, token, analysis, poll_s, timeout, stop):
+    async with connections(endpoints) as streams:
+        await monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, streams)
+
+
+async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, streams):
+    startup_deadline = time.monotonic() + 15
+    shutdown_deadline = None
+    ready = False
+    previous_unreachable = []
+    while True:
+        if stop.is_set() and shutdown_deadline is None:
+            shutdown_deadline = time.monotonic() + 10
+        tick_start = time.monotonic()
+        results = await asyncio.gather(*(pull(e.host, e.port, token, e.cursor, timeout, connection=stream)
+                                         for e, stream in zip(endpoints, streams)),
+                                       return_exceptions=True)
+        complete, active, unreachable = True, 0, []
+        for endpoint, result in zip(endpoints, results):
+            if isinstance(result, (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError)):
+                unreachable.append(f'{endpoint.host}:{endpoint.port}')
+                continue
+            if isinstance(result, BaseException):
+                raise result
+            complete &= endpoint.accept(result, analysis)
+            active += result.active
+        if ready and unreachable != previous_unreachable:
+            if unreachable:
+                print('CCL-D temporarily missing nodes: ' + ', '.join(unreachable), file=sys.stderr, flush=True)
+            else:
+                print('CCL-D reached all node agents again', file=sys.stderr, flush=True)
+        previous_unreachable = unreachable
+        caught_up = complete and not unreachable
+        if getattr(analysis,'capture',None):
+            analysis.capture.record(results,caught_up)
+        await analysis.process(allow_partial_hang=caught_up)
+        if getattr(analysis,'pressure',None):
+            analysis.pressure.add(1000*(time.monotonic()-tick_start),caught_up)
+        if not unreachable:
+            if not ready:
+                print('CCLD_ANALYZER_READY', file=sys.stderr, flush=True)
+                ready = True
+            if caught_up and stop.is_set() and not active:
+                await analysis.finish(endpoints)
+                return
+        if (not ready and time.monotonic() > startup_deadline) or (
+                shutdown_deadline is not None and time.monotonic() > shutdown_deadline):
+            pending = ', '.join(unreachable) if unreachable else 'undrained rank streams'
+            raise ValueError(f'could not establish complete telemetry from {pending}')
+        delay = poll_s if unreachable or complete else 0
+        if complete and not unreachable and getattr(analysis,'pressure',None):
+            delay = max(0.,poll_s-(time.monotonic()-tick_start))
+        if delay and not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), delay)
+            except asyncio.TimeoutError:
+                pass
+        else:
+            await asyncio.sleep(min(delay, 0.05))
+
+
+def address(value):
+    host, sep, port = value.rpartition(':')
+    if not sep or not host or not port.isascii() or not port.isdecimal() or not 1 <= int(port) < 65536:
+        raise argparse.ArgumentTypeError('node endpoint must be HOST:PORT')
+    return Endpoint(host.strip('[]'), int(port))
+
+
+def emit(item):
+    now = time.monotonic_ns()
+    if item.get('category') in ('rank_liveness', 'hang', 'slow', 'cross_domain', 'collective_mismatch'):
+        from ..tools.trace_agent import notify
+        notify('observer')
+        item = dict(item, observer_mono_ns=now, timing_note='analyzer local observation time')
+    print(json.dumps(item), flush=True)
+
+
+async def refresh_clocks(endpoints, token, clocks, stop):
+    async with connections(endpoints) as streams:
+        while not stop.is_set():
+            results = await asyncio.gather(*(sample_clock(e.host, e.port, token, .25, connection=stream)
+                                             for e, stream in zip(endpoints, streams)),
+                                           return_exceptions=True)
+            for endpoint, sample in zip(endpoints, results):
+                if isinstance(sample, Exception):
+                    continue
+                if not endpoint.epoch or endpoint.epoch == sample.epoch:
+                    clocks.add((endpoint.host, endpoint.port), sample)
+            try:
+                await asyncio.wait_for(stop.wait(), .1)
+            except asyncio.TimeoutError:
+                pass
+
+
+async def run(args, cfg):
+    stop = asyncio.Event()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        asyncio.get_running_loop().add_signal_handler(signum, stop.set)
+    token = job_token()
+    from .capacity import PressureWatch, budget, select_profile
+    auto = args.decode_workers == 'auto'
+    if auto or args.record_owner_cuts:
+        layout = json.loads(args.pipeline_layout.read_text())
+        if auto:
+            bound = budget(args.analysis_cores)
+            plan = select_profile(json.loads(args.owner_profile.read_text()),layout,
+                                  args.poll_s*1000,bound,cfg,args.pipeline_warmup_pairs) if args.owner_profile else dict(
+                                      workers=1,reason='uncalibrated_inline',feasible=None)
+            emit(dict(category='owner_plan', **plan))
+            from .hierarchy import HierarchicalAnalysis
+            analysis = HierarchicalAnalysis(cfg,emit,plan['workers'],layout,args.pipeline_warmup_pairs)
+            if 'elastic_v1' in layout and args.owner_profile:
+                options=[c['workers'] for c in plan['candidates'] if c['valid']]
+                try:
+                    costs={c['workers']:c['service_p95_ms'] for c in plan['candidates'] if c['valid']}
+                    analysis.enable_control(options,args.poll_s*1000,costs)
+                except BaseException:
+                    await analysis.close()
+                    raise
+        else:
+            analysis = make_analysis(cfg,emit,args.decode_workers,False,layout,args.pipeline_warmup_pairs)
+        analysis.pressure = PressureWatch(args.poll_s*1000,emit)
+    else:
+        analysis = make_analysis(cfg, emit, args.decode_workers, args.coalesce_completed,
+                                 args.pipeline_layout, args.pipeline_warmup_pairs)
+    sampler = None
+    if analysis.clocks is not None and len(args.node) > 1:
+        sampler = asyncio.create_task(refresh_clocks(args.node, token, analysis.clocks, stop))
+    try:
+        if args.record_owner_cuts:
+            from .calibrate import Capture
+            analysis.capture = Capture(args.record_owner_cuts,layout,args.poll_s*1000)
+        await monitor(args.node, token, analysis, args.poll_s, args.timeout_s, stop)
+    finally:
+        if sampler is not None:
+            stop.set()
+            await sampler
+        if getattr(analysis,'capture',None):
+            analysis.capture.close()
+        await analysis.close()
+    if hasattr(analysis, 'hierarchy_stats'):
+        emit(dict(category='hierarchy_summary', **analysis.hierarchy_stats()))
+        incomplete, gaps = analysis.incomplete, analysis.gaps
+    else:
+        incomplete = len(analysis.comms)
+        gaps = analysis.gaps + sum(comm.gap for comm in analysis.comms.values())
+    emit({'category': 'summary', 'nodes': len(args.node), 'events': dict(analysis.events),
+          'completed_operations': dict(analysis.completed),
+          'first_complete_observer_mono_ns': analysis.first_complete_ns,
+          'incomplete_communicators': incomplete,
+          'communicators_with_gaps': gaps})
+
+
+def make_analysis(cfg, emit, workers, coalesce_completed=False, pipeline_layout=None, pipeline_warmup_pairs=0):
+    if pipeline_layout is not None:
+        layout = pipeline_layout if isinstance(pipeline_layout,dict) else json.loads(pipeline_layout.read_text())
+        if (layout.get('aggregate_concurrent_pp') or layout.get('pp_review_limit') or layout.get('pp_review_total')) and not layout.get('dense_batch_v1'):
+            raise ValueError('PP review controls require dense_batch_v1')
+        if layout.get('dense_batch_v1') or 'elastic_v1' in layout:
+            from .hierarchy import HierarchicalAnalysis
+            if coalesce_completed:
+                raise ValueError('hierarchical PP requires complete lifecycle records')
+            return HierarchicalAnalysis(cfg, emit, workers, layout, pipeline_warmup_pairs)
+    if workers == 1:
+        return LiveAnalysis(cfg, emit, pipeline_layout, pipeline_warmup_pairs)
+    if pipeline_layout is not None:
+        from .hierarchy import HierarchicalAnalysis
+        if coalesce_completed:
+            raise ValueError('hierarchical PP requires complete lifecycle records')
+        return HierarchicalAnalysis(cfg, emit, workers, pipeline_layout, pipeline_warmup_pairs)
+    from .parallel import ParallelAnalysis
+    return ParallelAnalysis(cfg, emit, workers, coalesce_completed)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--node', type=address, action='append', required=True, help='one HOST:PORT per training node')
+    p.add_argument('--poll-s', type=float, default=.2)
+    p.add_argument('--timeout-s', type=float, default=2.)
+    p.add_argument('--decode-workers', type=lambda s: s if s=='auto' else int(s), default=1,
+                   help='auto with a layout, 1 for serial, N for communicator owners with a pipeline layout or rank decoders without one')
+    p.add_argument('--owner-profile', type=Path, help='native measured replay profile for auto')
+    p.add_argument('--analysis-cores', type=int, help='CPU ceiling, including coordinator')
+    p.add_argument('--record-owner-cuts', type=Path, help='private raw sample for offline calibration')
+    p.add_argument('--pipeline-layout', type=Path,
+                   help='registered communicator membership for native point-to-point pairing')
+    p.add_argument('--pipeline-warmup-pairs', type=int, default=0,
+                   help='exclude this many startup PP pairs per direction from alerts')
+    p.add_argument('--coalesce-completed', action='store_true',
+                   help='fold progress superseded by completion within a decoder batch')
+    add_decision_arguments(p)
+    p.add_argument('--tree-cross-host-phases', action='store_true',
+                   help='bound node clock offsets for phased Tree slowdown analysis')
+    args = p.parse_args()
+    if any(not math.isfinite(x) or x <= 0 for x in (args.poll_s, args.timeout_s)):
+        p.error('poll and timeout intervals must be positive')
+    if len({(e.host, e.port) for e in args.node}) != len(args.node):
+        p.error('node endpoints must be distinct')
+    if args.pipeline_layout is not None and args.coalesce_completed:
+        p.error('hierarchical PP requires complete lifecycle records')
+    if args.pipeline_warmup_pairs < 0 or (args.pipeline_warmup_pairs and args.pipeline_layout is None):
+        p.error('--pipeline-warmup-pairs requires --pipeline-layout and a nonnegative pair count')
+    if (args.decode_workers=='auto' or args.record_owner_cuts) and not args.pipeline_layout:
+        p.error('automatic planning and native capture require a pipeline layout')
+    if args.owner_profile and args.decode_workers!='auto':
+        p.error('--owner-profile requires --decode-workers auto')
+    if args.decode_workers != 'auto' and args.decode_workers < 1:
+        p.error('--decode-workers must be positive')
+    if args.coalesce_completed and args.decode_workers == 1:
+        p.error('--coalesce-completed requires multiple decode workers')
+    try:
+        asyncio.run(run(args, decision_config(p, args)))
+    except (ValueError, OSError) as exc:
+        emit({'category': 'coverage_gap', 'kind': 'undetermined', 'roots': [], 'reason': str(exc)})
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

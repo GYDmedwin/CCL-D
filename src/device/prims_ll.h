@@ -20,6 +20,11 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload, Metadata, Pi
   static constexpr int MaxRecv = Fan::MaxRecv > 1 ? Fan::MaxRecv : 1;
   static constexpr int MaxSend = Fan::MaxSend;
   static constexpr int Input=0, Output=1, Acc=2;
+#ifdef CCLD_FAULT_INJECTION
+  uint64_t ccldFaultCycles;
+  uint32_t ccldFaultKind;
+  bool ccldHangDone;
+#endif
   RedOp redOp;
   const int tid;
   const int nthreads;
@@ -110,11 +115,15 @@ private:
 #endif
     if (sendConnHeadPtr) {
       int spins = 0;
+      const bool track = tid == 0 && ncclShmem.ccldRingOut[group == 0 ? 0 : 1][true] != nullptr;
+      uint64_t waitSpins = 0;
       while (sendConnHeadCache + NCCL_STEPS < sendConnHead + 1) {
         __builtin_amdgcn_s_sleep(1);
         sendConnHeadCache = atomicAdd((unsigned long long *)sendConnHeadPtr, 0);
+        if (track && (++waitSpins & 1023) == 0) ccldRingWaitAdd(group, true, 1024, true);
         if (checkAbort(abort, 1, spins)) break;
       }
+      if (track && (waitSpins & 1023)) ccldRingWaitAdd(group, true, waitSpins & 1023, false);
       if (sendConnFifo) {
         int size = ((sendConnHead & NCCL_LL_CLEAN_MASK) == NCCL_LL_CLEAN_MASK) ? stepLines*sizeof(union ncclLLFifoLine) : nbytes;
         sendConnFifo[sendConnHead%NCCL_STEPS].size = size;
@@ -153,6 +162,8 @@ private:
     uint32_t data1, flag1, data2, flag2;
     (void)data1; (void)flag1; (void)data2; (void)flag2; // unused variable - compiler warning
     int spins = 0;
+    const bool track = tid == 0 && i == 0 && ncclShmem.ccldRingOut[group == 0 ? 0 : 1][false] != nullptr;
+    uint64_t waitSpins = 0;
 
 #if defined(ENABLE_NPKIT) && (defined(ENABLE_NPKIT_EVENT_PRIM_LL_DATA_PROCESS_ENTRY) && defined(ENABLE_NPKIT_EVENT_PRIM_LL_DATA_PROCESS_EXIT) || defined(ENABLE_NPKIT_PRIM_COLLECT_DATA_PROCESS_TIME))
     int npkitWaitRecvSpins = 0;
@@ -171,11 +182,14 @@ private:
       *((u64_gptr)i4.v) = __builtin_nontemporal_load((u64_gptr)src->v);
       *((u64_gptr)i4.v + 1) = __builtin_nontemporal_load((u64_gptr)src->v+1);
 #endif
+      if (track && ((i4.flag1 != flag) || (i4.flag2 != flag)) && (++waitSpins & 1023) == 0)
+        ccldRingWaitAdd(group, false, 1024, true);
 #if defined(ENABLE_NPKIT) && (defined(ENABLE_NPKIT_EVENT_PRIM_LL_DATA_PROCESS_ENTRY) && defined(ENABLE_NPKIT_EVENT_PRIM_LL_DATA_PROCESS_EXIT) || defined(ENABLE_NPKIT_PRIM_COLLECT_DATA_PROCESS_TIME))
       npkitWaitRecvSpins++;
 #endif
       if (checkAbort(abort, 1, spins)) break;
     } while ((i4.flag1 != flag) || (i4.flag2 != flag));
+    if (track && (waitSpins & 1023)) ccldRingWaitAdd(group, false, waitSpins & 1023, false);
     uint64_t val64 = (uint64_t)(i4.data1) + (((uint64_t)i4.data2) << 32);
 #else
     do {
@@ -431,6 +445,10 @@ private:
     // Always waitSend in case of cleanup
     nelem = nelem < 0 ? 0 : nelem;
     if (SEND) waitSend(divUp(nelem, EltPerLine)*sizeof(ncclLLFifoLine));
+#ifdef CCLD_FAULT_INJECTION
+    if (SEND) ccldInject(ccldFaultKind, ccldFaultCycles, tid, ccldHangDone);
+#endif
+    if (SEND && __builtin_expect(tid == 0, 0)) ccldCountShmem(group, true, false);
 
 #if defined(ENABLE_NPKIT) && defined(ENABLE_NPKIT_EVENT_PRIM_LL_DATA_PROCESS_ENTRY) && defined(ENABLE_NPKIT_EVENT_PRIM_LL_DATA_PROCESS_EXIT)
     if (tid == 0) {
@@ -532,6 +550,7 @@ private:
     if (RECV) {
       for (int i=0; i < MaxRecv; i++) incRecv(i);
       postRecv();
+      if (__builtin_expect(tid == 0, 0)) ccldCountShmem(group, false, true);
     }
     if (SEND) {
       // Yes, for some template arguments this code will be unreachable.  That's fine.
@@ -651,9 +670,20 @@ public:
       uint8_t connIndexRecv=0, uint8_t connIndexSend=0, struct ncclDevWorkColl* e = nullptr,
       bool ipcReg = false, bool netReg = false, int stepSize_ = 0
     ):
+#ifdef CCLD_FAULT_INJECTION
+    ccldFaultCycles(e ? e->ccldFaultCycles : 0),
+    ccldFaultKind(e ? e->ccldFaultKind : 0), ccldHangDone(false),
+#endif
     redOp(redOpArg),
     tid(tid), nthreads(nthreads), wid(tid%WARP_SIZE), group(group), threadsPerBlock(blockDim.x),
     stepLines(ncclShmem.comm.buffSizes[NCCL_PROTO_LL]/NCCL_STEPS/sizeof(ncclLLFifoLine)) {
+    if (tid == 0) {
+      const unsigned subgroup = group == 0 ? 0 : 1;
+      ncclShmem.ccldOut[subgroup] = ccldOutput(e, tid, group);
+      auto* ringWait = ccldWaitOutput(e, group);
+      ncclShmem.ccldRingOut[subgroup][false] = ringWait;
+      ncclShmem.ccldRingOut[subgroup][true] = ringWait;
+    }
     auto *channel = &ncclShmem.channel;
     barriers = &ncclShmem.groups[group].barrier;
     // If we are going to support oneshot collNet + LL, then we would need to add connector index here
@@ -681,6 +711,10 @@ public:
   }
 
   __device__ ~Primitives() {
+    if (__builtin_expect(tid == 0 && ncclShmem.ccldRingOut[group == 0 ? 0 : 1][false], 0)) {
+      ccldRingWaitAdd(group, false, 0, true);
+      ccldRingWaitAdd(group, true, 0, true);
+    }
     // Save steps for the next operation
     if (tid >= nthreads-WARP_SIZE && wid < fan.nrecv())
       recvConn->step = recvConnHead;

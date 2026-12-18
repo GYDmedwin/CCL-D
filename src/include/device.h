@@ -293,6 +293,8 @@ struct ncclChannelPeer {
 };
 
 struct ncclDevComm;
+struct CcldFrame;
+struct CcldWaitChannel;
 
 #pragma pack(push)  /* push current alignment to stack */
 #pragma pack(8)     /* set alignment to 8 bytes boundary */
@@ -382,6 +384,16 @@ struct alignas(16) ncclDevWorkColl {
   };
   uint64_t redOpArg;
   uint64_t opCount;
+  // Stable device aliases of this work's slot in a mapped frame segment.
+  struct CcldChannel* ccldChannels;
+  struct CcldWaitChannel* ccldWaitChannels;
+  uint8_t ccldGroups;
+  uint8_t ccldWaitMode;
+  uint8_t ccldCountMode;
+#ifdef CCLD_FAULT_INJECTION
+  uint64_t ccldFaultCycles;
+  uint32_t ccldFaultKind;
+#endif
 };
 
 
@@ -439,7 +451,9 @@ constexpr size_t ncclDevWorkSize(enum ncclDevWorkType type) {
 }
 
 #define NCCL_MAX_DEV_WORK_BATCH_BYTES 128
-#define NCCL_MAX_DEV_WORK_BATCH_COLLS (NCCL_MAX_DEV_WORK_BATCH_BYTES/sizeof(ncclDevWorkColl))
+// The scheduler always allows the first work item in a batch, even when
+// telemetry takes its size above the packing budget. Keep P2P packing unchanged.
+#define NCCL_MAX_DEV_WORK_BATCH_COLLS ((sizeof(ncclDevWorkColl) > NCCL_MAX_DEV_WORK_BATCH_BYTES) ? 1u : (NCCL_MAX_DEV_WORK_BATCH_BYTES/sizeof(ncclDevWorkColl)))
 #define NCCL_MAX_DEV_WORK_P2P_PER_BATCH 2
 #define NCCL_MAX_DEV_WORK_P2P_ELEMENTS 2
 struct alignas(16) ncclDevWorkBatch {

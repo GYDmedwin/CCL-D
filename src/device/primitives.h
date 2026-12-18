@@ -14,6 +14,69 @@
 #include "rccl_ptr.h"
 #include "common_kernel.h"
 #include "common.h"
+#include "ccld.h"
+
+__device__ __forceinline__ CcldChannel* ccldOutput(ncclDevWorkColl* work, int tid, int group) {
+  if (tid != 0 || work == nullptr || work->ccldChannels == nullptr) return nullptr;
+  unsigned g = group == 0 ? 0 : 1;
+  if (g >= work->ccldGroups) return nullptr;
+  return work->ccldChannels + ncclShmem.channelId * work->ccldGroups + g;
+}
+
+__device__ __forceinline__ void ccldCountShmem(int group, bool send, bool recv) {
+  const unsigned g = group == 0 ? 0 : 1;
+  CcldChannel* out = ncclShmem.ccldOut[g];
+  if (!out) return;
+  CcldChannel& local = ncclShmem.ccldCounts[g];
+  if (send) __hip_atomic_store(&out->send, ++local.send, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  if (recv) __hip_atomic_store(&out->recv, ++local.recv, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__device__ __forceinline__ CcldWaitChannel* ccldWaitOutput(ncclDevWorkColl* work, int group) {
+  if (!work || work->ccldWaitMode != CCLD_RING_WAIT_MODE ||
+      !work->ccldWaitChannels || group != 0) return nullptr;
+  return work->ccldWaitChannels + ncclShmem.channelId;
+}
+
+__device__ __forceinline__ CcldWaitChannel* ccldTreeWaitOutput(ncclDevWorkColl* work, unsigned peerSlot) {
+  if (!work || work->ccldWaitMode != CCLD_TREE_WAIT_MODE ||
+      !work->ccldWaitChannels || peerSlot >= CCLD_TREE_PEERS) return nullptr;
+  auto* channels = reinterpret_cast<CcldTreeWaitChannel*>(work->ccldWaitChannels);
+  return &channels[ncclShmem.channelId].peers[peerSlot];
+}
+
+__device__ __forceinline__ void ccldWaitAdd(CcldWaitChannel* out, CcldWaitChannel& local,
+                                           bool credit, uint64_t delta, bool flush) {
+  uint64_t& count = credit ? local.credit : local.data;
+  count += delta;
+  if (flush && out && count) {
+    __hip_atomic_store(credit ? &out->credit : &out->data, count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+}
+
+__device__ __forceinline__ void ccldRingWaitAdd(int group, bool credit, uint64_t delta, bool flush) {
+  const unsigned g = group == 0 ? 0 : 1;
+  ccldWaitAdd(ncclShmem.ccldRingOut[g][credit], ncclShmem.ccldWaitCounts[g], credit, delta, flush);
+}
+
+__device__ __forceinline__ void ccldTreeWaitAdd(unsigned peerSlot, bool credit, uint64_t delta, bool flush) {
+  ccldWaitAdd(ncclShmem.ccldTreePeerOut[peerSlot][credit], ncclShmem.ccldTreeWaitCounts[peerSlot],
+             credit, delta, flush);
+}
+
+#ifdef CCLD_FAULT_INJECTION
+// NV CCL-D H3/S2 experiment: bounded, abort-aware device delay. H3 executes
+// once per primitive subgroup; S2 executes for each send operation.
+__device__ __forceinline__ void ccldInject(uint32_t kind, uint64_t cycles, int tid, bool& hangDone) {
+  if (tid != 0 || kind == 0 || cycles == 0) return;
+  if (kind == 1 && hangDone) return;
+  if (kind == 1) hangDone = true;
+  const unsigned long long started = clock64();
+  while (clock64() - started < cycles) {
+    if (*ncclShmem.comm.abortFlag) break;
+  }
+}
+#endif
 
 #define NCCL_SPINS_BEFORE_CHECK_ABORT 10000
 #define barrier_generic(__THREAD_FENCE, NWORKERS, BARRIER_NEXT, BARRIERS_PTR) do { \
