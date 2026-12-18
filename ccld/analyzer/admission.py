@@ -187,6 +187,27 @@ class IdleEntry:
         self.values = deque(maxlen=31)
         self.anchors = deque(maxlen=3)
 
+    def observe_local(self, current, states, hosts, previous, source, cfg):
+        """Learn a service envelope only after the whole local queue drained."""
+        if previous is None or previous.keys() != states.keys():
+            return None
+        starts = [start for start, _, _ in current[1].values()]
+        preceding = [end for _, end in previous.values()]
+        if any(type(end) is not int for end in preceding) or max(preceding) > min(starts):
+            return None
+        longest = max(row['duration_ns'] for row in states.values()) / 1e6
+        reference = median(self.values) if len(self.values) >= 5 else None
+        if reference is None or longest <= reference * (1 + cfg.slow_threshold):
+            self.values.append(longest)
+            return None
+        # All members must have time to complete after the last admission.
+        # A long independent communication tail cannot establish pure S1.
+        tail = max(row['mono_ns'] for row in states.values()) - max(starts)
+        if source != 'dynamic' or tail > reference * (1 + cfg.slow_threshold) * 1e6:
+            return None
+        cohort = fresh_cohort(states, hosts, previous, reference, cfg)
+        return (reference, cohort) if cohort is not None else None
+
     def observe(self, now, states, hosts, base, source, cfg):
         op = now[0]
         prev, self.previous = self.previous, now

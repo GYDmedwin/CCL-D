@@ -883,6 +883,24 @@ class SlowWindows:
         # Keep a short, same-signature history per communicator. Capture a
         # winner's own prefix so future completions cannot leak into a decision.
         idle, anchors = None, ()
+        previous = prev_entry[1] if prev_entry and prev_entry[0] == op - 1 else None
+        local_idle = (previous is not None and self.cfg.rolling_baseline and key
+                      and key[0] == 'allreduce' and key[1] > 0 and key[3] in ('ring', 'tree')
+                      and len(states) == world and rank_hosts
+                      and len(set(rank_hosts.values())) == 1
+                      and type(states[0].get('start_mono_ns')) is int
+                      and type(previous[0][1]) is int
+                      and previous[0][1] <= states[0]['start_mono_ns'])
+        if local_idle and all(operation_profile(e) == key for e in states.values()):
+            reference = release_anchor(op, states, rank_hosts)
+            if reference is not None:
+                if profile.idle is None:
+                    profile.idle = IdleEntry()
+                entry = profile.idle.observe_local(reference, states, rank_hosts, previous, source, self.cfg)
+                if entry is not None:
+                    idle_base, evidence = entry
+                    self.emit_admission(profile, key, op, states, idle_base, evidence, drained=True)
+                    return
         if (key and key[0] == 'allreduce' and key[1] > 0 and key[3] == 'ring'
                 and world > 2 and len(states) == world and rank_hosts
                 and len(set(rank_hosts.values())) > 1
@@ -898,7 +916,6 @@ class SlowWindows:
                         profile.anchors.append(reference)
                     else:
                         anchors = tuple(profile.anchors)
-        previous = prev_entry[1] if prev_entry and prev_entry[0] == op - 1 else None
         if (source == 'dynamic' and key and key[0] == 'allreduce' and key[3] in ('ring', 'tree')
                 and world > 2 and len(states) == world and previous and rank_hosts
                 and max(event['duration_ns'] for event in states.values()) > base * (1 + self.cfg.slow_threshold) * 1e6):
@@ -990,7 +1007,7 @@ class SlowWindows:
                 profile.winners[label] = (score, op, states, members, channel, group_base,
                                           source, bounds, admission, adjacent, vote, pair, rank_hosts, anchors, verified, predecessor)
 
-    def emit_admission(self, profile, key, op, states, base, evidence):
+    def emit_admission(self, profile, key, op, states, base, evidence, *, drained=False):
         started = time.perf_counter_ns()
         ranks, gap_ms = evidence
         if profile.entry_votes is None:
@@ -1005,6 +1022,8 @@ class SlowWindows:
                     method=f'{key[3]}_late_entry_set', supporting_ops=list(support.operations),
                     evidence_scope='collective_admission', entry_check='verified_local_entry',
                     entry_gap_ms=gap_ms, operation_profile=dict(zip(PROFILE_FIELDS, key)))
+        if drained:
+            item['baseline_queue'] = 'drained'
         # Retain the existing explanation fields for users comparing S1 records.
         if key[3] == 'ring':
             item.update(rate_metric=self.cfg.rate_metric,
