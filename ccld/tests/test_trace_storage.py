@@ -72,7 +72,8 @@ class ArchiveTests(unittest.TestCase):
             self.assertEqual(
                 [row["event"] for row in captured], ["comm_init", "entered", "complete", "comm_end"]
             )
-            self.assertEqual(captured[2]["trace_detail"], "summary")
+            self.assertEqual(read(node.trace.root), rows)
+            self.assertEqual(captured[2]["channels"][0]["recv_count"], 111)
 
         asyncio.run(exercise())
 
@@ -120,13 +121,12 @@ class ArchiveTests(unittest.TestCase):
         rows = [event(2, 1), event(2, 2), event(4, 2), event(4, 1)]
         folder = self.write(rows, "compact", "none")
         (path,) = store.sources(folder)
-        self.assertEqual(path.stat().st_size, store.FILE.size + 2 * store.BLOCK.size + 128)
-        data = read(folder)
+        self.assertEqual(read(folder), rows)
+        data = list(store.events([path]))
         self.assertEqual([r["op_count"] for r in data], [1, 2, 2, 1])
         self.assertEqual(data[2]["duration_ns"], 2001)
         self.assertEqual(data[2]["reduction_op"], "sum")
-        self.assertEqual(data[2]["channels"], [])
-        self.assertEqual(data[2]["trace_detail"], "summary")
+        self.assertEqual(data[2]["channels"][0]["recv_count"], 111)
         decoded = self.root / "output.jsonl"
         self.assertEqual(decode_file(path, decoded), 4)
         self.assertEqual([json.loads(line) for line in decoded.read_text().splitlines()], data)

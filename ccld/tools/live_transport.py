@@ -244,13 +244,16 @@ def process_exited(process):
         return False
 
 
-def rank_stream_lost_record(identity, op_count, exited):
+def rank_stream_lost_record(identity, op_count, exited, host=b"", *, partial=False):
     record = Event()
     record.magic, record.version, record.type = 0x444c4343, 1, RANK_STREAM_LOST
     record.hash, record.rank, record.nranks = identity
     record.seq = op_count
     record.nowNs = time.monotonic_ns()
     record.reserved = int(exited)
+    record.host = host
+    if partial:
+        record.reason = b'truncated_rank_record'
     return bytes(record)
 
 
@@ -329,7 +332,8 @@ async def receive_rank(reader, writer, buffer):
                     # The same live process has already registered this rank on a replacement stream.
                     continue
                 print(f"CCLD_STREAM_LOST {identity} {last_op} {exited}", flush=True)
-                buffer.append(rank_stream_lost_record(identity, last_op, exited))
+                buffer.append(rank_stream_lost_record(
+                    identity, last_op, exited, buffer.hostname, partial=bool(remainder)))
         elif not seen or remainder:
             buffer.failed += 1
     except (OSError, ValueError, asyncio.IncompleteReadError):

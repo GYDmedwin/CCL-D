@@ -1,6 +1,7 @@
 """Optional archival sink for the node agent. No changes to the trainer ABI."""
 
 import argparse
+from itertools import zip_longest
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import sys
 from threading import Thread
 import time
 
-from .trace_storage import Event, Settings, TraceWriter, read_items
+from .trace_storage import Event, Settings, TraceWriter, read_items, sources
 
 
 def notify(reason, path=None):
@@ -163,6 +164,25 @@ class TraceSink:
                 return
 
 
+def verify_archive(source, target):
+    """Compare one sealed process stream in order, using bounded memory."""
+    paths = sources(target)
+    if any(path.suffix != ".ccldt" for path in paths):
+        raise ValueError("expected a .ccldt archive")
+    archived = (item for path in paths for item in read_items(path))
+    count = 0
+    for count, (raw, item) in enumerate(zip_longest(read_items(source), archived), 1):
+        if raw is None or item is None:
+            raise ValueError(f"record count mismatch at record {count}")
+        if not isinstance(raw, bytes) or not isinstance(item, bytes):
+            raise ValueError(f"legacy summary at record {count} cannot be verified as lossless")
+        if raw != item:
+            raise ValueError(f"byte mismatch at record {count}")
+    if not count:
+        raise ValueError("empty trace")
+    return count
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(required=True, dest="action")
@@ -171,7 +191,17 @@ def main():
     pack = sub.add_parser("pack", help="convert one process stream after training")
     pack.add_argument("source", type=Path)
     pack.add_argument("target", type=Path)
+    verify = sub.add_parser("verify", help="compare one original stream with its sealed archive")
+    verify.add_argument("source", type=Path)
+    verify.add_argument("target", type=Path)
     args = parser.parse_args()
+    if args.action == "verify":
+        try:
+            count = verify_archive(args.source, args.target)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(f"CCLD_TRACE_VERIFIED records={count}")
+        return 0
     if args.action == "run":
         command = args.command
         if command[:1] == ["--"]:

@@ -16,6 +16,7 @@ COMMON = tuple(
     for folder, modules in (
         ("analyzer", (
             "ccld_analyze", "results", "live", "parallel", "cross_domain", "admission",
+            "hang_evidence",
             "ring_wait", "tree_wait", "tree_hang", "tree_s1_vote", "clock_bounds",
             "wait_history", "elastic", "capacity", "calibrate", "admission_order", "dense_batch",
             "online_ring_wait", "hierarchy", "call_boundary", "stream_chain", "owner_pool", "rank_evidence",
@@ -33,6 +34,7 @@ COMMON = tuple(
             "test_rank_results", "test_early_recovery", "test_stream_chain", "test_wait_lifetime", "test_dense_parity", "test_broadcast_sequence", "test_dense_pipeline",
             "test_native_pipeline", "test_pipeline_evidence", "test_hierarchy", "test_adaptive",
             "test_joint", "test_joint_live", "test_pair_wait", "test_dp_phase", "test_dp_prefix", "test_dp_proof", "test_adaptive_wait", "test_frame_production", "test_slow_settings",
+            "test_lossless_archive", "test_rank_diagnosis_evidence",
         )),
     )
     for module in modules

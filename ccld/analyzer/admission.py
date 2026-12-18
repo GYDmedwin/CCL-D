@@ -187,6 +187,27 @@ class IdleEntry:
         self.values = deque(maxlen=31)
         self.anchors = deque(maxlen=3)
 
+    def observe_local(self, current, states, hosts, previous, source, cfg):
+        """Learn a service envelope only after the whole local queue drained."""
+        if previous is None or previous.keys() != states.keys():
+            return None
+        starts = [start for start, _, _ in current[1].values()]
+        preceding = [end for _, end in previous.values()]
+        if any(type(end) is not int for end in preceding) or max(preceding) > min(starts):
+            return None
+        longest = max(row['duration_ns'] for row in states.values()) / 1e6
+        reference = median(self.values) if len(self.values) >= 5 else None
+        if reference is None or longest <= reference * (1 + cfg.slow_threshold):
+            self.values.append(longest)
+            return None
+        # All members must have time to complete after the last admission.
+        # A long independent communication tail cannot establish pure S1.
+        tail = max(row['mono_ns'] for row in states.values()) - max(starts)
+        if source != 'dynamic' or tail > reference * (1 + cfg.slow_threshold) * 1e6:
+            return None
+        cohort = fresh_cohort(states, hosts, previous, reference, cfg)
+        return (reference, cohort) if cohort is not None else None
+
     def observe(self, now, states, hosts, base, source, cfg):
         op = now[0]
         prev, self.previous = self.previous, now
@@ -219,3 +240,59 @@ class IdleEntry:
         if gap is not None:
             return ref, short, gap, anchors
         return None
+
+
+def fresh_cohort(states, hosts, previous, base, cfg):
+    """Verify a late cohort and bound the portion after its preceding calls."""
+    if not previous or previous.keys() != states.keys() or base <= 0:
+        return None
+    durations = {rank: event['duration_ns'] / 1e6 for rank, event in states.items()}
+    shortest, longest = min(durations.values()), max(durations.values())
+    if longest <= base * (1 + cfg.slow_threshold) or longest - shortest <= cfg.beta * (longest - base):
+        return None
+    ranks, status, _ = late_entry_set(states, durations, hosts, base, cfg.slow_threshold)
+    if status != 'verified_local_entry':
+        return None
+
+    entrants = set(ranks)
+    waiting_start = {}
+    for rank, event in states.items():
+        if rank not in entrants:
+            host = hosts[rank]
+            waiting_start[host] = max(waiting_start.get(host, 0), event['start_mono_ns'])
+    gaps = []
+    for rank in ranks:
+        prior_start, prior_end = previous[rank]
+        if type(prior_start) is not int or type(prior_end) is not int or not 0 <= prior_start <= prior_end:
+            return None
+        # Both timestamps are in the entrant's clock domain. Prior completion
+        # clips any inherited waiting, including when it overlapped this call.
+        ready = max(prior_end, waiting_start[hosts[rank]])
+        gaps.append(states[rank]['start_mono_ns'] - ready)
+    gap_ms = min(gaps) / 1e6
+    return (tuple(ranks), gap_ms) if gap_ms > base * cfg.slow_threshold else None
+
+
+class AdmissionSupport:
+    """Count independently witnessed late admissions in a live baseline horizon."""
+    def __init__(self):
+        self.last = None
+        self.count = 0
+        self.operations = deque(maxlen=16)
+
+    def observe(self, ranks, op, when, horizon_ns):
+        if self.last:
+            prior_ranks, prior_op, prior_time = self.last
+            if ranks != prior_ranks or op <= prior_op or not 0 < when - prior_time <= horizon_ns:
+                self.count = 0
+                self.operations.clear()
+        self.last = ranks, op, when
+        self.operations.append(op)
+        self.count += 1
+        return self.count
+
+
+def vote_horizon_ns(cfg):
+    # Winners in adjacent windows can be almost two windows apart.
+    # A timeout shorter than that must not make confirmation impossible.
+    return min(cfg.baseline_s, max(2 * cfg.window_s, cfg.hang_s)) * 1e9

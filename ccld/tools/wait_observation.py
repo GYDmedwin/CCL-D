@@ -41,7 +41,7 @@ def wait_socket(rank_socket):
 def peer_process(writer):
     """Identify the live local process owning a connection on Linux."""
     try:
-        peer = writer.get_extra_info('socket')
+        peer = writer if isinstance(writer, socket.socket) else writer.get_extra_info('socket')
         pid, uid, _ = struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         if pid <= 0 or uid != os.getuid():
             return None

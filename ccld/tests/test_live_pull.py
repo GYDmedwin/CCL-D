@@ -55,19 +55,26 @@ class RankStreamLossTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_known_exit_is_scoped_and_propagates_with_last_operation(self):
         buffer = NodeBuffer(16)
+        buffer.hostname = b'test-trainer'
         stream = asyncio.StreamReader()
         stream.feed_data(event(1, 1, 0, 0) + event(2, 1, 4, 100))
         stream.feed_eof()
         writer = Mock(wait_closed=AsyncMock())
         with patch('ccld.tools.live_transport.peer_process', return_value=(42, '100')), \
-                patch('ccld.tools.live_transport.process_exited', return_value=True):
+                patch('ccld.tools.live_transport.process_exited', return_value=True), \
+                patch('ccld.tools.live_transport.time.monotonic_ns', return_value=1_000_000_000):
             await receive_rank(stream, writer, buffer)
         self.assertEqual((buffer.failed, buffer.end), (0, 3))
 
         results = []
         analysis, decoder = LiveAnalysis(Config(baseline_ms=1.), results.append), WaitDecoder()
-        analysis.add(decoder.consume(event(1, 0, 0, 0)))
-        for raw in buffer.records[:buffer.end]:
+        analysis.add(dict(decoder.consume(event(1, 0, 0, 0)), host='test-trainer'))
+        init, *later = buffer.records[:buffer.end]
+        analysis.add(dict(decoder.consume(init), host='test-trainer'))
+        for op in range(1, 4):
+            for rank in range(2):
+                analysis.add(decoder.consume(event(4, rank, op, op * 20, 10)))
+        for raw in later:
             analysis.add(decoder.consume(raw))
         with patch('ccld.analyzer.live.time.monotonic_ns', return_value=1_000_000_000):
             analysis.evaluate()

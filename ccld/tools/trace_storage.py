@@ -6,11 +6,12 @@ from pathlib import Path
 import shutil
 import struct
 import zlib
+import warnings
 
 if __package__:
-    from .decode_ccld_binary import Event, RECORD_BYTES, BUILTIN_REDUCTION, REDUCTIONS
+    from .decode_ccld_binary import Event, RECORD_BYTES, REDUCTIONS
 else:
-    from decode_ccld_binary import Event, RECORD_BYTES, BUILTIN_REDUCTION, REDUCTIONS
+    from decode_ccld_binary import Event, RECORD_BYTES, REDUCTIONS
 
 try:
     import zstandard as zstd
@@ -43,8 +44,8 @@ DTYPES = tuple(
 )
 ALGOS = (b"Ring", b"Tree")
 PROTOS = (b"Simple", b"LL", b"LL128")
-# Keep the exact positions of admission and completion even for interleaved work.
-# The completion references its entry index in this block. Times are nanoseconds.
+# Legacy compact E/D records are read only. New archives use the existing
+# R tag for every event so previous readers can decode them losslessly.
 ENTER = struct.Struct("<B5QII3B")
 DONE = struct.Struct("<BIIBBB")
 assert ENTER.size + DONE.size == 64
@@ -57,7 +58,7 @@ class Settings:
     mode: str = "ring"
     ring_mb: int = 64
     codec: str = "auto"
-    slow_ms: int = 160
+    slow_ms: int = 160  # accepted for compatibility, never filters records
     timeout_ms: int = 10_000
 
     def __post_init__(self):
@@ -86,79 +87,18 @@ class Settings:
         return ("zstd" if zstd else "zlib") if self.codec == "auto" else self.codec
 
 
-def pair(start, end, index, limit):
-    duration = end.nowNs - end.startNs
-    if (
-        start.rank >= start.nranks
-        or not start.nowNs
-        or start.nowNs != end.startNs
-        or not 0 <= duration < min(limit, 1 << 32)
-        or start.version != 1
-        or end.version != 1
-        or end.reason
-        or not end.windowNs
-        or not 1 <= end.nChannels <= 32
-        or (start.mode | end.mode) & (1 << 29)
-    ):
-        return
-
-    def identity(e):
-        return (
-            e.nranks,
-            e.count,
-            e.bytes,
-            e.op,
-            e.datatype,
-            e.frameGroups if e.mode & BUILTIN_REDUCTION else 0,
-        )
-
-    if identity(start) != identity(end):
-        return
-    red = identity(end)[-1]
-    if red > len(REDUCTIONS) or ((start.mode | end.mode) & BUILTIN_REDUCTION and not red):
-        return
-    try:
-        return (
-            ENTER.pack(
-                69,
-                start.hash,
-                start.seq,
-                start.nowNs,
-                end.count,
-                end.bytes,
-                start.rank,
-                start.nranks,
-                OPS.index(end.op),
-                DTYPES.index(end.datatype),
-                red,
-            ),
-            DONE.pack(
-                68, index, duration, ALGOS.index(end.algorithm), PROTOS.index(end.protocol), end.nChannels
-            ),
-        )
-    except ValueError:
-        return  # unknown labels keep their complete payload
+def _raw_block(records):
+    # Preserve the full ABI, including wait companions, unknown fields and
+    # fragment boundaries. A short completion may belong to the late rank.
+    return RAW + RAW.join(records)
 
 
 def compact(rows, limit):
-    # Fail open to full evidence for every incomplete or nontrivial operation.
-    entries, excluded, result = {}, set(), []
-    for i, (raw, protected) in enumerate(rows):
-        e = Event.from_buffer_copy(raw)
-        key = e.hash, e.rank, e.seq
-        result.append(RAW + raw)
-        if protected or e.type in (3, 6, 7, 10) or e.version != 1:
-            excluded.add(key)
-        if e.type == 2:
-            if key in entries:
-                excluded.add(key)
-            entries[key] = i, e
-        elif e.type == 4 and key in entries and key not in excluded:
-            j, entry = entries.pop(key)
-            encoded = pair(entry, e, j, limit)
-            if encoded:
-                result[j], result[i] = encoded
-    return b"".join(result)
+    """Compatibility entry point for batch converters using (event, protected)."""
+    records = [raw for raw, _ in rows]
+    if any(len(raw) != RECORD_BYTES or raw[:4] != b"CCLD" for raw in records):
+        raise ValueError("expected native CCL-D events")
+    return _raw_block(records) if records else b""
 
 
 def expand(data):
@@ -237,7 +177,6 @@ class TraceWriter:
         self.quarter = self.settings.ring_mb * (1 << 18)
         self.seq = 0
         self.pending = []
-        self.protect_until = -1
         self._open()
 
     def _open(self):
@@ -263,30 +202,12 @@ class TraceWriter:
     def append(self, raw):
         if len(raw) != RECORD_BYTES or raw[:4] != b"CCLD":
             raise ValueError("expected one native CCL-D event")
-        if self.settings.mode == "compact":
-            ts = struct.unpack_from("<Q", raw, 32)[0]
-            self.pending.append((raw, ts <= self.protect_until))
-            # Delay decisions by one half-block for evidence arriving after completion.
-            if len(self.pending) == 1024:
-                self._compact(512)
-        elif self.ring:
-            self.pending.append(raw)
-            if len(self.pending) >= 64:
-                self.flush()
-        else:
-            self.pending.append(raw)
-            if len(self.pending) >= 512:
-                self.flush()
-
-    def _compact(self, count):
-        self._write(compact(self.pending[:count], self.settings.slow_ms * 1_000_000))
-        del self.pending[:count]
+        self.pending.append(raw)
+        if len(self.pending) >= (64 if self.ring else 512):
+            self.flush()
 
     def flush(self):
-        if self.settings.mode == "compact":
-            if self.pending:
-                self._compact(len(self.pending))
-        elif self.ring:
+        if self.ring:
             while self.pending:
                 space = (self.quarter - self.file.tell() - 2 * BLOCK.size) // RECORD_BYTES
                 if space < 1:
@@ -299,7 +220,8 @@ class TraceWriter:
                 self._write(b"".join(self.pending[:space]))
                 del self.pending[:space]
         elif self.pending:
-            self._write(b"".join(self.pending))
+            self._write(_raw_block(self.pending) if self.settings.mode == "compact"
+                        else b"".join(self.pending))
             self.pending.clear()
         self.file.flush()
 
@@ -320,8 +242,7 @@ class TraceWriter:
                     except OSError:
                         shutil.copyfile(f, dest)
         elif self.settings.mode == "compact":
-            self.pending = [(raw, True) for raw, _ in self.pending]
-            self.protect_until = max(self.protect_until, now_ns + 250_000_000)
+            # No preservation window is necessary. Make pending data visible.
             self.flush()
 
     def close(self):
@@ -372,6 +293,7 @@ def read_items(path):
         _, mode, generation = FILE.unpack(header)
         if mode >= len(MODES) or (mode != 0 and generation):
             raise ValueError("invalid trace header")
+        warned = False
         while True:
             block = stream.read(BLOCK.size)
             if block == EOF:
@@ -391,7 +313,15 @@ def read_items(path):
                 if len(data) != size or zlib.crc32(data) != crc:
                     raise ValueError("trace size or checksum mismatch")
                 if mode == 1:
-                    yield from expand(data)
+                    for item in expand(data):
+                        if not warned and isinstance(item, dict):
+                            warnings.warn(
+                                "Legacy Compact summary: channel details were omitted. "
+                                "Repack the original .ccldbin for complete diagnostics.",
+                                RuntimeWarning, stacklevel=2,
+                            )
+                            warned = True
+                        yield item
                 else:
                     if size % RECORD_BYTES:
                         raise ValueError("misaligned native block")

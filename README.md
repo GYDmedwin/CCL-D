@@ -371,7 +371,7 @@ local file indices. Use the communicator mapping to resolve a world rank.
 | `CCLD_TRACE_STORAGE_MODE` | What survives | Disk budget |
 | --- | --- | --- |
 | `ring` (default when tracing) | Native records in four rotating segments, plus separate frozen snapshots | At most `CCLD_TRACE_RING_MB` MiB per active trainer, default 64. Snapshots require additional space. |
-| `compact` | A 52-byte admission and a 12-byte completion for eligible short operations, preserving order and nanosecond times. PP, waits, snapshots, losses, unsupported formats, unmatched and slow work retain the native payload. | Grows with training length. Compressed by default. |
+| `compact` | Every native record, including channel counters and wait observations, with lossless block compression | Grows with training length. Compressed by default. |
 | `full` | Every 2,088-byte native record in order, including all channel counters | Grows with training length. Compressed by default. |
 
 Use the node socket in the training instructions below. **Unset
@@ -389,7 +389,6 @@ export CCLD_TRACE_DIR="$RUN/traces/node-${NODE_INDEX:?}"
 export CCLD_TRACE_STORAGE_MODE=ring
 export CCLD_TRACE_RING_MB=64
 export CCLD_TRACE_TIMEOUT_MS=10000
-export CCLD_TRACE_SLOW_MS=160
 export CCLD_TRACE_COMPRESSION=auto
 
 # On the launch host, wrap the actual launcher command
@@ -407,15 +406,13 @@ agent cannot seal a snapshot. Only consume a snapshot with a `SEALED` marker.
 Choose a snapshot retention policy for the deployment. A full archive requires
 no extra snapshot copy.
 
-The compact writer examines bounded batches. It retains the pending records
-(up to 1,024 per process) and 250 ms of subsequent raw events on a trigger.
-A pair that crosses a batch boundary stays raw. Already summarized events
-have `trace_detail=summary` and no channel samples. Use `full` for arbitrary
-retrospective channel queries. The duration threshold controls eligibility,
-independently of timeout detection. For compact and full, `auto` uses the
-Python `zstandard` package when available and otherwise uses zlib. Select
-`zstd`, `zlib` or `none` explicitly for a fixed profile. Reading zstd blocks
-requires a compatible zstandard package. Each block carries a size and CRC.
+Both `compact` and `full` preserve native events in order. The reader still
+accepts older compact archives and flags records marked `trace_detail=summary`
+when channel samples are unavailable. `CCLD_TRACE_SLOW_MS` is accepted for
+compatibility. For compact and full, `auto` uses the Python `zstandard`
+package when available and otherwise uses zlib. Select `zstd`, `zlib` or
+`none` explicitly for a fixed profile. Reading zstd blocks requires a
+compatible zstandard package. Each block carries a size and CRC.
 The bounded writer queue applies backpressure if storage cannot keep up.
 
 ### Read local and global ranks
