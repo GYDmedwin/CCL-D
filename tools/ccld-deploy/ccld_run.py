@@ -207,6 +207,9 @@ def main():
     if online and a.full_trace:
         p.error("--full-trace is for offline mode only")
     if not online and not a.full_trace:
+        for name in ("CCLD_OFFLINE_KEEP_SECONDS", "CCLD_OFFLINE_KEEP_OPS", "CCLD_OFFLINE_MAX_MIB"):
+            if os.environ.get("NCCL_" + name):
+                say(f"WARNING: NCCL_{name} is ignored. Use {name} for rolling retention.")
         # Choose bounded storage by default. A time limit on its own selects time-only retention.
         if not any(k in os.environ for k in ("CCLD_OFFLINE_KEEP_OPS", "CCLD_OFFLINE_KEEP_SECONDS")):
             os.environ["CCLD_OFFLINE_KEEP_OPS"] = "4096"
