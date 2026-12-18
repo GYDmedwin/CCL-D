@@ -439,3 +439,43 @@ python3 "$KIT/ccld_run.py" online --nodes "$N" --index "$I" --run "$CCLD_RUN" \
 - **S2 / S3**。跨机 Ring 的一条补充路径要求全组耗时显著变长，并在至少三个不同分析窗口看到一致的等待方向。用户配置的确认次数更高时采用更高值。若另一个成员还反复出现独立的入场延迟，会分开输出计算侧和通信侧的编号。通信侧可能受设备流前置工作影响，不能凭此认定网卡损坏。
 - **核对结果**。先看 `finished.json` 和覆盖状态，再按 `comm_hash`、`op_count` 核对同一次操作。仅在 `rank_mapping_status=verified` 时使用 `global_roots`。完整结果中的 `supporting_ops` 最多列出最近 16 个支持判断的操作号。持续告警每个窗口至多选一个代表操作。另有 `group=ring-operation` 的单次证据记录，分别核验入场、进度和两侧邻居的等待。同一窗口可以保留多次有足够证据的操作。这类记录的 `kind=detected`，用候选字段给出全局编号，不增加持续告警的票数。快照不足时可能没有单次证据记录。
 - **Hang**。多人缺席后只剩一人时，要等后入场的成员也观测到完整的超时等待，才把剩余成员报告为 H1。带轮询信息或已有心跳的成员若有同机等待者，在线及常驻滚动分析会核对缺席者的心跳。心跳要覆盖同机等待者的超时点且仍未进入这次操作，才报告暂定 H1。等待证据期间输出候选，可能多等一个心跳周期及传输时间。心跳中断时可能一直停留在候选状态，明确的进程退出由独立路径处理。无同机见证者或不带轮询信息和心跳的旧记录沿用暂定语义。部分成员先完成不足以判为 H2，还要核对调用参数。常驻分析器已报出的 Hang 恢复后会保留恢复记录，同一次操作不再计入慢故障的重复确认。
+
+## 12  无损 Compact 归档与核验
+
+日常长训使用 offline 或 offline --watch。需要长期保留完整原始证据时，可将已经写完的 .ccldbin 压缩成 .ccldt，再逐文件核验。
+
+### 1   先看文件名，选择对应操作
+
+- recent.sqlite 是滚动窗口。写入时只去掉定长记录尾部的零字节，保存长度后压缩，读回补零。保留范围内的 Ring 和 Tree 通道字段不受影响。时间、次数和节点预算仍会淘汰旧记录。按第 5 或第 10 节直接分析，勿交给 pack。
+- .ccldbin 是原始记录。offline --full-trace 和 online --save-bin 可生成这种文件。转存前先确认写入结束。压缩归档会持续占用磁盘，长期运行请优先使用滚动窗口。
+- .ccldt 是独立归档。新版 Compact 逐块压缩完整记录，保留每个通道的编号、树父节点、原有计数和方向等待等已采集证据。CCLD_TRACE_SLOW_MS 不再决定丢弃哪些字段。
+
+### 2   逐文件归档并比对原始记录
+
+更新归档端及回放端的同分支 Python 代码，重启旧归档进程。同一原生版本无需为这项修改重新编译 RCCL。先设置第 2 节的环境，替换 SRC。DST 必须是原始目录之外的新目录。以下示例适用于 Bash。
+
+```bash
+set -euo pipefail
+export CCLD_TRACE_STORAGE_MODE=compact CCLD_TRACE_COMPRESSION=zlib
+SRC=/data/job-01/traces
+DST=/data/job-01/archive
+mkdir "$DST"
+find "$SRC" -type f -name '*.ccldbin' -print0 > "$DST/inputs.list"
+test -s "$DST/inputs.list"
+i=0
+while IFS= read -r -d '' f; do
+  i=$((i+1))
+  python3 -m ccld.tools.trace_agent pack "$f" "$DST/$i"
+  python3 -m ccld.tools.trace_agent verify "$f" "$DST/$i"
+done < "$DST/inputs.list"
+python3 -m ccld.analyzer.ccld_analyze "$DST" \
+  --baseline-ms 1 --baseline-scope signature --flush-last-window > "$DST/analysis.jsonl"
+```
+
+示例的 1 ms 为初始基线。正式对比要沿用原分析参数。每个文件应打印 CCLD_TRACE_VERIFIED 及记录数。任何文件失败都应保留原件并排查。zlib 无需额外依赖。改用 zstd 时，读写两端都需安装 zstandard。回放应包含同次训练全部相关节点的文件，勿混入原件或其他运行的归档。
+
+### 3   如何处理旧归档
+
+出现 Legacy Compact summary 表示旧文件部分操作只存了摘要。可读出已有信息，无法据此恢复缺失的通道或树结构。若有原始文件，请重新归档。只有旧摘要时，应注明证据不完整。
+
+> 逐字节校验通过只说明归档与原件一致。判断故障是否命中还要对齐通信组、操作序号、全局 Rank 和注入轮次。候选与确认结果应分开统计。

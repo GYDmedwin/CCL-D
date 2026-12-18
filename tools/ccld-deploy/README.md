@@ -4,6 +4,8 @@
 
 [部署手册](DEPLOYMENT.md) · [验证范围](VALIDATION.md)
 
+**无损 Compact 与滚动窗口**  日常长训用 `offline` 或 `offline --watch` 生成 `recent.sqlite`，无需转换。已有原始 `.ccldbin` 时，可用 `trace_agent pack` 生成保留全部通道的 `.ccldt`，再用 `trace_agent verify` 逐条比对。旧摘要缺失的字段只能从原件重建。[部署手册第 12 节](DEPLOYMENT.md#12--无损-compact-归档与核验) 提供批量操作步骤。
+
 ## 先做在线验收
 
 请在已配好驱动、设备和 PyTorch 的训练容器内执行。先按[构建说明](../../CCLD-DTK2610.md)准备库和同版脚本，并确认镜像原库路径。如果原训练命令本身使用了 RCCL 预加载，先移除旧库的设置。以下例子使用一个已分配的 8 卡训练节点。

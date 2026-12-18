@@ -60,6 +60,7 @@ class NodeBuffer:
         self.active = 0
         self.trace = None
         self.heartbeat = None
+        self.cadence = None  # optional policy installed by the adaptive runtime
         self.compact_encoder = None
         self.pathvector = None
         self.pathvector_rank_socket = Counter()
