@@ -8,6 +8,8 @@
 
 ## 构建与核验
 
+若需[直接滚动采集](tools/ccld-deploy/DEPLOYMENT.md#保留现有-ld_preload-训练命令)，请重新构建并随库一起部署同目录生成的 `ccld-offline/`。旧成品包只支持用启动器滚动采集。
+
 成品包已含 `build-ccld-gfx936/librccl.so`。解压后进入 `CCL-D`，可先运行 `sha256sum -c LIBRARY.sha256`，再直接用下方的路径变量和接口检查命令。从 Git 检出本分支后，可在目标环境中按下方步骤构建。默认构建不需要初始化上游单元测试和可选 SHCA 插件子模块。在目标镜像内打开新终端，确保没有旧版 RCCL 预加载。站点的 HIP 运行库、驱动设备和 RDMA 插件沿用原有训练环境。示例使用 gfx936。
 
 ```bash

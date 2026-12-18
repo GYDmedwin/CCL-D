@@ -448,6 +448,7 @@ set(SRC_FILES
   src/include/ccld_pending.h
   src/include/ccld_plan.h
   src/include/ccld_queue.h
+  src/include/ccld_retention.h
   src/include/ccld_stream.h
   src/include/ccld_witness.hpp
   src/allocator.cc
@@ -944,6 +945,16 @@ list(APPEND HIP_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/git_version.cpp)
 #==================================================================================================
 ## Set RCCL source files
 add_library(rccl ${HIP_SOURCES})
+
+# A matching stdlib-only collector travels with the RCCL build. Keep the
+# native raw path and online mode independent of Python.
+set(CCLD_KIT "${CMAKE_CURRENT_BINARY_DIR}/ccld-offline")
+foreach(file collector.py rolling.py)
+  configure_file("tools/ccld-deploy/${file}" "${CCLD_KIT}/${file}" COPYONLY)
+endforeach()
+foreach(file decode_ccld_binary.py live_transport.py wait_memory.py wait_observation.py)
+  configure_file("ccld/tools/${file}" "${CCLD_KIT}/ccld/tools/${file}" COPYONLY)
+endforeach()
 
 ## Set RCCL dependencies
 ## Ensure git version is updated before building rccl
@@ -1461,6 +1472,8 @@ endif()
 #==================================================================================================
 ## Specify install targets
 rocm_install_targets(TARGETS rccl)
+# rocm_install_targets places librccl in lib even on lib64 hosts.
+rocm_install(DIRECTORY "${CCLD_KIT}" DESTINATION lib FILES_MATCHING PATTERN "*.py")
 rocm_install(FILES       ${PROJECT_BINARY_DIR}/include/rccl/rccl.h src/include/plugin/nccl_net.h
              DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/rccl)
 rocm_install(FILES       src/include/api_trace.h

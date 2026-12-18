@@ -552,7 +552,7 @@ def drain(store, receive):
     return {"receive_peak_bytes": peak, "receive_compressed_blocks": compressed}
 
 
-def serve(base, index, sockpath):
+def serve(base, index, sockpath, released=None):
     os.umask(0o077)
     cfg = settings()
     require(cfg, "Set CCLD_OFFLINE_KEEP_OPS or CCLD_OFFLINE_KEEP_SECONDS")
@@ -575,7 +575,13 @@ def serve(base, index, sockpath):
 
     signal.signal(signal.SIGTERM, close)
     signal.signal(signal.SIGINT, close)
-    receive_stats = drain(store, lambda emit: receive_frames(sockpath, lambda: stop, emit))
+    def stopped():
+        nonlocal stop
+        if not stop and released is not None and released():
+            stop = True
+        return stop
+
+    receive_stats = drain(store, lambda emit: receive_frames(sockpath, stopped, emit))
     sockpath.unlink(missing_ok=True)
     report = store.finish()
     faulthandler.cancel_dump_traceback_later()

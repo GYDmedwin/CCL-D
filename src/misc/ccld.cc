@@ -22,6 +22,7 @@
 #include "debug.h"
 #include "msccl/msccl_lifecycle.h"
 #include "param.h"
+#include "ccld_retention.h"
 #include "rocmwrap.h"
 #include "utils.h"
 
@@ -343,30 +344,6 @@ static CcldState* ccldState(struct ncclComm* comm) {
 
 static bool ccldEnabled() {
   return ccldEnvNumber("NCCL_CCLD_ENABLE", 0, 0, 1) == 1;
-}
-
-// Native file output bypasses the rolling collector. Make this visible even
-// with the default NCCL_DEBUG level, once across concurrent communicator inits.
-static void ccldWarnIgnoredRetention() {
-  auto configured = [](const char* name) {
-    const char* value = ncclGetEnv(name);
-    return value && *value;
-  };
-  const bool wrongPrefix = configured("NCCL_CCLD_OFFLINE_KEEP_SECONDS") ||
-                           configured("NCCL_CCLD_OFFLINE_KEEP_OPS") ||
-                           configured("NCCL_CCLD_OFFLINE_MAX_MIB");
-  if (!wrongPrefix && !configured("CCLD_OFFLINE_KEEP_SECONDS") &&
-      !configured("CCLD_OFFLINE_KEEP_OPS") && !configured("CCLD_OFFLINE_MAX_MIB")) return;
-
-  static std::atomic_flag warned = ATOMIC_FLAG_INIT;
-  if (warned.test_and_set(std::memory_order_relaxed)) return;
-  std::fprintf(stderr,
-      "CCL-D WARNING: Rolling retention is inactive. NCCL_CCLD_OUT_DIR selects full "
-      ".ccldbin files that grow without a size limit. %s"
-      "Remove NCCL_CCLD_OUT_DIR and manual RCCL preloading. Run ccld_run.py offline -- "
-      "<training command> with CCLD_OFFLINE_KEEP_SECONDS or CCLD_OFFLINE_KEEP_OPS "
-      "and an optional CCLD_OFFLINE_MAX_MIB budget.\n",
-      wrongPrefix ? "NCCL_CCLD_OFFLINE_* is ignored. Use CCLD_OFFLINE_* instead. " : "");
 }
 
 enum class CcldGrowPreparation : unsigned {
@@ -1461,6 +1438,7 @@ void ccldInit(struct ncclComm* comm) {
 
   const char* outputDir = ncclGetEnv("NCCL_CCLD_OUT_DIR");
   const char* nodeSocket = ncclGetEnv("NCCL_CCLD_NODE_SOCKET");
+  if (!CcldRetention::select(outputDir, nodeSocket)) return;
   if ((!outputDir || !*outputDir) && (!nodeSocket || !*nodeSocket)) {
     WARN("CCL-D requires NCCL_CCLD_NODE_SOCKET or NCCL_CCLD_OUT_DIR for binary telemetry");
     return;
@@ -1639,7 +1617,6 @@ void ccldInit(struct ncclComm* comm) {
       delete state;
       return;
     }
-    ccldWarnIgnoredRetention();
   }
 
   state->queueSlots = state->logQueue->slots();
