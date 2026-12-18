@@ -23,6 +23,7 @@ import faulthandler
 
 SIZE = 2088
 HEAD = struct.Struct("<III4xQQQ32xII")
+IDENTITY = struct.Struct(f"<8xI4xQQ40xII{SIZE - HEAD.size}x")
 BATCH = 1024
 MAX_SEQ = (1 << 63) - 1
 PREFACE = b"CCLDMS01"
@@ -142,6 +143,7 @@ class Window:
         self.drop_through = collections.defaultdict(int)
         self.starts = set()
         self.ended = set()
+        self.stream_losses = 0
         self.blocks = {}
         self.meta = {}
         self.part = 0
@@ -189,7 +191,7 @@ class Window:
             magic == 0x444C4343
             and version in (1, 2)
             and rank < world
-            and kind in (1, 2, 3, 4, 5, 6, 7, 8, 10),
+            and kind in (1, 2, 3, 4, 5, 6, 7, 8, 10, 11),
             "Bad RCCL record",
         )
         k = tag_for(comm, rank)
@@ -200,9 +202,11 @@ class Window:
             self.starts.add(k)
         require(k in self.starts and k not in self.ended, "Record outside communicator lifetime")
         self.count += 1
-        if kind in (1, 5, 8):
-            if kind == 8:
+        if kind in (1, 5, 8, 11):
+            if kind in (8, 11):
                 self.ended.add(k)
+            if kind == 11:
+                self.stream_losses += 1
             self.meta[k, kind] = raw
         else:
             if kind == 6:
@@ -387,6 +391,7 @@ class Window:
             "received": self.count,
             "streams": len(self.starts),
             "unfinished_streams": len(self.starts - self.ended),
+            "rank_stream_losses": self.stream_losses,
             "source_drops": self.dropped,
             "ambiguous_streams": sorted(self.gaps),
             "late_after_cut": self.late,
@@ -401,8 +406,11 @@ class Window:
 
 
 def receive_frames(sockpath, stopped, emit):
-    # Each queued block contains at most 128 native records. One writer
-    # may fragment a frame across several reads. Never mix partial tails.
+    from ccld.tools.live_transport import process_exited, rank_stream_lost_record
+    from ccld.tools.wait_observation import peer_process
+
+    # EOF identifies a stream closure. The owning process can still be
+    # tearing down. Confirm its identity and exit without stalling other sockets.
     with selectors.DefaultSelector() as sel, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
         srv.bind(str(sockpath))
         srv.listen(256)
@@ -410,39 +418,59 @@ def receive_frames(sockpath, stopped, emit):
         sel.register(srv, selectors.EVENT_READ)
         print("CCLD_OFFLINE_READY", flush=True)
         active = {}
+        closing = []
+        host = socket.gethostname().encode()[:63]
         deadline = None
         while True:
             if stopped() and deadline is None:
                 deadline = time.monotonic() + 10
-            events = sel.select(0.1 if stopped() else 0.05)
-            if stopped() and not events and not active:
+            events = sel.select(0.05)
+            now = time.monotonic()
+            for peer_state in closing[:]:
+                process, ranks, until, partial = peer_state
+                exited = process_exited(process)
+                if exited or now >= until:
+                    emit(b"".join(rank_stream_lost_record(identity, op, exited, host, partial=partial)
+                                  for identity, op in ranks.items()))
+                    closing.remove(peer_state)
+            if stopped() and not events and not active and not closing:
                 break
-            if deadline and time.monotonic() > deadline:
+            if deadline and now > deadline:
                 raise ValueError("Offline streams did not drain")
             for key, _ in events:
                 peer = key.fileobj
                 if peer is srv:
-                    s, _ = srv.accept()
-                    active[s] = [b"", False]
-                    sel.register(s, selectors.EVENT_READ)
+                    stream, _ = srv.accept()
+                    active[stream] = (b"", False, peer_process(stream), {})
+                    sel.register(stream, selectors.EVENT_READ)
                     continue
                 block = peer.recv(128 * SIZE)
-                tail, seen = active[peer]
+                tail, seen, process, ranks = active[peer]
                 if not block:
-                    require(not tail and seen, "Interrupted, partial or unregistered socket stream")
+                    require(seen and (not tail or ranks), "Interrupted or unregistered socket stream")
+                    if ranks:
+                        closing.append((process, ranks, now + 1 if process else now, bool(tail)))
                     sel.unregister(peer)
                     del active[peer]
                     peer.close()
                     continue
                 buf = tail + block
-                if not seen and len(buf) >= 8:
+                if not seen and len(buf) >= len(PREFACE):
                     if buf.startswith(PREFACE):
-                        buf = buf[8:]
+                        buf = buf[len(PREFACE):]
                     seen = True
                 end = len(buf) // SIZE * SIZE
+                for kind, comm, op, rank, world in IDENTITY.iter_unpack(memoryview(buf)[:end]):
+                    identity = (comm, rank, world)
+                    if kind == 1:
+                        ranks[identity] = 0
+                    elif kind == 8:
+                        ranks.pop(identity, None)
+                    elif identity in ranks and not op >> 63:
+                        ranks[identity] = max(ranks[identity], op)
                 if end:
                     emit(buf[:end])
-                active[peer] = [buf[end:], seen]
+                active[peer] = (buf[end:], seen, process, ranks)
             if not events:
                 emit(None)
 

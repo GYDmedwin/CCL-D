@@ -253,27 +253,53 @@ def fresh_arrivals(states, hosts, previous):
 
 
 def fresh_cohort(states, hosts, previous, base, cfg):
-    """Validate a group entry on one complete operation before Tree layer voting."""
+    """Verify a late cohort and bound the portion after its preceding calls."""
     if not previous or previous.keys() != states.keys() or base <= 0:
         return None
-    ds = {r: e['duration_ns'] / 1e6 for r, e in states.items()}
-    lo, hi = min(ds.values()), max(ds.values())
-    if hi <= base * (1 + cfg.slow_threshold) or hi - lo <= cfg.beta * (hi - base):
+    durations = {rank: event['duration_ns'] / 1e6 for rank, event in states.items()}
+    shortest, longest = min(durations.values()), max(durations.values())
+    if longest <= base * (1 + cfg.slow_threshold) or longest - shortest <= cfg.beta * (longest - base):
         return None
-    short, status, separation = late_entry_set(states, ds, hosts, base, cfg.slow_threshold)
-    if status != 'verified_local_entry' or separation is None:
+    ranks, status, _ = late_entry_set(states, durations, hosts, base, cfg.slow_threshold)
+    if status != 'verified_local_entry':
         return None
-    if not all(type(s) is int and type(e) is int and 0 <= s <= e for s, e in previous.values()):
-        return None
-    # Require both new idle time and a new relative launch gap. A queue can
-    # preserve the very same skew for multiple operations after recovery.
-    margin = base * cfg.slow_threshold * 1e6
-    if min(states[r]['start_mono_ns'] - previous[r][1] for r in short) <= margin:
-        return None
-    intervals = {r: e['start_mono_ns'] - previous[r][0] for r, e in states.items()}
-    if min(intervals[r] for r in short) - max(v for r, v in intervals.items() if r not in short) <= margin:
-        return None
-    return tuple(short), separation
+
+    entrants = set(ranks)
+    waiting_start = {}
+    for rank, event in states.items():
+        if rank not in entrants:
+            host = hosts[rank]
+            waiting_start[host] = max(waiting_start.get(host, 0), event['start_mono_ns'])
+    gaps = []
+    for rank in ranks:
+        prior_start, prior_end = previous[rank]
+        if type(prior_start) is not int or type(prior_end) is not int or not 0 <= prior_start <= prior_end:
+            return None
+        # Both timestamps are in the entrant's clock domain. Prior completion
+        # clips any inherited waiting, including when it overlapped this call.
+        ready = max(prior_end, waiting_start[hosts[rank]])
+        gaps.append(states[rank]['start_mono_ns'] - ready)
+    gap_ms = min(gaps) / 1e6
+    return (tuple(ranks), gap_ms) if gap_ms > base * cfg.slow_threshold else None
+
+
+class AdmissionSupport:
+    """Count independently witnessed late admissions in a live baseline horizon."""
+    def __init__(self):
+        self.last = None
+        self.count = 0
+        self.operations = deque(maxlen=16)
+
+    def observe(self, ranks, op, when, horizon_ns):
+        if self.last:
+            prior_ranks, prior_op, prior_time = self.last
+            if ranks != prior_ranks or op <= prior_op or not 0 < when - prior_time <= horizon_ns:
+                self.count = 0
+                self.operations.clear()
+        self.last = ranks, op, when
+        self.operations.append(op)
+        self.count += 1
+        return self.count
 
 
 def vote_horizon_ns(cfg):

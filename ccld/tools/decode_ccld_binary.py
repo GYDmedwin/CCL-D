@@ -213,6 +213,10 @@ def decode_event(e, raw, allow_fragment=False):
         if e.reserved not in (0, 1) or e.nChannels or e.startNs:
             raise ValueError('invalid rank stream closure record')
         result['process_exited'] = bool(e.reserved)
+        if e.host:
+            result['host'] = text(e.host)
+        if e.reason == b'truncated_rank_record':
+            result['partial_record'] = True
     elif e.type == 9:
         if (e.reserved not in (1, 2) or not e.windowNs or not e.seq or not e.count
                 or e.startNs == e.hash or e.bytes >= 2**32):
