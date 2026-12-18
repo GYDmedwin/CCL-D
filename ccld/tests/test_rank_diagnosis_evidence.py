@@ -26,6 +26,47 @@ def inits(world=4):
 
 
 class RankDiagnosisEvidence(unittest.TestCase):
+    def test_drained_queues_use_their_own_service_reference(self):
+        cfg = Config(baseline_rounds=5, baseline_scope="signature", flush_last_window=True)
+        for algorithm in ("Ring", "Tree"):
+            with self.subTest(algorithm=algorithm):
+                rows = inits()
+
+                def record(op, start, end, *, late=0, count=256):
+                    for rank in range(4):
+                        begin = start + (late if rank in (1, 3) else 0)
+                        row = event(rank, "complete", op, begin, end, count=count)
+                        row["algorithm"] = algorithm
+                        row["channels"][0]["tree_parent"] = (-1, 0, 0, 1)[rank]
+                        rows.append(row)
+
+                # The queue makes otherwise identical calls last 250 ms.
+                for op in range(1, 25):
+                    record(op, op, op + 250)
+                for i in range(10):
+                    op, epoch = 25 + 2 * i, 300 + 80 * i
+                    # The immediate predecessor has a different signature.
+                    # Op 38 begins before all ranks finish that predecessor.
+                    record(op, epoch, epoch + (8 if i == 6 else 2), count=512)
+                    delay = 18 if i in (5, 6, 7, 8) else 0
+                    # Op 42 has an additional long tail after all ranks join.
+                    tail = 25 if i == 8 else 2
+                    record(op + 1, epoch + 5, epoch + 5 + delay + tail, late=delay)
+
+                offline = analyze(rows, cfg)
+                live = []
+                engine = LiveAnalysis(cfg, live.append)
+                for row in rows:
+                    engine.add(row)
+                    engine.evaluate()
+                engine.comms["example"].window.flush()
+                for results in (offline, live):
+                    selected = [r for r in results if r.get("baseline_queue") == "drained"]
+                    self.assertEqual([(r["op_count"], r["kind"], r["roots"]) for r in selected],
+                                     [(36, "detected", []), (40, "S1", [1, 3])])
+                    self.assertEqual(selected[0]["compute_candidates"], [1, 3])
+                    self.assertEqual(selected[1]["supporting_ops"], [36, 40])
+
     def test_two_late_cohorts_in_one_window_are_independent_votes(self):
         for algorithm in ("Ring", "Tree"):
             for window in (0.01, 60):
