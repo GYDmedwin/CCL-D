@@ -35,6 +35,24 @@ class Tests(unittest.TestCase):
         w.ingest(event(1, 0))
         return w
 
+    def test_abrupt_exit_is_retained_as_terminal_metadata(self):
+        from ccld.tools.decode_ccld_binary import decode_record
+        from ccld.tools.live_transport import rank_stream_lost_record
+
+        store = self.window(count=10)
+        store.ingest(event(2, 1))
+        lost = rank_stream_lost_record((42, 0, 2), 1, True, b"trainer")
+        store.ingest(lost)
+        store.flush()
+        (blob,) = store.db.execute("SELECT raw FROM meta WHERE k=? AND kind=11", (K + "/0",)).fetchone()
+        self.assertEqual(list(r.unpack(blob)), [lost])
+        record = decode_record(lost)
+        self.assertTrue(record["process_exited"])
+        self.assertEqual(record["host"], "trainer")
+        report = store.finish()
+        self.assertEqual(report["unfinished_streams"], 0)
+        self.assertEqual(report["rank_stream_losses"], 1)
+
     def test_time_and_idle(self):
         w = self.window(seconds=5)
         for i in range(1, 31):

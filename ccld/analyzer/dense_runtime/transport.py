@@ -20,7 +20,8 @@ import struct
 import time
 import zlib
 
-from ccld.tools.decode_ccld_binary import Event, RANK_STREAM_LOST, FRAGMENT_KINDS, FRAGMENT_VERSION, RECORD_BYTES, TREE_WAIT
+from ccld.tools.decode_ccld_binary import Event, FRAGMENT_KINDS, FRAGMENT_VERSION, RECORD_BYTES, TREE_WAIT
+from ccld.tools.live_transport import process_exited, rank_stream_lost_record
 from ccld.tools.node_heartbeat import PROTOCOL as WAKEUP_PROTOCOL, WakeupHeartbeat
 from ccld.tools.wait_memory import WAIT_ROW
 from ccld.tools.wait_observation import LIMIT, evidence_record, peer_process, process_groups, receive_wait, wait_socket
@@ -232,29 +233,6 @@ def encode_snapshot(header, raw):
     return RESPONSE.pack(magic, epoch, oldest, end, count, len(compressed), failed, active), compressed
 
 
-def process_exited(process):
-    if process is None:
-        return False
-    pid, started = process
-    try:
-        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()
-        return fields[19] != started or fields[0] in ('Z', 'X', 'x')
-    except FileNotFoundError:
-        return True
-    except (IndexError, OSError):
-        return False
-
-
-def rank_stream_lost_record(identity, op_count, exited):
-    record = Event()
-    record.magic, record.version, record.type = 0x444c4343, 1, RANK_STREAM_LOST
-    record.hash, record.rank, record.nranks = identity
-    record.seq = op_count
-    record.nowNs = time.monotonic_ns()
-    record.reserved = int(exited)
-    return bytes(record)
-
-
 async def receive_rank(reader, writer, buffer):
     if buffer.pathvector is not None:
         # Retain the queried socket option for audit. Linux AF_UNIX stream
@@ -330,7 +308,8 @@ async def receive_rank(reader, writer, buffer):
                     # The same live process has already registered this rank on a replacement stream.
                     continue
                 print(f"CCLD_STREAM_LOST {identity} {last_op} {exited}", flush=True)
-                buffer.append(rank_stream_lost_record(identity, last_op, exited))
+                buffer.append(rank_stream_lost_record(
+                    identity, last_op, exited, buffer.hostname, partial=bool(remainder)))
         elif not seen or remainder:
             buffer.failed += 1
     except (OSError, ValueError, asyncio.IncompleteReadError):

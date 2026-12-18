@@ -8,7 +8,7 @@ from collections import Counter
 from pathlib import Path
 
 RANK_LISTS = ('roots', 'compute_roots', 'communication_roots', 'compute_candidates',
-              'communication_candidates', 'candidate_ranks', 'missing_ranks', 'unknown_ranks')
+              'communication_candidates', 'candidate_ranks', 'missing_ranks', 'unknown_ranks', 'late_entry_ranks', 'admission_unobserved_ranks')
 HEAD = ('kind', 'global_roots', 'roots', 'comm_hash', 'op_count', 'category',
         'rank_mapping_status', 'rank_scope', 'group', 'candidate_kind', 'rank', 'global_rank')
 INTERMEDIATE = {'detected', 'group_candidate', 'skipped', 'resolved', 'overlapping_wait'}

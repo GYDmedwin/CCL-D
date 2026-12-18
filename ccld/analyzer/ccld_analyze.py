@@ -22,16 +22,20 @@ from typing import Any
 if __package__:
     from .results import RankMaps, add_output_arguments, format_rows
     from .adaptive_wait import RollingTimes
-    from .admission import RankAdmission, late_entry_set, release_anchor, bracket_late_entries, IdleEntry
+    from .admission import (RankAdmission, late_entry_set, release_anchor, bracket_late_entries, IdleEntry,
+                           AdmissionSupport, fresh_cohort, vote_horizon_ns)
     from .ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
     from .tree_hang import tree_hang
+    from .hang_evidence import admission_phase, exit_witnesses, with_exit_witnesses
     from .tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown
 else:
     from results import RankMaps, add_output_arguments, format_rows
     from adaptive_wait import RollingTimes
-    from admission import RankAdmission, late_entry_set, release_anchor, bracket_late_entries, IdleEntry
+    from admission import (RankAdmission, late_entry_set, release_anchor, bracket_late_entries, IdleEntry,
+                           AdmissionSupport, fresh_cohort, vote_horizon_ns)
     from ring_wait import PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, UniformRingRun, common_rank_vote, phase_boundaries
     from tree_hang import tree_hang
+    from hang_evidence import admission_phase, exit_witnesses, with_exit_witnesses
     from tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown
 
 
@@ -302,19 +306,12 @@ def blocked_signature_mismatch(comm, op, states, world, blocked_by):
 
 
 def add_late_entry_evidence(item, states, world, rank_hosts, threshold_s):
-    """Preserve an observed same-host late entry independently of slow-window voting."""
-    hosts = {rank_hosts.get(rank) for rank in states}
-    if world < 2 or len(hosts) != 1 or not next(iter(hosts)):
-        return
+    """Preserve the historical admission phase when the operation completes."""
     if operation_signature_partition(states, world, 'complete')['status'] != 'consistent':
         return
-    starts = {rank: e.get('start_mono_ns') for rank, e in states.items()}
-    if any(type(start) is not int or start < 0 for start in starts.values()):
-        return
-    peer, late_rank = sorted(starts, key=starts.__getitem__)[-2:]
-    gap_ns = starts[late_rank] - starts[peer]
-    if gap_ns >= threshold_s * 1e9 and all(e['mono_ns'] >= starts[late_rank] for e in states.values()):
-        item.update(late_entry_ranks=[late_rank], entry_gap_ms=gap_ns / 1e6)
+    delayed, _ = admission_phase(states, rank_hosts, threshold_s * 1e9)
+    if delayed:
+        item.update(late_entry_ranks=sorted(delayed), entry_gap_ms=min(delayed.values()) / 1e6)
 
 
 @lru_cache(maxsize=256)
@@ -509,7 +506,7 @@ def completed_mismatch(comm, op, states, world):
     return item
 
 
-def slow_decision(comm, op, states, label, window, members, cid, base, baseline, detections, cfg, rank_hosts=None, anchors=(), idle=None):
+def slow_decision(comm, op, states, label, window, members, cid, base, baseline, detections, cfg, rank_hosts=None, anchors=(), idle=None, predecessor=None):
     durs = {r: states[r]['duration_ns'] / 1e6 for r in members}
     tmax, tmin = max(durs.values()), min(durs.values())
     ratio = (tmax-base)/base
@@ -546,6 +543,20 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
     if idle is not None:
         _, comp, gap, anchors = idle
         check = 'verified_collective_bounds'
+    if (label == 'ring' and predecessor and baseline == 'dynamic' and len(members) > 2
+            and p > cfg.beta and tmin <= base * (1 + cfg.slow_threshold)
+            and (len(comp) == 1 or check == 'verified_local_entry')
+            and any(type(predecessor.get(r)) is int and type(states[r].get('start_mono_ns')) is int
+                    and states[r]['start_mono_ns'] - predecessor[r] <= base * cfg.slow_threshold * 1e6
+                    for r in comp)):
+        # Consecutive queued calls can inherit the same arrival skew. Do not
+        # turn one blocked producer into several independent votes.
+        item = result_common(comm, op, 'slow')
+        item.update(group=label, window=int(window), kind='detected', roots=[], candidate_kind='S1',
+                    compute_candidates=list(comp), entry_check='overlapping_predecessor',
+                    reason='insufficient new idle time after preceding operation', entry_gap_ms=gap,
+                    t_base_ms=base, t_min_ms=tmin, t_max_ms=tmax, baseline=baseline)
+        return item
     unverified = check in ('inconsistent_entry_or_completion', 'no_local_observer',
                            'ambiguous_duration_split')
     detection_key = f'{label}:uniform' if uniform_tree_slow else label
@@ -750,6 +761,7 @@ class SlowProfile:
         self.admission = None
         self.ring_mixed = None
         self.common_rank = None
+        self.entry_votes = None
         self.pair = None
         self.pair_scale = None
         self.uniform_run = None
@@ -800,9 +812,14 @@ class SlowWindows:
         self.profiles = OrderedDict()
         self.previous_tree = None
         self.previous_quiet = None
+        self.entry_predecessor = None
 
     def add(self, op, states, world, rank_hosts=None, snapshots=None, clocks=None):
         previous_ends = None
+        prev_entry, self.entry_predecessor = self.entry_predecessor, None
+        if self.cfg.baseline_scope == 'signature' and world > 2 and len(states) == world:
+            self.entry_predecessor = (op, {r: (e.get('start_mono_ns'), e.get('mono_ns'))
+                                           for r, e in states.items()})
         if states[0].get('tree_wait_probe') is True:
             if self.previous_tree is not None and self.previous_tree[0] == op - 1:
                 previous_ends = self.previous_tree[1]
@@ -881,6 +898,14 @@ class SlowWindows:
                         profile.anchors.append(reference)
                     else:
                         anchors = tuple(profile.anchors)
+        previous = prev_entry[1] if prev_entry and prev_entry[0] == op - 1 else None
+        if (source == 'dynamic' and key and key[0] == 'allreduce' and key[3] in ('ring', 'tree')
+                and world > 2 and len(states) == world and previous and rank_hosts
+                and max(event['duration_ns'] for event in states.values()) > base * (1 + self.cfg.slow_threshold) * 1e6):
+            evidence = fresh_cohort(states, rank_hosts, previous, base, self.cfg)
+            if evidence and all(operation_profile(event) == key for event in states.values()):
+                self.emit_admission(profile, key, op, states, base, evidence)
+                return
         if key and source == 'initial':
             return
         phased_tree = tree_probe and cross_host and self.cfg.tree_cross_host_phases
@@ -961,19 +986,47 @@ class SlowWindows:
                     vote = dp_vote
                 if verified is not None:
                     group_base = verified[0]
+                predecessor = {rank: value[1] for rank, value in previous.items()} if previous and label == 'ring' else None
                 profile.winners[label] = (score, op, states, members, channel, group_base,
-                                          source, bounds, admission, adjacent, vote, pair, rank_hosts, anchors, verified)
+                                          source, bounds, admission, adjacent, vote, pair, rank_hosts, anchors, verified, predecessor)
+
+    def emit_admission(self, profile, key, op, states, base, evidence):
+        started = time.perf_counter_ns()
+        ranks, gap_ms = evidence
+        if profile.entry_votes is None:
+            profile.entry_votes = AdmissionSupport()
+        support = profile.entry_votes
+        count = support.observe(ranks, op, states[0]['mono_ns'], self.cfg.baseline_s * 1e9)
+        durations = [event['duration_ns'] / 1e6 for event in states.values()]
+        item = result_common(self.comm, op, 'slow')
+        item.update(group=f'{key[3]}-entry', window=int(self.window), t_base_ms=base,
+                    t_max_ms=max(durations), t_min_ms=min(durations),
+                    slowdown_ratio=(max(durations)-base)/base, detections=count, baseline='dynamic',
+                    method=f'{key[3]}_late_entry_set', supporting_ops=list(support.operations),
+                    evidence_scope='collective_admission', entry_check='verified_local_entry',
+                    entry_gap_ms=gap_ms, operation_profile=dict(zip(PROFILE_FIELDS, key)))
+        # Retain the existing explanation fields for users comparing S1 records.
+        if key[3] == 'ring':
+            item.update(rate_metric=self.cfg.rate_metric,
+                        rate_scores=comparable_rate_scores(states, sorted(states), None, self.cfg.rate_metric))
+        item['location_latency_ms'] = (time.perf_counter_ns() - started) / 1e6
+        if count < self.cfg.repeats:
+            item.update(kind='detected', roots=[], candidate_kind='S1',
+                        compute_candidates=list(ranks), reason='waiting for independent late admission evidence')
+        else:
+            item.update(kind='S1', roots=list(ranks), compute_roots=list(ranks), communication_roots=[])
+        self.emit(item)
 
     def decisions(self):
         for key, profile in sorted(self.profiles.items()):
             for label, data in sorted(profile.winners.items()):
-                _, op, states, members, channel, base, source, bounds, admission, adjacent, vote, pair, rank_hosts, anchors, verified = data
+                _, op, states, members, channel, base, source, bounds, admission, adjacent, vote, pair, rank_hosts, anchors, verified, predecessor = data
                 item = None
                 if adjacent and label == 'ring' and source == 'dynamic':
                     item = overlapping_wait(self.comm, op, states, adjacent, base, profile, self.window, self.cfg)
                 if item is None:
                     item = slow_decision(self.comm, op, states, label, self.window, members, channel,
-                                         base, source, profile.detections, self.cfg, rank_hosts, anchors, verified)
+                                         base, source, profile.detections, self.cfg, rank_hosts, anchors, verified, predecessor)
                 if pair:
                     if profile.pair is None:
                         profile.pair = PairVotes()
@@ -1022,6 +1075,7 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
     # Include init and heartbeat to distinguish an observed but lagging rank.
     history = defaultdict(list)
     rank_hosts = {}
+    losses = {}
     for e in events:
         # Directional PP ordinals cannot advance a collective's rank frontier.
         if e.get('native_p2p'):
@@ -1029,6 +1083,8 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
         history[e['rank']].append(e)
         if e['event'] == 'comm_init':
             rank_hosts[e['rank']] = e.get('host')
+        if e['event'] == 'rank_stream_lost':
+            losses[e['rank']] = e
         if e['event'] == 'dropped':
             dropped[e['op_count']].append(e)
         if e['event'] in ('entered', 'snapshot', 'complete'):
@@ -1039,6 +1095,7 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
         latest_progress[rank] = max((e['op_count'] for e in progress), default=0)
 
     output: list[dict] = []
+    diagnosed_exit = False
     gap_boundaries = []
     for event in events:
         if event['event'] == 'coverage_gap':
@@ -1141,9 +1198,16 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
                 output.append(mismatch)
                 continue
             # Rank 0's local completion clock defines window boundaries.
-            completed.append((op, states, states[0]['mono_ns']))
+            if max(event['duration_ns'] for event in states.values()) < cfg.hang_s * 1e9:
+                completed.append((op, states, states[0]['mono_ns']))
             if str(states[0].get('algorithm', '')).lower() == 'tree':
                 tree_references.append(states)
+        if losses and not diagnosed_exit and blocked_by is None and not all_complete:
+            eviction = exit_witnesses(op, states, losses, rank_hosts)
+            if eviction:
+                output.append(with_exit_witnesses(result_common(comm, op, 'rank_liveness'), eviction))
+                diagnosed_exit = True
+                continue
         long_events = [e for e in measured if e['duration_ns'] >= cfg.hang_s * 1e9]
         if not long_events:
             continue
@@ -1187,9 +1251,20 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
             # A completion after the hang threshold is not evidence that this
             # rank was un-hung: an error/abort can release a pending callback.
             not_hung = [r for r in finished if states[r]['duration_ns'] < cfg.hang_s * 1e9]
+            delayed, immature = admission_phase(states, rank_hosts, cfg.hang_s * 1e9)
+            consistent_entry = operation_signature_partition(states, world, None, ENTRY_FIELDS)['status'] == 'consistent'
             if len(finished) == world:
                 hang.update(kind='resolved', roots=[], reason='all ranks completed in the input')
                 add_late_entry_evidence(hang, states, world, rank_hosts, cfg.hang_s)
+            elif delayed and consistent_entry:
+                ranks = sorted(delayed)
+                hang.update(kind='H1' if len(ranks) == 1 else 'undetermined',
+                            roots=ranks if len(ranks) == 1 else [], late_entry_ranks=ranks,
+                            entry_gap_ms=min(delayed.values()) / 1e6,
+                            phase='admission', provisional=True, evidence_scope='local_absence',
+                            reason='same-host peer reached the hang threshold before these ranks entered')
+                if len(ranks) > 1:
+                    hang.update(candidate_kind='H1', candidate_ranks=ranks)
             elif not_hung:
                 hang.update(kind='H2', roots=not_hung,
                             reason='entered ranks include completions before threshold and outstanding operations')
@@ -1211,6 +1286,13 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
                     hang.update(kind='undetermined', roots=[],
                                 reason=('incomplete operation signatures' if partition['status'] == 'incomplete'
                                         else 'conflicting operation signatures have no strict majority'))
+                    hang['location_latency_ms'] = (time.perf_counter_ns() - locate_start) / 1e6
+                    output.append(hang)
+                    continue
+                if immature:
+                    hang.update(kind='undetermined', roots=[], phase='admission_transition',
+                                admission_unobserved_ranks=immature,
+                                reason='insufficient progress observation after admission')
                     hang['location_latency_ms'] = (time.perf_counter_ns() - locate_start) / 1e6
                     output.append(hang)
                     continue
@@ -1246,6 +1328,19 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
                                             if zero_pair else 'identical progress does not isolate a rank'))
         hang['location_latency_ms'] = (time.perf_counter_ns() - locate_start) / 1e6
         output.append(hang)
+
+    if losses and not diagnosed_exit:
+        departed = sorted(rank for rank, loss in losses.items() if loss.get('process_exited'))
+        item = result_common(comm, None, 'rank_liveness' if departed else 'coverage_gap')
+        item.update(kind='undetermined', roots=[], candidate_ranks=departed,
+                    rank_streams=[{'rank': rank, 'last_op_count': loss['op_count'],
+                                   'process_exited': loss.get('process_exited', False)}
+                                  for rank, loss in sorted(losses.items())],
+                    reason=('verified process exit without a subsequent collective witness' if departed
+                            else 'rank stream ended without verified process exit'))
+        if departed:
+            item['candidate_kind'] = 'rank_exit'
+        output.append(item)
 
     slow = SlowWindows(comm, cfg, output.append)
     for op, states, _ in sorted(completed, key=lambda x: x[2]):
