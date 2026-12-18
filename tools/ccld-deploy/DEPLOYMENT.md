@@ -200,7 +200,7 @@ python3 "$KIT/deploy.py" replay
 ```
 明确指定 --full-trace 后，各进程直接在 traces/node-编号/ 下写 .ccldbin，磁盘占用会随训练增长。此方式建议只用于短时复现。
 
-> 这些环境变量由随附的 ccld_run.py 读取。直接设置原生 NCCL_CCLD_OUT_DIR 会持续写文件。长期排障建议按时间和预算共同设置，见第 9 页。
+> 保留参数使用 `CCLD_OFFLINE_*` 前缀。启动器会提示误写的 `NCCL_CCLD_OFFLINE_*`，并打印实际生效的保留策略。若训练日志出现 `Rolling retention is inactive`，当前进程正在持续写全量 `.ccldbin`，保留上限未生效。请移除训练脚本中手工预加载 RCCL、设置 `NCCL_CCLD_OUT_DIR` 和清除 `NCCL_CCLD_NODE_SOCKET` 的代码，用本节的 `ccld_run.py offline` 命令启动。在新作业目录内核对 `auto.json` 的 `rolling` 配置及各节点的 `rolling/node-编号/recent.sqlite`。警告本身不会切换输出方式或清理已有文件。
 
 ## 06  分角色部署，独立 CPU 主机分析
 
