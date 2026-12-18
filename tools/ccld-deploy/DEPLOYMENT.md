@@ -416,3 +416,43 @@ python3 "$KIT/follow.py" "$CCLD_RUN"
 自动模式检查 finished.json 中各训练退出码为 0、basic_checks_ok 为 true，并查看 watch 的 state 和 coverage_ok。需要原始数据对照时，按第 5 页回放，使用相同的诊断参数。analysis.jsonl 只反映共同保留区间，watch.jsonl 可包含更早的结论。
 
 > 默认约每 0.2 秒检查新增批次。它不决定故障阈值或端到端延迟。保留时间需覆盖现场排查需求。请勿在作业运行中截断 watch.jsonl、复制活动数据库或清理作业目录。
+
+## 12  无损 Compact 归档与核验
+
+日常长训使用 offline 或 offline --watch。需要长期保留完整原始证据时，可将已经写完的 .ccldbin 压缩成 .ccldt，再逐文件核验。
+
+### 1   先看文件名，选择对应操作
+
+- recent.sqlite 是滚动窗口。写入时只去掉定长记录尾部的零字节，保存长度后压缩，读回补零。保留范围内的 Ring 和 Tree 通道字段不受影响。时间、次数和节点预算仍会淘汰旧记录。按第 5 或第 10 节直接分析，勿交给 pack。
+- .ccldbin 是原始记录。offline --full-trace 和 online --save-bin 可生成这种文件。转存前先确认写入结束。压缩归档会持续占用磁盘，长期运行请优先使用滚动窗口。
+- .ccldt 是独立归档。新版 Compact 逐块压缩完整记录，保留每个通道的编号、树父节点、原有计数和方向等待等已采集证据。CCLD_TRACE_SLOW_MS 不再决定丢弃哪些字段。
+
+### 2   逐文件归档并比对原始记录
+
+更新归档端及回放端的同分支 Python 代码，重启旧归档进程。同一原生版本无需为这项修改重新编译 RCCL。先设置第 2 节的环境，替换 SRC。DST 必须是原始目录之外的新目录。以下示例适用于 Bash。
+
+```bash
+set -euo pipefail
+export CCLD_TRACE_STORAGE_MODE=compact CCLD_TRACE_COMPRESSION=zlib
+SRC=/data/job-01/traces
+DST=/data/job-01/archive
+mkdir "$DST"
+find "$SRC" -type f -name '*.ccldbin' -print0 > "$DST/inputs.list"
+test -s "$DST/inputs.list"
+i=0
+while IFS= read -r -d '' f; do
+  i=$((i+1))
+  python3 -m ccld.tools.trace_agent pack "$f" "$DST/$i"
+  python3 -m ccld.tools.trace_agent verify "$f" "$DST/$i"
+done < "$DST/inputs.list"
+python3 -m ccld.analyzer.ccld_analyze "$DST" \
+  --baseline-ms 1 --baseline-scope signature --flush-last-window > "$DST/analysis.jsonl"
+```
+
+示例的 1 ms 为初始基线。正式对比要沿用原分析参数。每个文件应打印 CCLD_TRACE_VERIFIED 及记录数。任何文件失败都应保留原件并排查。zlib 无需额外依赖。改用 zstd 时，读写两端都需安装 zstandard。回放应包含同次训练全部相关节点的文件，勿混入原件或其他运行的归档。
+
+### 3   如何处理旧归档
+
+出现 Legacy Compact summary 表示旧文件部分操作只存了摘要。可读出已有信息，无法据此恢复缺失的通道或树结构。若有原始文件，请重新归档。只有旧摘要时，应注明证据不完整。
+
+> 逐字节校验通过只说明归档与原件一致。判断故障是否命中还要对齐通信组、操作序号、全局 Rank 和注入轮次。候选与确认结果应分开统计。

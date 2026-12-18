@@ -4,6 +4,8 @@
 
 [下载部署手册 PDF](CCL-D-RCCL-Deployment.pdf) · [实机验证记录](VALIDATION.md)
 
+**无损 Compact 与滚动窗口**  日常长训用 `offline` 或 `offline --watch` 生成 `recent.sqlite`，无需转换。已有原始 `.ccldbin` 时，可用 `trace_agent pack` 生成保留全部通道的 `.ccldt`，再用 `trace_agent verify` 逐条比对。旧摘要缺失的字段只能从原件重建。[部署手册第 12 节](DEPLOYMENT.md#12--无损-compact-归档与核验) 提供批量操作步骤。
+
 ## 从已有的离线命令升级
 
 在新版启动器的 `offline` 后加 **`--watch`**。每台机器运行一次启动器，保留原训练参数和组网方式。每次训练使用新目录。节点 0 自动启动一个 CPU 分析进程，在所有节点结束后读完已提交的批次并退出。单机无需填写套接字、IP 或端口。
