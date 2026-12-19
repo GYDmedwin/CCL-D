@@ -223,6 +223,14 @@ class Mapping(unittest.TestCase):
             m.observe(dict(registration(4), world_size=7))
             self.assertEqual(m.enrich(self.item)['rank_mapping_status'], 'conflict')
 
+    def test_group_summary_never_combines_provisional_and_confirmed(self):
+        rows = [dict(self.item, kind='H1', provisional=v) for v in (True, False)]
+        groups = list(map(json.loads, self.output(rows, '--group-summary')))
+        self.assertEqual([(r.get('provisional', False), r['records']) for r in groups],
+                         [(True, 1), (False, 1)])
+        line, = self.output([dict(self.item, confirmed_at_op=7)], '--summary-only')
+        self.assertEqual(json.loads(line)['confirmed_at_op'], 7)
+
     def test_formats_and_no_union(self):
         rows = run(fixture([[2], [6], [2]]))
         rows.insert(0, dict(rows[0], roots=[], kind='detected'))

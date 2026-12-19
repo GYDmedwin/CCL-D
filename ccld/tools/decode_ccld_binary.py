@@ -2,6 +2,8 @@
 """Decode fixed-size CCL-D binary records into the existing JSONL contract."""
 import argparse
 import ctypes
+import functools
+from types import MappingProxyType
 import json
 from pathlib import Path
 import signal
@@ -62,6 +64,24 @@ def channel_payload(raw, n_channels):
     return bytes(raw[offset:offset + n_channels * CHANNEL_FIELDS.size])
 
 
+_COUNTERS = struct.Struct('<iiQQ32x')
+
+
+@functools.lru_cache(maxsize=256)
+def _counter_summary(payload):
+    # Keyed by every channel byte, including channel ID and parent. Wait
+    # counters are a separate payload and are never shared or reconstructed.
+    vector = {}
+    active = False
+    for cid, parent, send, recv in _COUNTERS.iter_unpack(payload):
+        vector[cid] = (parent, send, recv)
+        if send or recv:
+            active = True
+    if len(vector) * _COUNTERS.size != len(payload):
+        return None, active  # duplicate IDs invalidate a progress history
+    return MappingProxyType(vector), active
+
+
 class ChannelMetrics:
     """Keep binary channel data compact until a decision needs its metrics."""
     __slots__ = ('payload', 'window_ns', 'wait_payload', 'tree_wait_payload', '_decoded')
@@ -75,6 +95,12 @@ class ChannelMetrics:
 
     def __reduce__(self):
         return (type(self), (self.payload, self.window_ns, self.wait_payload, self.tree_wait_payload))
+
+    def counter_summary(self):
+        """Use the fixed-width counters until the mutable dictionary view is exposed."""
+        if self._decoded is not None or type(self.payload) is not bytes:
+            return None
+        return _counter_summary(self.payload)
 
     def parents(self):
         return dict(CHANNEL_PARENTS.iter_unpack(self.payload))

@@ -63,8 +63,8 @@ class RankAdmission:
         return AdmissionEvidence(largest - excess[-1][0], delayed, confirmed, largest)
 
 
-def late_entry_set(states, durations, hosts, base_ms, slow_threshold):
-    """Test for multiple late entrants in *one* Ring collective.
+def late_entry_set(states, durations, hosts, base_ms, slow_threshold, *, allow_single=False):
+    """Test for multiple late entrants in *one* collective.
 
     A short duration alone can mean early completion. Require the long-lived
     peers on each entrant's host to have been waiting before its entry.
@@ -74,7 +74,7 @@ def late_entry_set(states, durations, hosts, base_ms, slow_threshold):
     envelope = base_ms * (1 + slow_threshold)
     short = sorted(r for r, d in durations.items() if 0 < d <= envelope)
     waiting = [r for r, d in durations.items() if d > envelope]
-    if len(short) < 2 or not waiting or len(short) + len(waiting) != len(durations):
+    if len(short) < (1 if allow_single else 2) or not waiting or len(short) + len(waiting) != len(durations):
         return (), None, None
     if (min(durations[r] for r in waiting) - max(durations[r] for r in short)
             <= base_ms * slow_threshold):
@@ -242,6 +242,37 @@ class IdleEntry:
         return None
 
 
+def fresh_arrivals(states, hosts, previous):
+    """Bound fresh local admission skew by idle time after the preceding call.
+
+    Compare clocks only within a host. Every host needs a witness. If a host
+    has no overlapping waiter or the preceding frontier is incomplete, the
+    absence of a late entrant cannot be established.
+    """
+    if not previous or previous.keys() != states.keys():
+        return None
+    by_host = {}
+    for r, e in states.items():
+        prior_start, prior = previous[r]
+        start, end = e.get('start_mono_ns'), e.get('mono_ns')
+        host = hosts.get(r)
+        if (not isinstance(host, str) or not host or
+                any(type(t) is not int or t < 0 for t in (prior_start, prior, start, end)) or prior_start > prior or
+                end - start != e.get('duration_ns') or start > end):
+            return None
+        by_host.setdefault(host, []).append((start, r))
+    fresh = {}
+    for peers in by_host.values():
+        if len(peers) < 2:
+            return None
+        start, r = max(peers)
+        if any(states[j]['mono_ns'] < start for _, j in peers):
+            return None
+        second = max(t for t, j in peers if j != r)
+        fresh[r] = max(0, start - max(second, previous[r][1])) / 1e6
+    return fresh
+
+
 def fresh_cohort(states, hosts, previous, base, cfg):
     """Verify a late cohort and bound the portion after its preceding calls."""
     if not previous or previous.keys() != states.keys() or base <= 0:
@@ -250,7 +281,10 @@ def fresh_cohort(states, hosts, previous, base, cfg):
     shortest, longest = min(durations.values()), max(durations.values())
     if longest <= base * (1 + cfg.slow_threshold) or longest - shortest <= cfg.beta * (longest - base):
         return None
-    ranks, status, _ = late_entry_set(states, durations, hosts, base, cfg.slow_threshold)
+    # The fresh path also checks the entrant's predecessor and requires
+    # independent confirmations. A singleton can use the same local
+    # admission and release evidence as a cohort.
+    ranks, status, _ = late_entry_set(states, durations, hosts, base, cfg.slow_threshold, allow_single=True)
     if status != 'verified_local_entry':
         return None
 
@@ -280,6 +314,11 @@ class AdmissionSupport:
         self.count = 0
         self.operations = deque(maxlen=16)
 
+    def reset(self):
+        self.last = None
+        self.count = 0
+        self.operations.clear()
+
     def observe(self, ranks, op, when, horizon_ns):
         if self.last:
             prior_ranks, prior_op, prior_time = self.last
@@ -296,3 +335,76 @@ def vote_horizon_ns(cfg):
     # Winners in adjacent windows can be almost two windows apart.
     # A timeout shorter than that must not make confirmation impossible.
     return min(cfg.baseline_s, max(2 * cfg.window_s, cfg.hang_s)) * 1e9
+
+
+class WindowSupport:
+    """A vote is one operation per distinct analysis window, never a poll.
+
+    The previous vote must still be in the live baseline horizon. Use only
+    rank 0's local clock, including when successive calls use different hosts.
+    """
+    def __init__(self):
+        self.last = None
+        self.count = 0
+        self.operations = deque(maxlen=16)
+
+    def reset(self):
+        self.last = None
+        self.count = 0
+        self.operations.clear()
+
+    def add(self, key, op, window, now, cfg):
+        if self.last:
+            old, prev_op, prev_window, start = self.last
+            if (old != key or op <= prev_op or window <= prev_window or
+                    not 0 < now - start <= vote_horizon_ns(cfg)):
+                self.reset()
+        self.last = key, op, window, now
+        self.operations.append(op)
+        self.count += 1
+        return self.count
+
+class EntrySkew:
+    """Retain repeated local delays below the configured whole-call gate.
+
+    A confirmed S1 still requires the operator's duration gate. Compare a
+    candidate with *its own* host peers, then require a matching duration
+    split over the complete group and ordinary service after admission.
+    """
+    def __init__(self):
+        self.reference = deque(maxlen=31)
+        self.votes = AdmissionSupport()
+
+    def observe(self, states, previous, hosts, base, cfg, op, warm):
+        gaps = fresh_arrivals(states, hosts, previous)
+        if not gaps:
+            return
+        rank = max(gaps, key=gaps.get)
+        fresh = gaps[rank]
+        durations = {r: e['duration_ns'] / 1e6 for r, e in states.items()}
+        hi = max(durations.values())
+        if not warm or hi <= base:
+            self.reference.append(fresh)
+            self.votes.reset()
+            return
+        # The operation baseline must already be warm. Its calibration
+        # length can exceed the separate, bounded local reference.
+        need = min(self.reference.maxlen, max(2, cfg.baseline_rounds))
+        if len(self.reference) < need or hi > (1 + cfg.slow_threshold) * base:
+            return
+        level = median(self.reference)
+        limit = max(base, level * (1 + cfg.slow_threshold))
+        if (fresh <= limit or durations[rank] > base
+                or any(g > limit for r, g in gaps.items() if r != rank)
+                or any(d - durations[rank] <= base for r, d in durations.items() if r != rank)):
+            return
+        if self.votes.last and self.votes.last[1] != op - 1:
+            self.votes.reset()
+        count = self.votes.observe((rank,), op, states[0]['mono_ns'], vote_horizon_ns(cfg))
+        if count == cfg.repeats:
+            return dict(kind='detected', roots=[], candidate_kind='S1', compute_candidates=[rank],
+                        evidence_scope='local_admission_skew', detections=count,
+                        entry_gap_ms=fresh, entry_baseline_ms=level, entry_limit_ms=limit,
+                        t_base_ms=base, t_max_ms=hi, t_min_ms=durations[rank],
+                        supporting_ops=list(self.votes.operations),
+                        reason='repeated fresh arrival skew below the configured operation threshold')

@@ -5,6 +5,7 @@ import argparse
 import collections
 import contextlib
 import json
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -18,13 +19,17 @@ import sys
 import time
 import zlib
 import functools
+import tempfile
 import fcntl
 import faulthandler
 
 SIZE = 2088
 HEAD = struct.Struct("<III4xQQQ32xII")
 IDENTITY = struct.Struct(f"<8xI4xQQ40xII{SIZE - HEAD.size}x")
-BATCH = 1024
+BATCH = 1024  # maximum number of records in one compressed stream part
+COMMIT_RECORDS = 4 * BATCH
+COMMIT_NS = 500_000_000
+PAGE_BYTES = 4096
 MAX_SEQ = (1 << 63) - 1
 PREFACE = b"CCLDMS01"
 
@@ -46,9 +51,85 @@ def settings():
 
 
 def post(p, item):
-    tmp = p.with_suffix(".part")
-    tmp.write_text(json.dumps(item, ensure_ascii=False, indent=2) + "\n")
-    os.replace(tmp, p)
+    # Concurrent read-only replays may publish independent reports. Do not
+    # share or truncate another process's temporary file.
+    fd, name = tempfile.mkstemp(dir=p.parent, prefix=p.name + ".", suffix=".part")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(item, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(name, p)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+# Single watcher, fixed inode: readers never need a lease on an inode
+# concurrently being renamed/unlinked on a remote filesystem. This is a
+# disposable hint, not a recovery checkpoint. A torn slot has no authority.
+_ACK = struct.Struct("<16sQQ")
+_SLOT = _ACK.size + 16
+
+
+def _slot(epoch, index, position):
+    body = _ACK.pack(bytes.fromhex(epoch), index, position)
+    return body + hashlib.blake2s(body, digest_size=16).digest()
+
+
+def checkpoint(path, item):
+    """Publish a retention hint only after the output and recovery checkpoint."""
+    post(path, item)
+    if item.get("error"):
+        return
+    try:
+        payload = b"".join(_slot(epoch, i, pos)
+                           for i, (epoch, pos) in enumerate(zip(item["epoch"], item["cursor"]))
+                           if type(pos) is int and 0 <= pos <= MAX_SEQ)
+        if len(payload) != len(item["epoch"]) * _SLOT:
+            return
+        fd = os.open(path.with_name("watch.ack"), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        try:
+            # Short writes are safe. Only intact records can advance retention.
+            os.pwrite(fd, payload, 0)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, TypeError, KeyError, struct.error):
+        # A missing hint pins more history. Do not acknowledge ahead of output.
+        return
+
+
+def read_ack(path, index, epoch):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            data = os.pread(fd, _SLOT, index * _SLOT)
+        finally:
+            os.close(fd)
+        if len(data) == _SLOT:
+            pos = _ACK.unpack_from(data)[2]
+            if data == _slot(epoch, index, pos):
+                return pos
+    except (OSError, ValueError, struct.error):
+        pass
+    return 0
+
+
+class AckPoller:
+    """At most one in-flight filesystem read per node, outside the collector."""
+    def __init__(self, path, index, epoch):
+        self.latest = 0
+        self.stop = threading.Event()
+
+        def update():
+            while not self.stop.is_set():
+                self.latest = read_ack(path, index, epoch)
+                self.stop.wait(0.25)
+
+        self.thread = threading.Thread(target=update, name="ccld-ack", daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(0.25)
 
 
 LENGTH = struct.Struct("<H")
@@ -125,7 +206,9 @@ class Window:
             CREATE TABLE parts(k TEXT,op INTEGER,lo INTEGER,part INTEGER,stamp INTEGER,body BLOB,
               UNIQUE(k,op,part));
             -- A reader can advance by committed part, without scanning retained payloads.
-            CREATE INDEX by_part ON parts(part);
+            -- Cover reader pinning without fetching every large payload.
+            CREATE INDEX by_part ON parts(part,k,lo,op);
+            CREATE INDEX by_stamp ON parts(k,stamp,lo);
             CREATE INDEX meta_by_part ON meta(part);
             CREATE TABLE pulse(epoch TEXT,head INTEGER,evicted INTEGER,unsafe INTEGER,drops INTEGER,sealed INTEGER);
             INSERT INTO pulse VALUES(lower(hex(randomblob(16))),0,0,0,0,0);
@@ -136,7 +219,7 @@ class Window:
         """
         )
         # Reserve half for a transient rollback journal and leave headroom for filesystem blocks.
-        self.limit = int((cfg["mib"] * (1 << 20) * 0.47) // 4096)
+        self.limit = int((cfg["mib"] * (1 << 20) * 0.47) // PAGE_BYTES)
         self.db.execute("PRAGMA max_page_count=" + str(self.limit))
         self.open = collections.defaultdict(set)
         self.high = {}
@@ -153,29 +236,28 @@ class Window:
         self.ttl = int(cfg["seconds"] * 1e9)
         self.origin = {}
         self.anchor_changes = {}
+        self.first_possible_expiry = self.last + self.ttl
         self.last_expire = self.last
+        self.commit_records = min(COMMIT_RECORDS, max(1, self.limit * PAGE_BYTES // (4 * SIZE)))
+        self.next_pressure_check = self.last
+        self.max_flush_ns = self.flush_ns = self.flush_count = 0
         self.watch = None
         self.ack = self.next_check = self.blocked = self.first_trim = 0
         self.pinned = {}
+        self.unread_evictions = 0
         self.epoch = self.db.execute("SELECT epoch FROM pulse").fetchone()[0]
 
-    def protect_reader(self, base, index):
-        # One atomic checkpoint per job. Never wait on the analyzer in the training path.
-        self.watch = Path(base) / "watch-status.json", index
+    def protect_reader(self, base, index, background=False):
+        path = Path(base) / "watch.ack"
+        self.watch = path, index
+        self.poller = AckPoller(path, index, self.epoch) if background else None
 
     def _advance_reader(self, now, force=False):
         if self.watch is None or (not force and now < self.next_check):
             return
         self.next_check = now + 250_000_000
-        path, i = self.watch
-        try:
-            row = json.loads(path.read_text())
-            if row["epoch"][i] != self.epoch:
-                return
-            pos = row["cursor"][i]
-            if type(pos) is not int or not self.ack < pos <= self.part:
-                return
-        except (IndexError, KeyError, ValueError, TypeError, OSError):
+        pos = self.poller.latest if self.poller else read_ack(*self.watch, self.epoch)
+        if not self.ack < pos <= self.part:
             return
         # Hold the full operation if its start straddles the acknowledged batch.
         # Query once per advancing checkpoint, not once per record.
@@ -202,6 +284,7 @@ class Window:
             self.starts.add(k)
         require(k in self.starts and k not in self.ended, "Record outside communicator lifetime")
         self.count += 1
+        stream_records = 0
         if kind in (1, 5, 8, 11):
             if kind in (8, 11):
                 self.ended.add(k)
@@ -248,27 +331,32 @@ class Window:
                 self.open[k].discard(seq)
             group = self.blocks.get(k)
             if group is None:
-                group = self.blocks[k] = [seq, seq, bytearray()]
+                group = self.blocks[k] = [seq, seq, bytearray(), 0]
             if seq < group[0]:
                 group[0] = seq
             if seq > group[1]:
                 group[1] = seq
             group[2].extend(compact(raw))
+            group[3] += 1
+            stream_records = group[3]
         self.used += 1
-        if self.used >= BATCH:
+        # Keep each payload readable by older versions while amortizing
+        # filesystem transactions across the active rank streams.
+        if self.used >= self.commit_records or stream_records >= BATCH:
             self.flush()
 
     def _next_trim(self, k, now):
         # Never cut through an observed, still-running operation.
         high = self.high[k]
         cut = high - self.cfg["ops"] if self.cfg["ops"] else 0
-        if self.ttl:
-            # Use local receipt times only. Stop at the first operation still in the time window.
+        if self.ttl and now >= self.first_possible_expiry:
+            # Completions can arrive out of issue order. Keep the entire prefix
+            # needed by the oldest operation with *any* record still in the TTL.
             first = self.db.execute(
-                "SELECT lo FROM parts WHERE k=? AND stamp>=? ORDER BY part LIMIT 1",
+                "SELECT min(lo) FROM parts WHERE k=? AND stamp>=?",
                 (k, now - self.ttl),
             ).fetchone()
-            cut = max(cut, first[0] - 1 if first else high)
+            cut = max(cut, first[0] - 1 if first[0] is not None else high)
         cut = min(cut, min(self.open[k], default=high + 1) - 1)
         if self.watch is not None and k in self.pinned and cut >= self.pinned[k]:
             self.blocked += 1
@@ -281,41 +369,86 @@ class Window:
         self.db.execute("DELETE FROM parts WHERE k=? AND op<=?", (k, cut))
         self.db.execute("INSERT OR REPLACE INTO cuts VALUES (?,?)", (k, cut))
 
-    def _reclaim(self):
+    def _reclaim(self, *, required=True):
         # At pressure remove only the oldest fully finished prefixes. Keep at least one op per stream.
         changed = {}
         with transaction_slot(self.path, writer=True), self.db:
-            for k in self.high:
-                stop = min(min(self.open[k], default=self.high[k]), self.high[k])
-                row = self.db.execute(
-                    "SELECT min(op),max(op) FROM parts WHERE k=? AND op<?", (k, stop)
-                ).fetchone()
-                if row[0] is None:
+            # Reclaim acknowledged data first. Only an actual allocation
+            # failure may evict unread rows, never speculative maintenance.
+            for allow_unread in (False, True):
+                if allow_unread and (changed or not required or not self.pinned):
+                    break
+                # The budget is shared. Select one node-local age boundary
+                # over *eligible* blocks, not one fraction of every domain.
+                # A recently created stream must not lose its warm-up just
+                # because another domain has hours of acknowledged traffic.
+                limits = {}
+                earliest = latest = None
+                for k, high in self.high.items():
+                    stop = min(min(self.open[k], default=high), high)
+                    # A terminal event in this transaction may refer to an
+                    # earlier, already acknowledged entry. It has no durable
+                    # part number yet, so no reader could have consumed it.
+                    if k in self.blocks:
+                        stop = min(stop, self.blocks[k][0])
+                    if not allow_unread:
+                        stop = min(stop, self.pinned.get(k, stop))
+                    lo, hi = self.db.execute(
+                        "SELECT min(part),max(part) FROM parts WHERE k=? AND op<?", (k, stop)
+                    ).fetchone()
+                    if lo is not None:
+                        limits[k] = stop
+                        earliest = lo if earliest is None else min(lo, earliest)
+                        latest = hi if latest is None else max(hi, latest)
+                if earliest is None:
                     continue
-                cut = row[0] + (row[1] - row[0]) // 8
-                self._delete(k, cut)
-                changed[k] = cut
-        require(changed, "Offline budget exhausted by pinned or in-flight evidence")
-        self.drop_through.update(changed)
-        self.pressure += 1
+                through = earliest + (latest - earliest) // 8
+                for k, stop in limits.items():
+                    cut, = self.db.execute(
+                        "SELECT max(op) FROM parts WHERE k=? AND op<? AND part<=?",
+                        (k, stop, through)).fetchone()
+                    if cut is not None and cut > self.drop_through[k]:
+                        self._delete(k, cut)
+                        changed[k] = cut
+                if allow_unread and changed:
+                    self.unread_evictions += 1
+        if changed:
+            self.drop_through.update(changed)
+            self.pressure += 1
+        else:
+            require(not required, "Offline budget exhausted by pinned or in-flight evidence")
+
+    def _reserve_pages(self, now):
+        # Once per commit interval, reclaim completed prefixes before an
+        # insertion can trigger a full transaction rollback on shared storage.
+        if now < self.next_pressure_check:
+            return
+        self.next_pressure_check = now + COMMIT_NS
+        pages = self.db.execute("PRAGMA page_count").fetchone()[0]
+        free = self.db.execute("PRAGMA freelist_count").fetchone()[0]
+        if pages - free >= (self.limit * 15) // 16:
+            self._reclaim(required=False)
 
     def flush(self, final=False):
         now = self.clock()
         expire = self.ttl and (now - self.last_expire >= min(self.ttl, 1_000_000_000) or final)
-        if not self.used and not expire:
+        if not self.used and not expire and not (final and self.gaps):
             return
         if self.watch is not None:
             self._advance_reader(now)
-            for k, (lo, hi, buf) in self.blocks.items():
+            for k, (lo, _, _, _) in self.blocks.items():
                 self.pinned[k] = min(lo, self.pinned.get(k, lo))
         self.part += 1
         # Group by stream so channel layouts and headers share the same compression dictionary.
         batch = [
-            (k, hi, lo, self.part, now, zlib.compress(b, 1)) for k, (lo, hi, b) in self.blocks.items()
+            (k, hi, lo, self.part, now, zlib.compress(b, 1))
+            for k, (lo, hi, b, _) in self.blocks.items()
         ]
         metadata = [
             (k, t, zlib.compress(compact(blob), 1), self.part) for (k, t), blob in self.meta.items()
         ]
+        if self.used:
+            self._reserve_pages(now)
         for attempt in range(12):
             changed = {}
             try:
@@ -324,6 +457,12 @@ class Window:
                         "UPDATE pulse SET head=?,unsafe=?,drops=?",
                         (self.part, len(self.gaps), self.dropped),
                     )
+                    if self.gaps:
+                        # Publish the identities with the warning, even when the
+                        # offending record itself was older than the cutoff.
+                        self.db.execute("CREATE TABLE IF NOT EXISTS unsafe_streams(k TEXT PRIMARY KEY) WITHOUT ROWID")
+                        self.db.executemany("INSERT OR IGNORE INTO unsafe_streams VALUES (?)",
+                                            ((k,) for k in self.gaps))
                     self.db.executemany(
                         "INSERT OR REPLACE INTO anchors VALUES (?,?,?)",
                         ((k, *v) for k, v in self.anchor_changes.items()),
@@ -348,6 +487,10 @@ class Window:
                 self._reclaim()
         self.used = 0
         self.last = now
+        elapsed = self.clock() - now
+        self.flush_count += 1
+        self.flush_ns += elapsed
+        self.max_flush_ns = max(self.max_flush_ns, elapsed)
         if expire:
             self.last_expire = now
         self.anchor_changes.clear()
@@ -396,7 +539,11 @@ class Window:
             "ambiguous_streams": sorted(self.gaps),
             "late_after_cut": self.late,
             "pressure_evictions": self.pressure,
+            "unread_pressure_evictions": self.unread_evictions,
             "db_bytes": self.path.stat().st_size,
+            "commit_count": self.flush_count,
+            "commit_total_ms": self.flush_ns / 1e6,
+            "commit_max_ms": self.max_flush_ns / 1e6,
             "parts": db.execute("SELECT count(*) FROM parts").fetchone()[0],
             "origin": {f"{k:016x}": v for k, v in self.origin.items()},
             "cuts": dict(db.execute("SELECT k,cut FROM cuts")),
@@ -405,13 +552,30 @@ class Window:
         return result
 
 
+def _death_notification(selector, process, handles):
+    """Wake the receiver on process exit even when no new socket data arrives.
+
+    A descriptor only wakes the selector. Exit still requires the original
+    peer identity including its start time, never a readiness indication alone.
+    """
+    if process is None or not hasattr(os, "pidfd_open"):
+        return None
+    try:
+        handle = handles.enter_context(os.fdopen(os.pidfd_open(process[0]), 'rb', buffering=0))
+        selector.register(handle, selectors.EVENT_READ, "exit")
+        return handle
+    except (OSError, ValueError):
+        return None
+
+
 def receive_frames(sockpath, stopped, emit):
     from ccld.tools.live_transport import process_exited, rank_stream_lost_record
     from ccld.tools.wait_observation import peer_process
 
     # EOF identifies a stream closure. The owning process can still be
     # tearing down. Confirm its identity and exit without stalling other sockets.
-    with selectors.DefaultSelector() as sel, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+    with contextlib.ExitStack() as handles, selectors.DefaultSelector() as sel, \
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
         srv.bind(str(sockpath))
         srv.listen(256)
         srv.setblocking(False)
@@ -421,23 +585,33 @@ def receive_frames(sockpath, stopped, emit):
         closing = []
         host = socket.gethostname().encode()[:63]
         deadline = None
+        retry = 0.001
         while True:
             if stopped() and deadline is None:
                 deadline = time.monotonic() + 10
-            events = sel.select(0.05)
+            # On kernels without pidfds, retry only outstanding EOFs.
+            # Exponential backoff is an I/O policy, never a fault threshold.
+            waiting = any(item[-1] is None for item in closing)
+            events = sel.select(retry if waiting else 0.05)
+            retry = min(0.05, retry * 2) if waiting and not events else 0.001
             now = time.monotonic()
             for peer_state in closing[:]:
-                process, ranks, until, partial = peer_state
+                process, ranks, until, partial, handle = peer_state
                 exited = process_exited(process)
                 if exited or now >= until:
                     emit(b"".join(rank_stream_lost_record(identity, op, exited, host, partial=partial)
                                   for identity, op in ranks.items()))
+                    if handle is not None:
+                        sel.unregister(handle)
+                        handle.close()
                     closing.remove(peer_state)
             if stopped() and not events and not active and not closing:
                 break
             if deadline and now > deadline:
                 raise ValueError("Offline streams did not drain")
             for key, _ in events:
+                if key.data == "exit":
+                    continue
                 peer = key.fileobj
                 if peer is srv:
                     stream, _ = srv.accept()
@@ -449,7 +623,16 @@ def receive_frames(sockpath, stopped, emit):
                 if not block:
                     require(seen and (not tail or ranks), "Interrupted or unregistered socket stream")
                     if ranks:
-                        closing.append((process, ranks, now + 1 if process else now, bool(tail)))
+                        if process is not None and not process_exited(process):
+                            notice = _death_notification(sel, process, handles)
+                            closing.append((process, ranks, now + 1, bool(tail), notice))
+                            retry = 0.001
+                        else:
+                            # Capture the proven loss now, before waiting for
+                            # an unrelated peer to flush its last snapshot.
+                            emit(b"".join(rank_stream_lost_record(identity, op, process is not None,
+                                                               host, partial=bool(tail))
+                                          for identity, op in ranks.items()))
                     sel.unregister(peer)
                     del active[peer]
                     peer.close()
@@ -478,6 +661,29 @@ def receive_frames(sockpath, stopped, emit):
 RECEIVE_BYTES = 128 << 20
 RECEIVE_FRAMES = 128
 RECEIVE_BLOCKS = 4096
+_RECEIVE_MEMBER = struct.Struct("<II")  # Stored bytes, uncompressed bytes.
+
+
+def _receive_members(page):
+    """Stream one logical packet at a time, even on very compressible pages."""
+    pos = 0
+    view = memoryview(page)
+    while pos < len(page):
+        require(pos + _RECEIVE_MEMBER.size <= len(page), "Truncated offline receive header")
+        length, raw_size = _RECEIVE_MEMBER.unpack_from(view, pos)
+        pos += _RECEIVE_MEMBER.size
+        require(0 < length <= raw_size <= RECEIVE_FRAMES * SIZE and raw_size % SIZE == 0
+                and pos + length <= len(page), "Invalid offline receive length")
+        part = view[pos:pos + length]
+        pos += length
+        if raw_size == length:
+            yield part.tobytes()
+        else:
+            stream = zlib.decompressobj()
+            raw = stream.decompress(part, raw_size + 1)
+            require(stream.eof and not stream.unused_data and len(raw) == raw_size,
+                    "Damaged compressed offline receive packet")
+            yield raw
 
 
 def drain(store, receive):
@@ -485,34 +691,53 @@ def drain(store, receive):
     # filesystem transactions. Only the consumer thread owns SQLite.
     ready = threading.Condition()
     pending = collections.deque()
-    used = peak = compressed = 0
+    used = peak = compressed = merged = peak_pages = 0
     done = False
     errors = []
+    # A slot is a storage page, not a socket read or a compression packet.
+    # Fill each page to at least its average byte share before starting
+    # another. A short idle flush is readable immediately. Never wait for
+    # the page to fill or concatenate expanded pages on the consumer.
+    page_target = (RECEIVE_BYTES + RECEIVE_BLOCKS - 1) // RECEIVE_BLOCKS
 
     def enqueue(block):
-        nonlocal peak, used, compressed
-        # Coalesce small writes. Compress bursts only when storage falls
-        # behind. Bound both resident payload and the total pending work.
+        nonlocal peak, used, compressed, merged, peak_pages
+        size = len(block)
+        require(size % SIZE == 0, "Partial offline receive record")
         with ready:
             pack = len(pending) >= 8
         if pack:
-            block = zlib.compress(block, 1)
-            compressed += 1
+            encoded = zlib.compress(block, 1)
+            if len(encoded) < size:
+                block = encoded
+                compressed += 1
+        total = _RECEIVE_MEMBER.size + len(block)
         with ready:
-            require(used + len(block) <= RECEIVE_BYTES and len(pending) < RECEIVE_BLOCKS,
-                    "Offline receive queue exhausted; coverage incomplete")
-            pending.append((block, pack))
-            used += len(block)
+            append = pending and len(pending[-1]) < page_target
+            require(used + total <= RECEIVE_BYTES and (append or len(pending) < RECEIVE_BLOCKS),
+                    f"Offline receive queue exhausted with {used} bytes in {len(pending)} blocks; coverage incomplete")
+            if append:
+                merged += 1
+            else:
+                pending.append(bytearray())
+                peak_pages = max(peak_pages, len(pending))
+            pending[-1].extend(_RECEIVE_MEMBER.pack(len(block), size))
+            pending[-1].extend(block)
+            used += total
             peak = max(peak, used)
             ready.notify()
 
     def pump():
         buf = bytearray()
+        chunk = RECEIVE_FRAMES * SIZE
 
         def emit(data):
             if data:
                 buf.extend(data)
-            if buf and (not data or len(buf) >= RECEIVE_FRAMES * SIZE):
+                while len(buf) >= chunk:
+                    enqueue(bytes(memoryview(buf)[:chunk]))
+                    del buf[:chunk]
+            elif buf:
                 enqueue(bytes(buf))
                 buf.clear()
 
@@ -536,20 +761,29 @@ def drain(store, receive):
             if errors:
                 raise errors[0]
             if pending:
-                block, packed = pending.popleft()
-                used -= len(block)
+                page = pending.popleft()
+                used -= len(page)
             elif done:
                 break
             else:
-                block, packed = b"", False
-        if packed:
-            block = zlib.decompress(block)
-        for off in range(0, len(block), SIZE):
-            store.ingest(block[off : off + SIZE])
-        if time.monotonic_ns() - store.last > 500_000_000:
+                page = None
+        # Amortize network filesystem commits across concurrent streams when
+        # the writer has a backlog. The per-stream decode limit, max commit
+        # age and bounded input queue stay unchanged. No larger transaction
+        # on a small store (reserve room for the rollback journal).
+        if isinstance(store, Window):
+            streams = min(16, len(store.starts) - len(store.ended))
+            room = max(1, store.limit * PAGE_BYTES // (4 * SIZE))
+            target = max(COMMIT_RECORDS, streams * BATCH) if pending else COMMIT_RECORDS
+            store.commit_records = min(target, room)
+        for block in _receive_members(page) if page else ():
+            for off in range(0, len(block), SIZE):
+                store.ingest(block[off : off + SIZE])
+        if time.monotonic_ns() - store.last > COMMIT_NS:
             store.flush()
     reader.join()
-    return {"receive_peak_bytes": peak, "receive_compressed_blocks": compressed}
+    return {"receive_peak_bytes": peak, "receive_compressed_blocks": compressed,
+            "receive_peak_blocks": peak_pages, "receive_merged_blocks": merged}
 
 
 def serve(base, index, sockpath, released=None):
@@ -564,7 +798,7 @@ def serve(base, index, sockpath, released=None):
     )
     store = Window(folder / "recent.sqlite", cfg)
     if json.loads((base / "auto.json").read_text()).get("watch"):
-        store.protect_reader(base, index)
+        store.protect_reader(base, index, background=True)
     stop = False
 
     def close(*_):
@@ -581,16 +815,46 @@ def serve(base, index, sockpath, released=None):
             stop = True
         return stop
 
-    receive_stats = drain(store, lambda emit: receive_frames(sockpath, stopped, emit))
-    sockpath.unlink(missing_ok=True)
-    report = store.finish()
+    try:
+        receive_stats = drain(store, lambda emit: receive_frames(sockpath, stopped, emit))
+        sockpath.unlink(missing_ok=True)
+        report = store.finish()
+    finally:
+        if store.watch and store.poller:
+            store.poller.close()
     faulthandler.cancel_dump_traceback_later()
     report.update(receive_stats)
     post(folder / "status.json", report)
     print("CCLD_OFFLINE_CLOSED", report["received"], flush=True)
 
 
-def readers(base, n, stack):
+def stream_manifest(db):
+    """Validate terminal identities independently of the stored coverage flag."""
+    streams, ends = {}, {}
+    for k, kind, blob in db.execute("SELECT k,kind,raw FROM meta WHERE kind IN (1,8,11) ORDER BY k,kind"):
+        (raw,) = unpack(blob)
+        magic, version, t, c, _, _, r, nr = HEAD.unpack_from(raw)
+        require(magic == 0x444C4343 and version == 1 and t == kind and r < nr
+                and k == tag_for(c, r), "Inconsistent stream identity")
+        if kind == 1:
+            streams[k] = nr
+        else:
+            require(streams.get(k) == nr and k not in ends, "Unknown or duplicate terminal record")
+            ends[k] = kind
+    return streams, ends
+
+
+def unsafe_streams(db, count):
+    if not count:
+        return set()
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='unsafe_streams'").fetchone():
+        return None  # Older files have only an aggregate count.
+    keys = {k for k, in db.execute("SELECT k FROM unsafe_streams")}
+    require(len(keys) == count, "Ambiguous stream identities incomplete")
+    return keys
+
+
+def readers(base, n, stack, excluded=None):
     sources = []
     cuts = collections.defaultdict(int)
     world = {}
@@ -608,15 +872,17 @@ def readers(base, n, stack):
             and rep["streams"],
             f"node {i} missing records or different settings",
         )
-        require(
-            not rep["ambiguous_streams"] and not rep["unfinished_streams"],
-            f"node {i} interrupted or ambiguous stream, no automatic attribution",
-        )
+        if excluded is None:
+            require(
+                not rep["ambiguous_streams"] and not rep["unfinished_streams"],
+                f"node {i} interrupted or ambiguous stream, no automatic attribution",
+            )
         path = (folder / "recent.sqlite").absolute()
         require(path.stat().st_size == rep["db_bytes"], "Truncated store")
         db = stack.enter_context(
             contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True))
         )
+        db.execute("BEGIN")
         require(db.execute("PRAGMA quick_check").fetchone() == ("ok",), "Damaged offline store")
         require(
             db.execute("SELECT count(*) FROM parts").fetchone()[0] == rep["parts"],
@@ -630,21 +896,37 @@ def readers(base, n, stack):
             else:
                 comm = k.split("/")[0]
                 cuts[comm] = max(cuts[comm], cut)
-        for k, data in db.execute("SELECT k,raw FROM meta WHERE kind=1"):
-            (raw,) = unpack(data)
-            _, _, t, c, _, _, r, nr = HEAD.unpack_from(raw)
-            comm = f"{c:016x}"
+        streams, ends = stream_manifest(db)
+        unfinished = streams.keys() - ends.keys()
+        losses = {k for k, kind in ends.items() if kind == 11}
+        ambiguous = {k.removesuffix("/p2p") for k in rep["ambiguous_streams"]}
+        head, unsafe, drops, sealed = db.execute("SELECT head,unsafe,drops,sealed FROM pulse").fetchone()
+        unsafe_keys = unsafe_streams(db, unsafe)
+        require(head == rep["watch_head"] and drops == rep["source_drops"]
+                and unsafe == len(rep["ambiguous_streams"]) and ambiguous <= streams.keys()
+                and (unsafe_keys is None or unsafe_keys == set(rep["ambiguous_streams"]))
+                and len(streams) == rep["streams"] and len(unfinished) == rep["unfinished_streams"]
+                and len(losses) == rep.get("rank_stream_losses", 0)
+                and sealed == (-1 if unfinished or ambiguous else 1),
+                f"node {i} terminal manifest or seal mismatch")
+        if excluded is not None:
+            for key in sorted(unfinished | ambiguous | losses):
+                c = key.split("/")[0]
+                excluded[c] = "missing, lost or ambiguous rank stream"
+        for k, nr in streams.items():
+            comm, rank = k.split("/")
             require(
-                k not in seen and k == f"{comm}/{r}" and t == 1 and world.setdefault(comm, nr) == nr,
+                k not in seen and world.setdefault(comm, nr) == nr,
                 "Duplicate or inconsistent initialization",
             )
             seen.add(k)
-            registered[comm].add(r)
+            registered[comm].add(int(rank))
         sources.append(db)
-    require(
-        seen and all(len(registered[c]) == nr for c, nr in world.items()),
-        "Missing communicator member",
-    )
+    require(seen, "No registered streams")
+    for c, nr in world.items():
+        if len(registered[c]) != nr:
+            require(excluded is not None, "Missing communicator member")
+            excluded[c] = "missing communicator member"
     return sources, cuts, world, reports
 
 
@@ -683,6 +965,8 @@ def review(base, n, extras, export=None):
     p = argparse.ArgumentParser()
     a.add_decision_arguments(p)
     add_output_arguments(p)
+    p.add_argument("--complete-domains", action="store_true",
+                   help="replay only verified complete domains of a closed archive; gaps still return 2")
     args = p.parse_args(["--baseline-ms", "1", "--baseline-scope", "signature", *extras])
     cfg = a.decision_config(p, args, True)
     maps = RankMaps(args.rank_map)
@@ -692,7 +976,9 @@ def review(base, n, extras, export=None):
         "communicators": {},
     }
     with contextlib.ExitStack() as stack:
-        dbs, cuts, world, reports = readers(base, n, stack)
+        excluded = {}
+        dbs, cuts, world, reports = readers(base, n, stack, excluded if args.complete_domains else None)
+        report["complete_domains_only"] = args.complete_domains
         report["pressure_evictions"] = sum(x["pressure_evictions"] for x in reports)
         report["source_drops"] = sum(x["source_drops"] for x in reports)
         if export:
@@ -701,9 +987,14 @@ def review(base, n, extras, export=None):
         total = 0
         output = []
         for c in sorted(world):
+            if c in excluded:
+                report["communicators"][c] = {"incomplete": True, "members": world[c]}
+                continue
             rows = []
             ops = set()
-            done = collections.Counter()
+            full = (1 << world[c]) - 1
+            completed_members = {}
+            entered_members = {}
 
             for i, db in enumerate(dbs):
                 decoder = WaitDecoder(defer_channels=True)
@@ -717,6 +1008,10 @@ def review(base, n, extras, export=None):
                         e = decoder.consume(raw)
                         if e is None:
                             continue
+                        require(e["comm_hash"] == c and e["world_size"] == world[c],
+                                "Inconsistent communicator identity")
+                        if args.complete_domains and e["event"] in ("coverage_gap", "dropped"):
+                            excluded[c] = "source reported missing evidence"
                         if not e.get("native_p2p") and e["event"] in (
                             "entered",
                             "complete",
@@ -725,8 +1020,12 @@ def review(base, n, extras, export=None):
                         ):
                             op = e["op_count"]
                             ops.add(op)
-                            if e["event"] == "complete":
-                                done[op] += 1
+                            if e["event"] == "complete" or (args.complete_domains and e["event"] == "entered"):
+                                index = entered_members if e["event"] == "entered" else completed_members
+                                bit = 1 << e["rank"]
+                                if index.get(op, 0) & bit:
+                                    excluded[c] = "duplicate member event"
+                                index[op] = index.get(op, 0) | bit
 
                         rows.append(e)
                     decoder.finish()
@@ -755,7 +1054,7 @@ def review(base, n, extras, export=None):
                 "first": min(ops, default=None),
                 "last": max(ops, default=None),
                 "operations": len(ops),
-                "complete": sum(1 for op in ops if done[op] == world[c]),
+                "complete": sum(1 for op in ops if completed_members.get(op) == full),
                 "members": world[c],
             }
             item["rank0_span_s"] = round((max(rank0) - min(rank0)) / 1e9, 6) if rank0 else None
@@ -773,20 +1072,20 @@ def review(base, n, extras, export=None):
                 )
             report["communicators"][c] = item
             total += len(ops)
+            if args.complete_domains and any(
+                    entered_members.get(op) != full or completed_members.get(op) != full for op in ops):
+                excluded[c] = "incomplete collective membership in retained suffix"
+            if c in excluded:
+                item["incomplete"] = True
+                continue
             if ops and (len(ops) != max(ops) - min(ops) + 1 or min(ops) != cuts[c] + 1):
-                output.append(
-                    {
-                        "comm_hash": c,
-                        "category": "coverage_gap",
-                        "kind": "undetermined",
-                        "roots": [],
-                        "reason": "noncontiguous retained operation numbers",
-                    }
-                )
+                require(not export, "Noncontiguous operation numbers, export refused")
+                excluded[c] = "noncontiguous retained operation numbers"
                 item["incomplete"] = True
                 continue
             # This analyzer runs in a dedicated CLI process. Keep the stock detector and only
             # restore rank-0's window phase. Never reuse an anchor for a different warmup policy.
+            first_result = len(output)
             anchor = anchors.get(c)
             if anchor and cuts[c] and not cfg.slow_warmup_ops:
                 stock = a.SlowWindows
@@ -804,10 +1103,28 @@ def review(base, n, extras, export=None):
                     a.SlowWindows = stock
             else:
                 output.extend(a.analyze(rows, cfg, rank_maps=maps))
-        require(total, "No retained collective operation available for replay")
-        post(base / "retention.json", report)
+            # Valid signatures and rank-exit evidence survive an incomplete
+            # tail. Their presence does not certify completion coverage.
+            if item["complete"] != len(ops):
+                item["incomplete"] = True
+                item["first_incomplete"] = min(op for op in ops if completed_members.get(op) != full)
+                if not any(r.get("category") in ("coverage_gap", "rank_liveness")
+                           for r in output[first_result:]):
+                    output.append(dict(comm_hash=c, op_count=item["first_incomplete"],
+                                       category="coverage_gap", kind="undetermined", roots=[],
+                                       reason="closed rank streams lack complete collective records"))
+        require(total or excluded, "No retained collective operation available for replay")
+        for c, reason in sorted(excluded.items()):
+            report["communicators"][c]["reason"] = reason
+            output.append(dict(comm_hash=c, category="coverage_gap", kind="undetermined",
+                               roots=[], reason=reason))
+        report["coverage_ok"] = not (excluded or report["source_drops"]
+            or any(r.get("rank_stream_losses") for r in reports)
+            or any(r.get("category") == "coverage_gap" for r in output))
+        post(base / ("retention-complete-domains.json" if args.complete_domains else "retention.json"), report)
         for line in format_rows(output, maps, args):
             print(line, flush=True)
+        return report["coverage_ok"]
 
 
 def main():
@@ -815,7 +1132,18 @@ def main():
     mode = sys.argv[1]
     os.umask(0o077)
     if mode == "serve":
-        serve(base, int(sys.argv[2]), Path(sys.argv[3]))
+        # The launcher owns this child. A Python SIGTERM handler cannot
+        # diagnose a main thread blocked inside a filesystem call. Register
+        # the native stack dumper before publishing readiness, on local disk.
+        path = Path(sys.argv[3])
+        if len(sys.argv) == 5 and sys.argv[4] == "--local-stack":
+            require(path.parent.stat().st_uid == os.getuid()
+                    and not path.parent.stat().st_mode & 0o077, "Private socket directory required")
+            with path.with_suffix(".stack").open("xb") as trace:
+                faulthandler.register(signal.SIGUSR1, file=trace, all_threads=True)
+                serve(base, int(sys.argv[2]), path)
+        else:
+            serve(base, int(sys.argv[2]), path)
     elif mode in ("replay", "export"):
         sys.path.insert(0, os.environ["CCLD_HOME"])
         n = json.loads((base / "job.json").read_text())["nodes"]
@@ -826,7 +1154,10 @@ def main():
             review(base, n, [], partial)
             partial.rename(dest)
         else:
-            review(base, n, sys.argv[2:])
+            if not review(base, n, sys.argv[2:]):
+                print("CCL-D replay: incomplete coverage, inspect coverage gaps and retention report",
+                      file=sys.stderr)
+                raise SystemExit(2)
     else:
         raise ValueError("Use deploy.py replay or rolling.py export NEW_DIRECTORY")
 

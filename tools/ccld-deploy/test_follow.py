@@ -173,7 +173,11 @@ class Tests(unittest.TestCase):
         self.until(self.state.exists)
         import signal
 
-        p.send_signal(signal.SIGSTOP)
+        # Do not stop the reader in a shared file lock. This test simulates
+        # analysis falling behind between snapshots, not lock-holder failure.
+        with rolling.transaction_slot(self.w.path, writer=True):
+            p.send_signal(signal.SIGSTOP)
+            os.waitpid(p.pid, os.WUNTRACED)
         for op in range(1, 14):
             self.pair(op)
         p.send_signal(signal.SIGCONT)
@@ -236,9 +240,20 @@ class Tests(unittest.TestCase):
         self.seal(1)
         self.assertEqual(self.start().wait(5), 2)
         self.assertEqual(load(self.state)["cursor"], [0])
+        self.assertEqual(load(self.state)["evaluated_cursor"], [0])
+        self.assertEqual(load(self.state)["read_cursor"], [self.w.part])
         self.assertEqual(load(self.state)["state"], "error")
         self.assertEqual(self.rows()[0]["category"], "coverage_gap")
         self.assertFalse(self.rows()[0]["roots"])
+
+    def test_sealed_missing_member_is_not_a_live_hang(self):
+        self.w.ingest(event(2, 0, 1, 100))
+        self.w.ingest(event(3, 0, 1, 2_000_000_100, 2_000_000_000))
+        self.seal(1)
+        self.assertEqual(self.start().wait(5), 2)
+        self.assertFalse(load(self.state)["coverage_ok"])
+        self.assertTrue(any(r["category"] == "coverage_gap" for r in self.rows()))
+        self.assertFalse(any(r.get("roots") for r in self.rows()))
 
     def test_crash_after_output_before_checkpoint(self):
         # Retain a complete but not checkpointed result and a torn last line.
@@ -251,7 +266,7 @@ class Tests(unittest.TestCase):
         self.until(lambda: any(r.get("kind") == "H1" for r in self.rows()))
         proc.kill()
         proc.wait()
-        rolling.post(self.state, initial)
+        rolling.checkpoint(self.state, initial)
         with self.file.open("ab") as f:
             f.write(b'{"kind":')
         proc = self.start()
@@ -279,14 +294,14 @@ class Tests(unittest.TestCase):
             self.pair(op)
         self.assertEqual(self.w.db.execute("SELECT count(*) FROM cuts").fetchone()[0], 0)
         self.assertGreater(self.w.blocked, 0)
-        rolling.post(self.state, dict(epoch=["unrelated"], cursor=[self.w.part]))
+        rolling.checkpoint(self.state, dict(epoch=["unrelated"], cursor=[self.w.part]))
         self.w._advance_reader(self.w.clock(), True)
         self.assertEqual(self.w.ack, 0)
-        rolling.post(self.state, dict(epoch=[self.w.epoch], cursor=[self.w.part - 4]))
+        rolling.checkpoint(self.state, dict(epoch=[self.w.epoch], cursor=[self.w.part - 4]))
         self.w._advance_reader(self.w.clock(), True)
         self.pair(15)
         self.assertEqual(set(self.w.drop_through.values()), {10})
-        rolling.post(self.state, dict(epoch=[self.w.epoch], cursor=[self.w.part]))
+        rolling.checkpoint(self.state, dict(epoch=[self.w.epoch], cursor=[self.w.part]))
         self.w._advance_reader(self.w.clock(), True)
         self.pair(16)
         self.assertEqual(set(self.w.drop_through.values()), {12})
@@ -315,6 +330,7 @@ class Tests(unittest.TestCase):
             self.w.ingest(event(4, 0, n, n * 100 + 1, 1)[:296] + rng.randbytes(1792))
         self.w.flush()
         self.assertGreater(self.w.pressure, 0)
+        self.assertGreater(self.w.unread_evictions, 0)
         self.assertGreater(self.w.db.execute("SELECT evicted FROM pulse").fetchone()[0], 0)
         self.assertLessEqual(self.w.path.stat().st_size, self.w.limit * 4096)
 
@@ -327,6 +343,77 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.start().wait(5), 2)
         self.assertFalse(load(self.state)["coverage_ok"])
         self.assertTrue("boundary" in self.rows()[0]["reason"])
+
+
+class StaggeredReaders(unittest.TestCase):
+    def replay(self, lagging, missing=False):
+        from contextlib import ExitStack
+        from dataclasses import asdict
+        from unittest.mock import patch
+        from ccld.analyzer.ccld_analyze import Config
+        from ccld.analyzer.live import Communicator
+        from follow import Journal, monitor
+
+        class Delayed(Reader):
+            pulls = 0
+
+            def batch(self, target=None, span=None):
+                self.pulls += 1
+                if self.pulls > 9:
+                    return super().batch(target, span)
+                # Only the registration is visible while this node is late.
+                end, _, meta, parts, _, drops = super().batch(
+                    min(1, target) if target is not None else 1, span
+                )
+                return end, 1, meta, parts, False, drops
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base = Path(tmp)
+            readers = []
+            for rank in (0, 1):
+                folder = base / "rolling" / f"node-{rank}"
+                folder.mkdir(parents=True)
+                w = rolling.Window(folder / "recent.sqlite", dict(ops=128, seconds=0, mib=16))
+                stack.callback(w.db.close)
+                w.ingest(event(1, rank, 0, 1))
+                w.flush()
+                for op in range(1, 65):
+                    if not (missing and rank == lagging and op == 5):
+                        w.ingest(event(2, rank, op, op * 100))
+                        w.ingest(event(4, rank, op, op * 100 + 2, 2))
+                    if op % 4 == 0:
+                        w.flush()
+                w.ingest(event(8, rank, 64, 9000))
+                w.finish()
+                reader = (Delayed if rank == lagging else Reader)(folder)
+                stack.callback(reader.db.close)
+                readers.append(reader)
+            config = Config(baseline_scope="signature")
+            out = stack.enter_context((base / "watch.jsonl").open("a+b"))
+            journal = Journal(base, out, asdict(config))
+            deadline = time.monotonic() + 3
+            with patch.object(Communicator, "MAX_PENDING", 16):
+                rc = monitor(base, readers, journal, config, .001, lambda: time.monotonic() > deadline)
+            out.flush()
+            rows = [json.loads(s) for s in (base / "watch.jsonl").read_text().splitlines()]
+            return rc, load(base / "watch-status.json"), rows
+
+    def test_skew_keeps_unread_rows_durable_on_either_node(self):
+        for lagging in (0, 1):
+            with self.subTest(lagging=lagging):
+                rc, status, rows = self.replay(lagging)
+                self.assertEqual(rc, 0)
+                self.assertTrue(status["coverage_ok"])
+                self.assertEqual(status["cursor"], status["committed"])
+                self.assertEqual(status["events_since_rebuild"]["complete"], 128)
+                self.assertEqual(rows, [])
+
+    def test_actual_missing_operation_still_reports_a_gap(self):
+        rc, status, rows = self.replay(1, missing=True)
+        self.assertEqual(rc, 2)
+        self.assertFalse(status["coverage_ok"])
+        self.assertTrue(any(r["category"] == "coverage_gap" for r in rows))
+        self.assertTrue(all(not r.get("roots") for r in rows))
 
 
 if __name__ == "__main__":
