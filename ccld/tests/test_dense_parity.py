@@ -183,7 +183,9 @@ class DeviceEvidence(unittest.TestCase):
                 for r, value in enumerate(counts)
             ]
             registrations = [dict(event(r, "comm_init", op=0), world_size=len(counts)) for r in range(len(counts))]
-            for output in views(registrations + records, Config(hang_s=1)):
+            early = [dict(e, mono_ns=e['mono_ns'] - 10**9, duration_ns=e['duration_ns'] - 10**9)
+                     for e in records]
+            for output in views(registrations + early + records, Config(hang_s=1)):
                 (row,) = output
                 self.assertEqual(row["roots"], wanted)
                 self.assertEqual(row["kind"], "H3" if wanted else "undetermined")

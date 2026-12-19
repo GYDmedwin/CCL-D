@@ -8,11 +8,11 @@ from statistics import median
 
 if __package__:
     from .admission import vote_horizon_ns
-    from .clock_bounds import rank_clock_shifts
+    from .clock_bounds import ClockBounds, rank_clock_shifts
     from .service_evidence import _offsets, _series
 else:
     from admission import vote_horizon_ns
-    from clock_bounds import rank_clock_shifts
+    from clock_bounds import ClockBounds, rank_clock_shifts
     from service_evidence import _offsets, _series
 
 
@@ -38,10 +38,73 @@ def _local_residuals(states, hosts, previous):
     return residuals
 
 
-def entry_bounds(states, hosts, previous, anchors, late, clocks=None, *, origin=None, ordered=None):
+class _Projection:
+    """Retain the *same* observer intervals used to compute relative shifts."""
+    def __init__(self, clocks):
+        self.clocks = clocks
+        self.observed = {}
+
+    def offset(self, host, start, end):
+        value = self.clocks.offset(host, start, end)
+        self.observed[host] = value
+        return value
+
+    def consistent(self, states, hosts, anchors):
+        """Each completed AllReduce must contain a common instant.
+
+        Testing every host against rank zero is insufficient: a broad
+        reference interval can overlap two mutually disjoint peers. Use
+        the common observer coordinate *before* subtracting the reference
+        interval, whose uncertainty is shared across the projections.
+        Extrapolate each current bound back to each historical call with
+        an outward drift margin. This test can only veto a projection.
+        """
+        local = {}
+        for r, event in states.items():
+            h = hosts[r]
+            start, end = event['start_mono_ns'], event['mono_ns']
+            a, b, _ = local.get(h, (start, end, 0))
+            local[h] = max(a, start), min(b, end), 0
+        if not self._overlap(local):
+            return False
+        d = ClockBounds.DRIFT_DIVISOR
+        seen = set()
+        for seq, group in anchors:
+            if seq in seen or group.keys() != states.keys():
+                return False
+            seen.add(seq)
+            local = {}
+            for r, (start, end, host) in group.items():
+                now = states[r]
+                if (host != hosts[r] or seq >= now['op_count']
+                        or not 0 <= start < end <= now['start_mono_ns']):
+                    return False
+                pad = (now['mono_ns'] - start + d - 1) // d
+                a, b, margin = local.get(host, (start, end, 0))
+                local[host] = max(a, start), min(b, end), max(margin, pad)
+            if not self._overlap(local):
+                return False
+        return True
+
+    def _overlap(self, local):
+        left = right = None
+        for host, (a, b, pad) in local.items():
+            lo, hi = self.observed[host]
+            if a > b or lo > hi:
+                return False
+            a, b = a + lo - pad, b + hi + pad
+            left = a if left is None else max(left, a)
+            right = b if right is None else min(right, b)
+        return left <= right
+
+
+def entry_bounds(states, hosts, previous, anchors, late, clocks=None, *, origin=None, ordered=None,
+                 include_release=False):
     """Return a lower bound on the cohort's fresh gap and an upper bound
     on the common ready time in each rank's clock. No timestamp from a
     different host participates in an ordering without an offset interval.
+    Direct admission also needs the latest release in the origin clock.
+    Use the very same validated shifts for both ends of the service tail.
     """
     residuals = _local_residuals(states, hosts, previous)
     if (not residuals or min(residuals.values()) <= 0 or len(late) >= len(states)
@@ -53,8 +116,15 @@ def entry_bounds(states, hosts, previous, anchors, late, clocks=None, *, origin=
     if len({hosts[r] for r in states}) == 1:
         shifts = {r: (0, 0) for r in states}
     else:
-        shifts = rank_clock_shifts(states, hosts, origin, clocks) if clocks else None
+        projection = _Projection(clocks) if clocks else None
+        shifts = rank_clock_shifts(states, hosts, origin, projection) if projection else None
+        if shifts and not projection.consistent(states, hosts, anchors):
+            return None
         historic = _offsets(states, hosts, anchors, origin)
+        # Preserve the direct-admission requirement for independent release
+        # anchors. A fresh observation can tighten them, never replace them.
+        if include_release and not historic:
+            return None
         if shifts and historic:
             shifts = {r: (max(shifts[r][0], historic[r][0]), min(shifts[r][1], historic[r][1]))
                       for r in states}
@@ -83,7 +153,11 @@ def entry_bounds(states, hosts, previous, anchors, late, clocks=None, *, origin=
             else:
                 ordered.append(r)
     cutoff = max(upper.values())
-    return gap / 1e6, {r: cutoff - shifts[r][0] for r in states}
+    result = gap / 1e6, {r: cutoff - shifts[r][0] for r in states}
+    if include_release:
+        release = max(e['mono_ns'] + shifts[r][1] for r, e in states.items())
+        return (*result, release)
+    return result
 
 
 def admission_envelope(anchors, hosts, base, cfg):
@@ -107,6 +181,52 @@ def admission_envelope(anchors, hosts, base, cfg):
             return None
         spread = max(spread, max(max(group) - min(group) for group in local.values()))
     return max(base, spread * (1 + cfg.slow_threshold) / 1e6)
+
+
+def _recent_service(anchors, states, op):
+    """Typical duration of a complete call in the recent clock anchors.
+
+    An isolated warm-up stall can dominate the startup mean. Require a
+    strict majority of mutually comparable recent references. Do not infer
+    a new scale across holes in the underlying sequence. These timestamps
+    are paired per rank, even on different hosts.
+    """
+    if len(anchors) < 3 or type(op) is not int:
+        return None
+    values = []
+    for i, (seq, group) in enumerate(anchors):
+        if (type(seq) is not int or seq >= op or (i and seq != anchors[i-1][0] + 1)
+                or group.keys() != states.keys()):
+            return None
+        longest = 0
+        for r, (start, end, _) in group.items():
+            if (type(start) is not int or type(end) is not int or
+                    not 0 <= start < end <= states[r]['start_mono_ns']):
+                return None
+            longest = max(longest, end - start)
+        values.append(longest)
+    return median(values) / 1e6
+
+
+def _edge_limit(anchors, producer, consumer, base, cfg):
+    """One-sided launch bound for one already validated co-located pair.
+
+    A healthy wait on p -> q cannot start before q submits. Thus the
+    positive part of submit[p] - submit[q] bounds this edge's exposure,
+    even if p or q was still completing a predecessor. An unrelated
+    rank's launch jitter and waiting in the reverse direction do not.
+    """
+    if len(anchors) < 2:
+        return None
+    span = 0
+    for _, group in anchors:
+        if producer not in group or consumer not in group:
+            return None
+        p, q = group[producer], group[consumer]
+        if not p[2] or p[2] != q[2] or type(p[0]) is not int or type(q[0]) is not int:
+            return None
+        span = max(span, p[0] - q[0])
+    return max(base, span * (1 + cfg.slow_threshold) / 1e6)
 
 
 def independent_idle(states, previous, limit_ms):
@@ -159,7 +279,86 @@ def _cohort(states, hosts, previous, base):
     return tuple(sorted(late))
 
 
-def paired_pressure(states, threshold, samples=None, ready=None):
+def _local_frontier(states, hosts, previous, limit_ms):
+    """A rendezvous can hide a delay in the distribution of idle times.
+
+    Members that finished early incur extra common waiting. On one host
+    the last observed submission outside the proposed cohort gives a
+    common local reference. Nominate only the
+    excess beyond both this boundary and the member's own prior completion.
+    A nomination still needs a live downstream edge in check_edges.
+    """
+    late = _cohort(states, hosts, previous, limit_ms)
+    if not late:
+        return ()
+    excluded = set(late)
+    latest = {}
+    for rank, e in states.items():
+        if rank not in excluded:
+            host = hosts[rank]
+            latest[host] = max(latest.get(host, 0), e['start_mono_ns'])
+    for r in late:
+        peer = latest.get(hosts[r])
+        if peer is None or states[r]['start_mono_ns'] - max(previous[r][1], peer) <= limit_ms * 1e6:
+            return ()
+    return late
+
+
+def _valid_ring_marks(event, samples):
+    """Contradictory observations disqualify a direct-edge vote.
+
+    Missing optional fields remain valid legacy input. A checkpoint
+    precedes its read batch, while a first positive mark follows it.
+    """
+    age = None
+    for ch in event['channels']:
+        first = ch.get('first_data_wait_observed_mono_ns')
+        if first is not None and (type(first) is not int or
+                not event['start_mono_ns'] <= first < event['mono_ns'] or
+                ch.get('wait_data_spins', 0) <= 0):
+            return False
+        if 'wait_cut_age_ns' not in ch:
+            if any(k.startswith('wait_cut_') for k in ch):
+                return False
+            continue
+        tick = ch['wait_cut_age_ns']
+        if (samples or type(tick) is not int or not 0 < tick < event['duration_ns']
+                or (age is not None and tick != age)):
+            return False
+        age = tick
+        for side, direction in (('data', 'recv'), ('credit', 'send')):
+            value = ch.get('wait_cut_' + side)
+            if (type(value) is not int or not 0 <= value <= ch['wait_' + side + '_spins']
+                    or type(ch.get('wait_cut_' + direction + '_pending')) is not bool):
+                return False
+        # First observed during the batch may follow the lower time bound.
+        # A positive read completed before the batch cannot go back to zero.
+        if first is not None and first < event['start_mono_ns'] + tick and not ch['wait_cut_data']:
+            return False
+    return True
+
+
+def _terminal_prefix(event, ready):
+    """A lower time bound must clear the upper bound on group admission.
+
+    This is a counter prefix, not a timestamped synthetic event. It is
+    usable only as a whole: no missing channel can stand for zero wait.
+    """
+    prefix = {}
+    age = None
+    for ch in event['channels']:
+        tick = ch.get('wait_cut_age_ns')
+        if (type(tick) is not int or not 0 < tick < event['duration_ns']
+                or event['start_mono_ns'] + tick < ready
+                or (age is not None and tick != age)):
+            return None
+        age = tick
+        prefix[ch['id']] = ch
+    return prefix
+
+
+def paired_pressure(states, threshold, samples=None, ready=None, *, validate_tail=False,
+                    paired_bounds=None, all_member_excess=None):
     """Find simultaneous sinks using two *different* observers per channel.
 
     The predecessor waiting for credit and the successor waiting for data
@@ -169,8 +368,9 @@ def paired_pressure(states, threshold, samples=None, ready=None):
     existing per-rank-volume normalisation.
     """
     raw = {}
+    inactive = set()
     for r, e in states.items():
-        anchor = None
+        anchor = prefix = None
         if ready is not None:
             series = samples.get(r, ())
             try:
@@ -182,8 +382,10 @@ def paired_pressure(states, threshold, samples=None, ready=None):
                 # Missing an anchor cannot stand in for a zero counter.
                 anchor = next((s for s in series if s['mono_ns'] >= ready[r]), None)
                 if anchor is None:
-                    raw[r] = None
-                    continue
+                    prefix = _terminal_prefix(e, ready[r]) if validate_tail and not series else None
+                    if not prefix:
+                        raw[r] = None
+                        continue
         prior = {x['id']: x for x in anchor['channels']} if anchor else {}
         raw[r] = {}
         for c in e['channels']:
@@ -192,8 +394,17 @@ def paired_pressure(states, threshold, samples=None, ready=None):
             if anchor and (not p or any(c[k] != p.get(k) for k in ('ring_prev','ring_next'))):
                 return None
             counters = []
-            for key in ('wait_credit_spins','wait_data_spins'):
+            for key, direction, side in (('wait_credit_spins', 'send', 'credit'),
+                                         ('wait_data_spins', 'recv', 'data')):
                 a, b = (p.get(key) if p else 0), c[key]
+                if prefix is not None:
+                    a = prefix[cid].get('wait_cut_' + side)
+                    if prefix[cid].get('wait_cut_' + direction + '_pending') is not True:
+                        inactive.add((r, cid, direction))
+                elif validate_tail and p and p[direction + '_count'] >= c[direction + '_count']:
+                    # A delayed write-back of a completed primitive can
+                    # change the counter without new work in this phase.
+                    inactive.add((r, cid, direction))
                 if type(a) is not int or a < 0 or a > b:
                     return None
                 counters.append(b - a)
@@ -206,16 +417,35 @@ def paired_pressure(states, threshold, samples=None, ready=None):
         return ()
     bg = {cid: (median(row[cid][0] for row in valid), median(row[cid][1] for row in valid))
           for cid in valid[0]}
+    if paired_bounds is not None:
+        full = {r: {c['id']: c for c in e['channels']} for r, e in states.items()}
     hits, excess = Counter(), Counter()
     for r, e in states.items():
         for c in e['channels']:
             p, n, i = raw[c['ring_prev']], raw[c['ring_next']], c['id']
-            if p is None or n is None:
+            usable = (p is not None and n is not None and
+                      (c['ring_prev'], i, 'send') not in inactive and
+                      (c['ring_next'], i, 'recv') not in inactive)
+            if paired_bounds is not None:
+                # A missing prefix does not constitute an idle competitor.
+                # Its whole-call count bounds any unobserved part above.
+                lo, hi = paired_bounds.get(r, (0, 0))
+                if usable:
+                    value = min(p[i][0], n[i][1])
+                    lo += value
+                else:
+                    value = min(full[c['ring_prev']][i]['wait_credit_spins'],
+                                full[c['ring_next']][i]['wait_data_spins'])
+                paired_bounds[r] = lo, hi + value
+            if not usable:
                 continue
             paired = min(p[i][0] - bg[i][0], n[i][1] - bg[i][1])
             if paired > 0:
                 hits[r] += 1
                 excess[r] += paired
+    if (all_member_excess is not None and ready is not None and validate_tail
+            and not inactive and len(valid) == len(states)):
+        all_member_excess.update({r: excess[r] for r in hits if 2 * hits[r] > len(bg)})
     return tuple(sorted(r for r in hits if 2 * hits[r] > len(bg)
                         and excess[r] * len(valid) / volume >= threshold))
 
@@ -357,6 +587,110 @@ class ServiceSignal:
                         reason='repeated bilateral wait below the whole-call alarm threshold')
 
 
+def _joint_ready(states, hosts, previous, anchors, clocks, *, admission_only=False):
+    """Upper bound on last admission in each local clock, in O(anchors*ranks).
+
+    A historical AllReduce supplies one release interval [a_h,b_h] per host.
+    To translate a current event t_j to host h, use b_h + (t_j - a_j)
+    plus both drift margins. The largest two t_j - a_j + margin_j per
+    anchor suffice to cover every other host without a quadratic matrix.
+    Intersect those bounds with the ordinary rank-zero projection. A loose
+    bound can withhold an admission verdict, never invent a tighter one.
+    """
+    proof = entry_bounds(states, hosts, previous, anchors, (), clocks)
+    if not proof:
+        return
+    launch = {}
+    for r, e in states.items():
+        h = hosts[r]
+        launch[h] = max(launch.get(h, 0), e['start_mono_ns'], previous[r][1])
+    if len(launch) < 2:
+        return
+    frontier = dict(proof[1])
+    for seq, group in anchors:
+        local = {}
+        if group.keys() != states.keys():
+            return
+        for r, (start, end, h) in group.items():
+            if (h != hosts[r] or seq >= states[r]['op_count']
+                    or not 0 <= start < end <= states[r]['start_mono_ns']):
+                return
+            d = ClockBounds.DRIFT_DIVISOR
+            # Submission spread compares two launch instants. For a service
+            # suffix the bound must also cover drift through completion.
+            until = states[r]['start_mono_ns' if admission_only else 'mono_ns']
+            pad = (until - start + d - 1) // d
+            a, b, m = local.get(h, (start, end, 0))
+            local[h] = max(a, start), min(b, end), max(m, pad)
+        first = second = None
+        for h, (a, b, margin) in local.items():
+            if b < a:
+                return
+            offer = launch[h] - a + margin
+            if first is None or offer > first[0]:
+                second, first = first, (offer, h)
+            elif second is None or offer > second[0]:
+                second = offer, h
+        for r, h in hosts.items():
+            if r not in frontier:
+                continue
+            _, b, margin = local[h]
+            remote = (second if first[1] == h else first)[0]
+            frontier[r] = min(frontier[r], max(launch[h], b + margin + remote))
+    return frontier
+
+
+def _separated_launch(states, hosts, previous, anchors, limit_ms):
+    """Prove fresh separation even when a whole host arrives together.
+
+    For one completed rendezvous per anchor its instant is between each
+    participant's submission and completion. Project current starts into
+    that coordinate, accounting for local drift and any inherited wait.
+    A lower bound may veto exclusivity but cannot identify a late rank.
+    """
+    if not limit_ms or not previous or previous.keys() != states.keys():
+        return False
+    limit = limit_ms * 1e6
+    for seq, group in anchors:
+        if group.keys() != states.keys():
+            continue
+        bounds = {}
+        for r, (start, end, h) in group.items():
+            now = states[r]['start_mono_ns']
+            if h != hosts.get(r) or not 0 <= start < end <= now or seq >= states[r]['op_count']:
+                return False
+            d = ClockBounds.DRIFT_DIVISOR
+            pad = (now - start + d - 1) // d
+            a, b, m = bounds.get(h, (start, end, 0))
+            bounds[h] = max(a, start), min(b, end), max(m, pad)
+        if any(b < a for a, b, _ in bounds.values()):
+            continue
+        earliest, latest = float('inf'), -float('inf')
+        for r, event in states.items():
+            now, done = event['start_mono_ns'], previous[r][1]
+            if type(done) is not int:
+                return False
+            a, b, m = bounds[hosts[r]]
+            if done <= now:
+                earliest = min(earliest, now - a + m)
+            if now - done > limit:
+                latest = max(latest, now - b - m)
+        if latest - earliest > limit:
+            return True
+    return False
+
+
+def _layout_key(states, hosts):
+    """Identity of *completed* work only, excluding progress and wait samples.
+
+    The validated next hop determines its reciprocal incoming edge. Count
+    only terminal work: snapshots can advance arbitrarily within a call.
+    """
+    return tuple((r, hosts.get(r), tuple(sorted(
+        (c['id'], c['ring_next'], c.get('send_count'), c.get('recv_count'))
+        for c in states[r]['channels']))) for r in sorted(states))
+
+
 class RoleRun:
     """Strong, bilateral evidence uses independent operations, not poll count."""
     def __init__(self):
@@ -364,6 +698,408 @@ class RoleRun:
         self.count = 0
         self.ops = deque(maxlen=16)
         self.witness = None
+        self.edge = None
+        self.component = self.input_overlap = None
+        self.pending_roles = None
+
+    def check_edges(self, row, states, hosts, previous, anchors, snapshots, clocks, cfg, history=()):
+        self._check_edges(row, states, hosts, previous, anchors, snapshots, clocks, cfg,
+                          history=history)
+        if (row.get('kind') in ('S2', 'undetermined') and hosts and len(set(hosts.values())) > 1
+                and _separated_launch(states, hosts, previous, anchors,
+                                      admission_envelope(anchors, hosts, row['t_base_ms'], cfg))):
+            row['entry_separation_observed'] = True
+            if row['kind'] == 'S2':
+                candidates = row.pop('communication_roots', [])
+                row.pop('compute_roots', None)
+                row.update(kind='undetermined', roots=[], communication_candidates=candidates,
+                           reason='independent launch separation remains unresolved')
+        self._service_component(row, states, hosts, previous, anchors, snapshots, clocks, cfg)
+
+    def _service_component(self, row, states, hosts, previous, anchors, snapshots, clocks, cfg):
+        """Separate a proved service owner from unresolved admission.
+
+        Own idle time and completion spread include inherited phase offsets.
+        Neither establishes an independent input stall.  Require live bilateral
+        pressure after *all* ranks could start. Only a separate bound on
+        submission spread can establish a service-only verdict for this call.
+        """
+        # A previously observed input delay can be hidden by precisely
+        # compensating early completion. Keep that ambiguity while the same
+        # producer continues to have a separated fresh gap in adjacent calls.
+        previous_input, self.input_overlap = self.input_overlap, None
+        op = row['op_count']
+        stamp = states[0]['mono_ns']
+        active = set(row.get('compute_roots') or row.get('compute_candidates') or ())
+        if (previous_input and previous_input[0] == op - 1
+                and 0 < stamp - previous_input[1] <= vote_horizon_ns(cfg)):
+            active.update(previous_input[2].intersection(row.get('local_entry_outliers', ())))
+        if active:
+            self.input_overlap = op, stamp, active
+        prior, self.component = self.component, None
+        # A tentative mixed observation is eligible to confirm a service
+        # *component*, but must never supply a vote for pure service.
+        mixed = (row.get('kind') == 'detected' and row.get('compute_candidates')
+                 and row.get('evidence_scope') == 'after_admission')
+        if ((row.get('kind') != 'undetermined' and not mixed) or row.get('roots')
+                or row.get('evidence_scope') == 'ordered_subset'
+                or not hosts or len(set(hosts.values())) < 2 or len(anchors) < 2
+                or not previous or previous.keys() != states.keys()):
+            return
+        senders = tuple(row.get('communication_candidates', ()))
+        if not senders or set(senders).intersection(row.get('compute_candidates', ())):
+            return
+        snapshots = snapshots or {}
+        base = row['t_base_ms']
+        alarm = base * (1 + cfg.slow_threshold) * 1e6
+        if row['min_fresh_service_ms'] * 1e6 <= alarm:
+            return
+        # graph_wait_scores has already checked each channel is a cycle.
+        edges = {r: {c['id']: c for c in e['channels']} for r, e in states.items()}
+        members = defaultdict(list)
+        for r, e in states.items():
+            members[hosts[r]].append(r)
+            series = snapshots.get(r, ())
+            if (e.get('_phase_capacity_lost') or not _valid_ring_marks(e, series)
+                    or any(s.get('_phase_capacity_lost') or s.get('_terminal_conflict')
+                           or s.get('reduction_op') != e.get('reduction_op') for s in series)):
+                return
+            for cid, c in edges[r].items():
+                peer = edges[c['ring_next']][cid]
+                n = c.get('send_count')
+                if (type(n) is not int or n <= 0 or peer.get('ring_prev') != r
+                        or type(peer.get('recv_count')) is not int or n != peer['recv_count']):
+                    return
+        if (not admission_envelope(anchors, hosts, base, cfg)
+                or paired_pressure(states, cfg.ring_wait_gap) != senders):
+            return
+        ready = _joint_ready(states, hosts, previous, anchors, clocks)
+        if not ready:
+            return
+        local_span = 0
+        drained = True
+        for group in members.values():
+            starts = [states[r]['start_mono_ns'] for r in group]
+            local_span = max(local_span, max(starts) - min(starts))
+            # A coincident boundary is not an interval in which *all* the
+            # local participants were idle. A back-to-back call can hide
+            # a prior producer gap behind its early completion.
+            drained &= max(previous[r][1] for r in group) < min(starts)
+        tail = min(e['mono_ns'] - ready[r] for r, e in states.items())
+        if (tail <= alarm or paired_pressure(states, cfg.ring_wait_gap, snapshots, ready,
+                                             validate_tail=True) != senders):
+            return
+        key = senders, _layout_key(states, hosts)
+        if prior and len(prior) == 6 and (prior[0] == key and prior[1] == op - 1
+                      and 0 < stamp - prior[2] <= vote_horizon_ns(cfg)):
+            n, ops, eligible = prior[3] + 1, prior[4], prior[5]
+        else:
+            n, ops, eligible = 1, deque(maxlen=16), 0
+        ops.append(op)
+        # The original service-only stream is the contiguous suffix since
+        # the last tentative mixed call. Reuse the same validated samples
+        # and bounded identifiers, never merge votes across that boundary.
+        eligible = 0 if mixed else eligible + 1
+        self.component = key, op, stamp, n, ops, eligible
+        target = max(3, cfg.repeats)
+        if n < target:
+            return
+        launch = _joint_ready(states, hosts, previous, anchors, clocks, admission_only=True) if drained else ready
+        if not launch:
+            self.component = None
+            return
+        exposure = max(launch[r] - e['start_mono_ns'] for r, e in states.items())
+        recent = _recent_service(anchors, states, op)
+        local_limit = min(base, recent or base)
+        row.update(service_confirmed=True, service_scope='after_admission',
+                   service_detections=n, service_supporting_ops=list(ops),
+                   min_post_admission_service_ms=tail / 1e6,
+                   submission_spread_upper_ms=exposure / 1e6,
+                   local_submission_span_ms=local_span / 1e6,
+                   communication_roots=list(senders), admission_status='unresolved')
+        # An empty list of late nominees is NOT evidence of aligned entry.
+        # Prove an upper bound for the current call. A producer waiting
+        # alone after the previous call cannot be hidden behind this test.
+        if (eligible < target or not drained or active or row.get('edge_observations')
+                or row.get('entry_separation_observed')
+                or local_span > local_limit * 1e6
+                or exposure > base * cfg.slow_threshold * 1e6):
+            return
+        for name in ('reason', 'compute_candidates', 'communication_candidates',
+                     'local_entry_outliers'):
+            row.pop(name, None)
+        row.update(kind='S2', evidence_scope='bounded_joint_admission',
+                   admission_status='bounded', roots=list(senders), compute_roots=[],
+                   detections=eligible, supporting_ops=list(ops)[-eligible:])
+
+    def confirmed_history(self, row, hosts, cfg, earlier=None):
+        """Describe only pending calls with their own two phase proofs.
+
+        A supporting operation can agree on one role without showing the
+        other. Remember a bounded suffix *after* arbitration, never promote
+        an inferred gap or re-emit an alert. A different signature, clock
+        epoch, owner or evidence path terminates the suffix.
+        """
+        prior, self.pending_roles = getattr(self, 'pending_roles', None), None
+        if row.get('method') != 'paired_ring_roles' or row.get('provisional'):
+            return row
+        op, kind = row['op_count'], row['kind']
+        scope = row.get('evidence_scope')
+        if kind == 'S3':
+            count = row.get('detections')
+            producers, senders = row['compute_roots'], row['communication_roots']
+        else:
+            if row.get('roots'):
+                return row
+            producers, senders = row.get('compute_candidates'), row.get('communication_candidates')
+            if kind == 'undetermined' and row.get('entry_scope') == 'direct_ring_dependency':
+                count, scope = row.get('edge_observations'), 'direct_ring_dependency'
+            elif kind == 'detected' and scope == 'after_admission':
+                count = row.get('detections')
+                # The service voter additionally checked equal work, no
+                # terminal-only counter flush, and a fresh common suffix.
+                if not self.component or self.component[1] != op:
+                    return row
+            else:
+                return row
+        target = max(3, cfg.repeats)
+        if (scope not in ('direct_ring_dependency', 'after_admission') or not count
+                or count > target or not producers or not senders or not hosts):
+            return row
+        key = (row['comm_hash'], row.get('operation_profile'), scope,
+               tuple(producers), tuple(senders), tuple(sorted(hosts.items())))
+        if prior and (prior[0] == key and prior[1] == op - 1 and prior[2] == count - 1):
+            ops = prior[3]
+        else:
+            ops = deque(maxlen=self.ops.maxlen - 1)
+        if kind == 'S3':
+            support = row.get('supporting_ops', [])
+            if (ops and count == target and support and support[-1] == op
+                    and list(ops) == support[-len(ops)-1:-1]):
+                confirmed = [i for i in ops if not earlier or i != earlier['op_count']]
+                if confirmed:
+                    row['confirmed_prior_ops'] = confirmed
+        else:
+            ops.append(op)
+            self.pending_roles = key, op, count, ops
+        return row
+
+    def _check_edges(self, row, states, hosts, previous, anchors, snapshots, clocks, cfg, *, split=None, history=()):
+        """Test real incoming Ring edges independently of global launch order.
+
+        A rank can finish the previous operation early and still withhold
+        input from a live successor. A per-channel positive Data Wait read
+        made before that producer entered is a witness. A final spin count
+        or another channel's first progress is not. The service owner must
+        still have bilateral pressure after the whole group could enter.
+        """
+        prior, self.edge = self.edge, None
+        snapshots = snapshots or {}
+        # Only the global path needs a bound on every pair's launch skew.
+        # For a local claim use service time to nominate, then validate on
+        # that directed edge. A service verdict alone cannot rule out a
+        # concurrent input dependency. Never overwrite a global S3 proof.
+        if split is not None:
+            producers, limit = split
+            nomination = 'calibrated_entry_spread'
+        else:
+            limit = row['t_base_ms']
+            if (row.get('kind') not in ('undetermined', 'detected', 'S2', 'S3')
+                    or row.get('evidence_scope') == 'ordered_subset'
+                    or not admission_envelope(anchors, hosts, limit, cfg)
+                    or row['min_fresh_service_ms'] <= row.get('matched_min_base_ms', row['t_base_ms']) * (1 + cfg.slow_threshold)
+                    or any(e.get('_phase_capacity_lost') for e in states.values())):
+                return
+            producers = independent_idle(states, previous, limit)
+            nomination = 'independent_idle'
+            if not producers:
+                producers = _local_frontier(states, hosts, previous, limit)
+                nomination = 'local_submission_gap'
+            # Preserve a nomination supported at the longer timescale. A lower
+            # threshold can make incidental gaps compete with a real group
+            # barrier. With no separated group, check for independent idle
+            # against the recent, complete service anchors. This does not
+            # change the anomaly gate, global order or the service proof.
+            if not producers:
+                recent = _recent_service(anchors, states, row['op_count'])
+                if recent and recent < limit:
+                    producers = independent_idle(states, previous, recent)
+                    limit = recent
+                    nomination = 'independent_idle_recent'
+        senders = tuple(row.get('communication_candidates') or row.get('communication_roots', ()))
+        if (not producers or not senders or 2 * len(producers) >= len(states)
+                or set(producers).intersection(senders)
+                or set(row.get('compute_candidates', ())) - set(producers)):
+            return
+        # Diagnose the global order and the local edge independently.
+        # A global confirmation may coexist with a valid local observation,
+        # but cannot manufacture that observation or change its owners.
+        confirmed = row['kind'] == 'S3'
+        if confirmed and (set(row.get('compute_roots', ())) != set(producers)
+                          or set(row.get('communication_roots', ())) != set(senders)):
+            return
+        # Work-equal reciprocal edges only. Full topology has already been
+        # checked by graph_wait_scores. Count a channel once, never as an
+        # additional operation. No cross-host clock is assumed for an edge.
+        channels = {r: {ch['id']: ch for ch in e['channels']} for r, e in states.items()}
+        # Exclude partial or mismatched work, including the service edges.
+        # Topology consistency alone cannot establish equal transfer counts.
+        for r, edges in channels.items():
+            if not _valid_ring_marks(states[r], snapshots.get(r, ())):
+                return
+            for cid, ch in edges.items():
+                dst = channels[ch['ring_next']][cid]
+                send, recv = ch.get('send_count'), dst.get('recv_count')
+                if (type(send) is not int or type(recv) is not int or send <= 0
+                        or recv != send or dst['ring_prev'] != r):
+                    return
+            if any(s.get('reduction_op') != states[r].get('reduction_op')
+                   or s.get('_terminal_conflict') or s.get('_phase_capacity_lost')
+                   for s in snapshots.get(r, ())):
+                return
+        evidence = []
+        limits = {}
+        calibrated = None
+        for r in producers:
+            start = states[r]['start_mono_ns']
+            seen, direct = [], []
+            for cid, source in channels[r].items():
+                q = source['ring_next']
+                if hosts[q] != hosts[r] or q in producers or q in senders:
+                    continue
+                target = channels[q][cid]
+                first = target.get('first_data_wait_observed_mono_ns')
+                if (type(first) is not int or not states[q]['start_mono_ns'] <= first < states[q]['mono_ns']
+                        or target['wait_data_spins'] <= 0):
+                    continue
+                # The mark is immutable once observed. A snapshot recording
+                # a completed receive before the supplier entered invalidates
+                # this entire call. Absent snapshots are not zero counters.
+                for sample in snapshots.get(q, ()):
+                    edge = next((v for v in sample['channels'] if v['id'] == cid), None)
+                    if edge is None:
+                        return
+                    mark = edge.get('first_data_wait_observed_mono_ns')
+                    tick = sample['mono_ns']
+                    if ((mark is not None and (type(mark) is not int or mark != first or tick <= first))
+                            or (tick > first and (mark is None or not edge.get('wait_data_spins')))
+                            or (tick < start and edge.get('recv_count'))):
+                        return
+                # Both prior operations must be out of the way. The sender
+                # cannot have supplied data from a yet unsubmitted operation.
+                lead = start - max(previous[r][1], previous[q][1], first)
+                if (r, q) not in limits:
+                    limits[r, q] = _edge_limit(anchors, r, q, limit, cfg)
+                bound = limits[r, q]
+                if bound is not None and lead > bound * 1e6:
+                    seen.append((cid, q, lead, bound))
+                elif bound is not None and lead > 0:
+                    direct.append((cid, q, lead))
+            if not seen:
+                # An unrelated delayed poll can dominate the whole-call
+                # average. Require the same isolated proposer, a direct
+                # wait beyond both historical launch and service bounds,
+                # and independent evidence of service dominance.
+                if (not direct or not history or split is not None
+                        or row.get('roots') or nomination != 'independent_idle'):
+                    return
+                if calibrated is None:
+                    if __package__:
+                        from .phase_reference import reference_envelopes
+                    else:
+                        from phase_reference import reference_envelopes
+                    ref = reference_envelopes(anchors, states, hosts, row['op_count'])
+                    recent = _recent_service(anchors, states, row['op_count'])
+                    if not ref or not recent:
+                        return
+                    calibrated = max(ref[0] * (1 + cfg.slow_threshold) / 1e6, ref[1] / 1e6, recent)
+                    if independent_idle(states, previous, calibrated) != producers:
+                        return
+                seen = [(cid, q, lead, calibrated) for cid, q, lead in direct if lead > calibrated * 1e6]
+                if not seen:
+                    return
+            evidence.extend((r, *w) for w in seen)
+        dominance = None
+        if split is None:
+            bounds = entry_bounds(states, hosts, previous, anchors, (), clocks)
+            if not bounds or paired_pressure(states, cfg.ring_wait_gap) != senders:
+                return
+            owners = paired_pressure(states, cfg.ring_wait_gap, snapshots, bounds[1],
+                                     validate_tail=True)
+            if owners != senders or calibrated is not None:
+                # A competing owner or contradictory counters veto the vote.
+                # With complete coverage, a high common wait can dilute the
+                # normalized score even for a dominant bilateral excess.
+                expected = () if calibrated is None else senders
+                if owners != expected or not history:
+                    return
+                if __package__:
+                    from .phase_reference import dominant_service
+                else:
+                    from phase_reference import dominant_service
+                dominance = dominant_service(states, hosts, anchors, history, senders,
+                                             snapshots, bounds[1], row, cfg, expected)
+                if not dominance:
+                    return
+                if calibrated is not None:
+                    dominance['entry_proof'] = 'comparable_direct_wait'
+            if 'matched_min_base_ms' in row:
+                # Test the two nominated roles, not the fastest rank in an
+                # unrelated phase. Both must have an abnormally long suffix
+                # after all participants could enter, including clock error.
+                ready = _joint_ready(states, hosts, previous, anchors, clocks)
+                if not ready:
+                    return
+                tail = min(states[r]['mono_ns'] - ready[r] for r in (*producers, *senders)) / 1e6
+                if tail <= row['matched_min_base_ms'] * (1 + cfg.slow_threshold):
+                    return
+                if not confirmed:
+                    row['min_role_residual_ms'] = tail
+        # Repetition is over distinct adjacent calls with identical
+        # independent owners, not different channels of one call.
+        op, now = row['op_count'], states[0]['mono_ns']
+        key = producers, senders, _layout_key(states, hosts)
+        if prior and (prior[0] == key and prior[1] == op - 1
+                      and 0 < now - prior[2] <= vote_horizon_ns(cfg)):
+            count, ops = prior[3] + 1, prior[4]
+        else:
+            count, ops = 1, deque(maxlen=16)
+        ops.append(op)
+        self.edge = key, op, now, count, ops
+        if confirmed:
+            return  # Keep the original verdict and its evidence unchanged.
+        if row['kind'] == 'detected' and row.get('compute_candidates'):
+            if (count < max(3, cfg.repeats) or row.get('evidence_scope') != 'after_admission'
+                    or set(row['compute_candidates']) != set(producers)
+                    or set(row.get('communication_candidates', ())) != set(senders)):
+                return
+            # A weaker global nomination cannot erase a completed local
+            # proof of those same roles. Never emit this anchor twice.
+            self.witness = None
+        # A repeated service-only vote is not a repeated edge vote.
+        # Mark the competing edge as unresolved until both are established.
+        if row['kind'] != 'undetermined':
+            row.pop('compute_roots', None)
+            row.pop('communication_roots', None)
+            row.update(kind='undetermined', roots=[], communication_candidates=list(senders),
+                       detections=0, supporting_ops=[],
+                       reason='waiting for repeated direct dependency evidence')
+        if dominance:
+            row.update(dominance)
+        row.update(compute_candidates=list(producers), edge_observations=count,
+                   data_wait_observers=sorted({w[2] for w in evidence}),
+                   data_wait_channels=len(evidence), entry_scope='direct_ring_dependency',
+                   local_entry_limit_ms=max(w[4] for w in evidence), entry_nomination=nomination,
+                   min_observed_lead_ms=min(w[3] for w in evidence) / 1e6,
+                   min_edge_excess_ms=min(w[3] / 1e6 - w[4] for w in evidence))
+        if count < max(3, cfg.repeats):
+            return
+        for k in ('reason', 'compute_candidates', 'communication_candidates', 'local_entry_outliers'):
+            row.pop(k, None)
+        row.update(kind='S3', evidence_scope='direct_ring_dependency',
+                   roots=sorted(producers + senders), compute_roots=list(producers),
+                   communication_roots=list(senders), detections=count,
+                   supporting_ops=list(ops), service_scope='after_admission')
 
     def corroborate(self, row, states, hosts, previous, anchors, snapshots, clocks, cfg):
         """Confirm only a previously observed, ordered mixed operation.
@@ -377,6 +1113,11 @@ class RoleRun:
         saved, self.witness = self.witness, None
         if not row or row.get('kind') not in ('detected', 'undetermined') or not snapshots:
             return
+        if saved or row['kind'] == 'detected':
+            layout = _layout_key(states, hosts)
+            if saved and layout != getattr(self, 'witness_layout', None):
+                saved = None
+            self.witness_layout = layout
         op = row['op_count']
         now = states[0]['mono_ns']
         limit = row['admission_limit_ms']
@@ -411,6 +1152,19 @@ class RoleRun:
         limit = max(anchor['admission_limit_ms'], row.get('launch_envelope_ms') or limit)
         if not others or min(gaps[r] for r in compute) - max(gaps[r] for r in others) <= limit * 1e6:
             return
+        # An idle gap can be longer solely because its owner finished
+        # *earlier*. If another member also has unexplained idle time,
+        # require the original cohort to submit after that member could
+        # start. A missing common clock cannot corroborate the old claim.
+        rivals = set(row.get('local_entry_outliers', ())) - set(compute)
+        if rivals:
+            host = hosts.get(compute[0])
+            if not host or any(hosts.get(r) != host for r in rivals.union(compute)):
+                return
+            frontier = max(max(previous[r][1], states[r]['start_mono_ns']) for r in rivals)
+            if any(states[r]['start_mono_ns'] - max(previous[r][1], frontier) <= limit * 1e6
+                   for r in compute):
+                return
         # Compare completion-to-completion intervals, excluding the
         # nominated ranks from their own reference. Every rank must be
         # within one normal service interval of the same reference.
@@ -551,7 +1305,7 @@ class RoleRun:
             if idle:
                 pending = 'new idle interval not explained by previous completion order'
         when = states[0]['mono_ns']
-        key = late, senders, scope
+        key = (late, senders, scope, _layout_key(states, hosts)) if not pending else None
         if (pending or self.last is None or self.last[0] != key or op != self.last[1] + 1
                 or not 0 < when - self.last[2] <= vote_horizon_ns(cfg)):
             self.count = 0

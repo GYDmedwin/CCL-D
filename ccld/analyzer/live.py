@@ -23,6 +23,7 @@ from .cross_domain import CrossDomainWaits, missing_at
 from .wait_history import WaitHistory, TRANSPARENT
 from .tree_s1_vote import CLASSIFIED, vote
 from ..tools.decode_async_wait import RECORD_BYTES, WaitDecoder
+from ..tools.decode_ccld_binary import ChannelMetrics
 from ..tools.live_transport import connections, job_token, pull, sample_clock
 from ..tools.pathvector.pp_attribution import PipelineLive
 
@@ -63,6 +64,23 @@ class SlowWindow(SlowWindows):
         if outcome['status'] == 'candidate':
             item['kind'] = 'S1'
         return item
+
+
+def _carry_snapshot(event, previous):
+    """Fast path for a preceding binary snapshot whose counters are all zero."""
+    channels = previous.get('channels')
+    if (type(event) is dict and type(channels) is ChannelMetrics
+            and event.get('start_mono_ns') == previous.get('start_mono_ns')
+            and previous.get('n_channels') and len(channels) == previous['n_channels']
+            and not previous.get('_progress_seen')
+            and previous.get('first_progress_observed_mono_ns') is None):
+        # Exposed or mutable channels return None and use the normal decoder.
+        summary = channels.counter_summary()
+        if summary is not None and not summary[1]:
+            out = event.copy()
+            out['_last_zero_ns'] = max(event.get('_last_zero_ns', 0), previous['mono_ns'])
+            return out
+    return carry_progress_sample(event, previous)
 
 
 class Communicator:
@@ -151,7 +169,8 @@ class Communicator:
             return
         if kind == 'comm_end':
             self.ended.add(rank)
-        self.observed[rank] = max(self.observed[rank], op)
+        if op > self.observed[rank]:
+            self.observed[rank] = op
         if self.gap:
             return
         if kind == 'dropped':
@@ -180,18 +199,20 @@ class Communicator:
                     return
             states = self.pending[op]
             previous = states.get(rank)
-            if previous is not None and previous['event'] == 'dropped':
+            prior_kind = previous['event'] if previous is not None else None
+            if prior_kind == 'dropped':
                 skipped = acknowledged_exclusion(event, previous)
                 if skipped is None:
                     self.mark_gap(op, 'operation exclusion does not match its entry')
                 else:
                     states[rank] = skipped
                 return
-            if previous is not None and previous['event'] == 'skipped':
+            if prior_kind == 'skipped':
                 self.mark_gap(op, 'progress after an explicit exclusion')
                 return
-            if previous is not None and (
-                    fence_record(event) or fence_record(previous)):
+            # A launch fence must carry its coverage tag on at least one side.
+            if (previous is not None and ('coverage' in event or 'coverage' in previous)
+                    and (fence_record(event) or fence_record(previous))):
                 if kind == 'entered' and previous['event'] == 'complete' and not previous.get('_entry_matched'):
                     if matches_fence_entry(event, previous):
                         states[rank] = dict(previous, _entry_matched=True)
@@ -202,25 +223,30 @@ class Communicator:
                     self.mark_gap(op, 'launch fence completion does not match its entry')
                     return
                 event = dict(event, _entry_matched=True)
-            # A single timed-out snapshot can witness someone's absence.
-            # A counter plateau needs at least two observations.
-            if kind == 'snapshot' and (event['duration_ns'] >= self.cfg.hang_s * 1e9
-                                       or (previous is not None and previous['event'] == 'snapshot')):
-                samples = self.progress_history.setdefault(op, {})
-                if rank not in samples:
-                    samples[rank] = ProgressHistory()
-                    if previous is not None and previous['event'] == 'snapshot':
-                        samples[rank].add(previous, self.cfg.hang_s * 1e9)
-                samples[rank].add(event, self.cfg.hang_s * 1e9)
-            if kind == 'complete' and previous is not None and previous['event'] == 'complete':
+            if kind == 'snapshot':
+                # A single timed-out snapshot can witness someone's absence.
+                # A counter plateau needs at least two observations.
+                threshold = self.cfg.hang_s * 1e9
+                if event['duration_ns'] >= threshold or prior_kind == 'snapshot':
+                    samples = self.progress_history.get(op)
+                    if samples is None:
+                        samples = self.progress_history[op] = {}
+                    history = samples.get(rank)
+                    if history is None:
+                        history = samples[rank] = ProgressHistory()
+                        if prior_kind == 'snapshot':
+                            history.add(previous, threshold)
+                    history.add(event, threshold)
+            elif kind == 'complete' and prior_kind == 'complete':
                 event = dict(event, _terminal_conflict=True)
             if (previous is None or kind == 'complete' or
-                    (previous['event'] != 'complete' and event['mono_ns'] >= previous['mono_ns'])):
-                if self.cfg.baseline_scope == 'signature' and previous and previous['event'] == 'snapshot':
-                    event = carry_progress_sample(event, previous)
+                    (prior_kind != 'complete' and event['mono_ns'] >= previous['mono_ns'])):
+                if prior_kind == 'snapshot' and self.cfg.baseline_scope == 'signature':
+                    event = (_carry_snapshot(event, previous) if kind == 'snapshot'
+                             else carry_progress_sample(event, previous))
                 states[rank] = event
-            if (self.phase_samples is not None and kind == 'snapshot' and
-                    (event.get('wait_probe') is True or event.get('tree_wait_probe') is True)):
+            if (kind == 'snapshot' and self.phase_samples is not None
+                    and (event.get('wait_probe') is True or event.get('tree_wait_probe') is True)):
                 self._record_phase(op, rank, event)
             if len(self.pending) + len(self.completed_by_time) > self.MAX_PENDING:
                 self.mark_gap(op, 'too many operations waiting for complete rank coverage')
@@ -243,8 +269,12 @@ class Communicator:
         # collective. Charge actual snapshots, not a full history per key.
         if op in self.phase_lost:
             return
-        samples = self.phase_samples.setdefault(op, {})
-        series = samples.setdefault(rank, [])
+        samples = self.phase_samples.get(op)
+        if samples is None:
+            samples = self.phase_samples[op] = {}
+        series = samples.get(rank)
+        if series is None:
+            series = samples[rank] = []
         if len(series) == self.MAX_PHASE_SNAPSHOTS:
             # Preserve DP2's prefix before the peer arrives and the latest tail.
             del series[8 if self.world == 2 and event.get('wait_probe') else 0]
@@ -322,6 +352,10 @@ class Communicator:
             if item['kind'] == 'undetermined' and key[1] == 'H1' and len(key[2]) == 1:
                 # One remaining candidate is not yet a verified absence edge.
                 key = key[0], 'pending_absence', key[2]
+            if item['kind'] == 'undetermined' and key[1] == 'H3':
+                # A pending progress candidate cannot suppress a later proven
+                # H3 with the same minimum or invalidate cross-domain history.
+                key = key[0], 'pending_progress', key[2]
             if key != self.last_hang:
                 self.last_hang = key
                 if item['kind'] in ('H1', 'H2', 'H3'):
@@ -431,7 +465,8 @@ class Communicator:
                             self.admission_reported = self.next_op
                             self.emit(mismatch)
                         else:
-                            self.diagnose_hang(states)
+                            self.diagnose_hang(states, previous=self.prior_complete,
+                                               samples=self.progress_history.get(self.next_op))
                 break
             op = self.next_op
             reason = aligned_exclusion(states, self.world) if 'skipped' in kinds else None
@@ -526,21 +561,22 @@ class LiveAnalysis:
         self.gaps = 0
 
     def add(self, event):
-        self.events[event['event']] += 1
+        kind = event['event']
+        self.events[kind] += 1
         if self.pipeline is not None:
             self.pipeline.add(event)
         if event.get('native_p2p'):
-            if event['event'] == 'complete':
+            if kind == 'complete':
                 self.completed[event['op']] += 1
             return
-        if self.history.tickets and (event['event'] in ('entered', 'complete') or
+        if self.history.tickets and (kind in ('entered', 'complete') or
                                      event.get('wait_source') in TRANSPARENT):
             self.history.observe(event, self.cut_time if self.cut_time is not None else time.monotonic_ns())
-        if event['event'] == 'wait_observation':
+        if kind == 'wait_observation':
             if self.pipeline is None or not (event['producer_op'] & (1 << 63)):
                 self.cross_domain.add(event)
             return
-        if event['event'] == 'complete':
+        if kind == 'complete':
             self.completed[event['op']] += 1
             if self.first_complete_ns is None:
                 self.first_complete_ns = time.monotonic_ns()

@@ -150,6 +150,16 @@ class Tests(unittest.TestCase):
     def test_shared_node_budget(self):
         self.exercise(1, 8)
 
+    def test_publication_follows_listen(self):
+        # Only in the staged test collector, deliberately widen the
+        # bind/listen gap. No production delays or client retries.
+        source = self.build / "ccld-offline" / "rolling.py"
+        saved = source.read_text()
+        self.addCleanup(source.write_text, saved)
+        self.assertEqual(saved.count("srv.listen(256)"), 1)
+        source.write_text(saved.replace("srv.listen(256)", "time.sleep(0.2); srv.listen(256)"))
+        self.exercise(1, 8)
+
     def test_two_nodes(self):
         self.exercise(2, 8)
 

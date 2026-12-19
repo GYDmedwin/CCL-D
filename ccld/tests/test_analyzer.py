@@ -86,7 +86,12 @@ class DecisionTests(unittest.TestCase):
         rows = [ev(i, 'snapshot', duration=2000) for i in range(4)]
         rows[2]['channels'][0].update(send_count=1, recv_count=2)
         rows[3]['channels'][0].update(send_count=1, recv_count=2)
-        out = analyze(rows, self.cfg)[0]
+        single = analyze(rows, self.cfg)[0]
+        self.assertEqual((single['kind'], single['candidate_ranks']), ('undetermined', [2, 3]))
+        inits = [ev(i, 'comm_init', op=0, host='node') for i in range(4)]
+        series = [dict(row, start_mono_ns=1, mono_ns=1+dt, duration_ns=dt)
+                  for dt in (100_000_000, 2_000_000_000) for row in rows]
+        out = analyze(inits + series, self.cfg)[0]
         self.assertEqual((out['kind'], out['roots']), ('H3', [2, 3]))
 
     def test_p2p_coverage_gap_is_explicit(self):
@@ -196,10 +201,13 @@ class DecisionTests(unittest.TestCase):
         for rank, event in events.items():
             baseline[rank]['channels'][0]['tree_parent'] = event['channels'][0]['tree_parent']
             event['op_count'] = 2
-        out = analyze(baseline + list(events.values()), self.cfg)[0]
+        inits = [ev(i, 'comm_init', op=0, host='node') for i in range(4)]
+        snapshots = [dict(row, start_mono_ns=1_000_000_000, mono_ns=1_000_000_000 + dt, duration_ns=dt)
+                     for dt in (100_000_000, 2_000_000_000) for row in events.values()]
+        out = analyze(inits + baseline + snapshots, self.cfg)[0]
         self.assertEqual((out['kind'], out['roots'], out['reference_op_count']), ('H3', [1], 1))
         events[3]['channels'][0].update(send_count=1, recv_count=1)
-        tied = analyze(baseline + list(events.values()), self.cfg)[0]
+        tied = analyze(inits + baseline + snapshots, self.cfg)[0]
         self.assertEqual((tied['kind'], tied['roots'], tied['candidate_ranks']),
                          ('undetermined', [], [1, 3]))
 

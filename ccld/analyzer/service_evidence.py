@@ -4,6 +4,8 @@ Only existing telemetry is used. A plateau means no *observed* progress
 or wait updates. It says nothing about the physical cause of the stall.
 """
 
+from operator import itemgetter
+
 if __package__:
     from .clock_bounds import ClockBounds
 else:
@@ -11,6 +13,7 @@ else:
 
 
 _COUNTERS = ('send_count', 'recv_count', 'wait_data_spins', 'wait_credit_spins')
+_counter_row = itemgetter(*_COUNTERS)
 _IDENTITY = ('comm_hash', 'world_size', 'rank', 'op_count', 'start_mono_ns',
              'op', 'algorithm', 'protocol', 'datatype', 'count', 'n_channels')
 
@@ -75,11 +78,19 @@ def _series(final, samples):
         values = {}
         for ch in sample['channels']:
             cid = ch['id']
-            row = tuple(ch[k] for k in _COUNTERS)
+            row = _counter_row(ch)
+            # Keep all four monotonicity tests independent. Tuple comparison
+            # would mask a regression whenever an earlier column advances.
+            a, b, c, d = row
             if (cid in values or topo.get(cid) != (ch['ring_prev'], ch['ring_next'])
-                    or any(type(v) is not int or v < 0 for v in row)
-                    or (result and any(x < y for x, y in zip(row, result[-1][1][cid])))):
+                    or type(a) is not int or type(b) is not int
+                    or type(c) is not int or type(d) is not int
+                    or a < 0 or b < 0 or c < 0 or d < 0):
                 return None
+            if result:
+                last = result[-1][1][cid]
+                if a < last[0] or b < last[1] or c < last[2] or d < last[3]:
+                    return None
             values[cid] = row
         if len(values) != size:
             return None
