@@ -6,6 +6,25 @@ CPU observer reads compact summaries and verifies the training or
 communication boundary using targeted runtime queries. Both paths use the
 same registration, notice protocol, and scorer across NCCL and RCCL.
 
+### Rolling offline replay on RCCL
+
+This branch shares the decoder and decision logic of the
+[locked RCCL revision](backends/versions.json). For a fresh CPU replay of a
+sealed job, use the [deployment kit from that revision](https://github.com/GYDmedwin/CCL-D/blob/4aca282fe5348529a0bf2e9861053f462bd07cd6/tools/ccld-deploy/DEPLOYMENT.md#封存后并行回放)
+in its own checkout. Set `CCLD_HOME` to that RCCL checkout and `CCLD_RUN` to
+the private job directory. The kit reads the node stores in parallel,
+preserves the order of each communicator and writes a new checkpoint.
+
+```bash
+out="${CCLD_RUN%/}-replay-$(date +%Y%m%d-%H%M%S)-$$"
+python3 "$CCLD_HOME/tools/ccld-deploy/follow.py" "$CCLD_RUN" --replay-to "$out"
+```
+
+Verify the exit code, `coverage_ok`, and the committed and evaluated cursors
+in `$out/watch-status.json` before interpreting `$out/watch.jsonl`.
+The rolling format does not capture transparent cross-domain wait edges.
+Keep the online Dense path below for those dependencies.
+
 ### Online Dense diagnostics on RCCL
 
 The [opt-in GPT example](experiments/dense-online/README.md) tracks wait

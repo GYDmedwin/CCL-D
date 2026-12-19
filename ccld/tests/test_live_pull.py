@@ -182,6 +182,153 @@ class MultiplexedRankTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LiveDecisionTests(unittest.TestCase):
+    def test_mixed_ring_requires_bracketed_waits_on_the_same_clock(self):
+        for reason in ('valid', 'fast_late_rank', 'pure_s1', 'other_host', 'missing_sample', 'counter_regressed'):
+            with self.subTest(reason=reason):
+                cfg = Config(baseline_ms=1, repeats=1, window_s=.1, ring_wait_phases=True)
+                reports, traces = [], []
+                analysis = LiveAnalysis(cfg, reports.append)
+                for rank in range(4):
+                    traces.append(dict(event='comm_init', comm_hash='fixture', world_size=4, rank=rank,
+                                       op_count=0, mono_ns=1, host='different' if reason == 'other_host'
+                                       and rank == 3 else 'host'))
+                for op in range(1, 6):
+                    t = op * 100_000_000
+                    for rank in range(4):
+                        row = dict(comm_hash='fixture', op_count=op, world_size=4, rank=rank,
+                                   op='AllReduce', count=4096, bytes=16384, datatype='float32',
+                                   algorithm='Ring', protocol='Simple', wait_probe=True,
+                                   start_mono_ns=t + (5_000_000 if rank == 2 else 0))
+                        channel = dict(id=0, ring_prev=(rank-1) % 4, ring_next=(rank+1) % 4,
+                                       wait_data_spins=4, wait_credit_spins=4)
+                        if rank != 2:
+                            for stamp in (t+4_500_000, t+5_500_000):
+                                if reason == 'missing_sample' and rank == 3 and stamp < t+5_000_000:
+                                    continue
+                                progress = dict(channel, wait_credit_spins=500 if reason == 'counter_regressed'
+                                                and rank == 0 else 4)
+                                traces.append(dict(row, event='snapshot', mono_ns=stamp, duration_ns=stamp-t,
+                                                   channels=[progress]))
+                        final = dict(channel, wait_credit_spins=200 if rank == 0 and reason != 'pure_s1' else 4)
+                        finish = t + (6_300_000 if rank == 2 and reason in ('fast_late_rank', 'pure_s1')
+                                      else 12_000_000)
+                        traces.append(dict(row, event='complete', mono_ns=finish,
+                                           duration_ns=finish-row['start_mono_ns'], channels=[final]))
+                for trace in traces:
+                    analysis.add(trace)
+                analysis.evaluate()
+                for decisions in (reports, analyze(traces, cfg)):
+                    decision = [e for e in decisions if e.get('category') == 'slow'][-1]
+                    if reason in ('valid', 'fast_late_rank'):
+                        self.assertEqual((decision['kind'], decision['compute_roots'], decision['communication_roots']),
+                                         ('S3', [2], [1]))
+                        self.assertEqual(decision['method'], 'post_entry_ring_wait')
+                    elif reason == 'pure_s1':
+                        self.assertEqual((decision['kind'], decision['roots']), ('S1', [2]))
+                    else:
+                        self.assertEqual((decision['kind'], decision['roots'], decision['communication_roots']),
+                                         ('undetermined', [], []))
+
+    def test_grouped_exclusion_retires_only_after_all_ranks_agree(self):
+        for peer in ('matching', 'different_count', 'complete', 'missing'):
+            with self.subTest(peer=peer):
+                reports, decoder = [], WaitDecoder()
+                analysis = LiveAnalysis(Config(hang_s=.1), reports.append)
+                for rank in range(2):
+                    analysis.add(decoder.consume(event(1, rank, 0, 0)))
+                    entered = Event.from_buffer_copy(event(2, rank, 1, 1_000))
+                    if rank == 1 and peer == 'different_count':
+                        entered.count += 64
+                    analysis.add(decoder.consume(bytes(entered)))
+                for rank in range(2):
+                    if rank == 1 and peer in ('complete', 'missing'):
+                        if peer == 'complete':
+                            analysis.add(decoder.consume(event(4, 1, 1, 5_000, 4_000)))
+                        continue
+                    dropped = Event.from_buffer_copy(event(6, rank, 1, 3_000))
+                    dropped.reason = b'multiple_collectives'
+                    analysis.add(decoder.consume(bytes(dropped)))
+                    if rank == 0:
+                        analysis.evaluate()
+                        self.assertFalse(reports)
+                analysis.add(decoder.consume(event(3, 0, 2, 200_010_000, 200_000_000)))
+                analysis.evaluate()
+                self.assertEqual([(r['category'], r['kind'], r['roots']) for r in reports], {
+                    'matching': [('unsupported', 'skipped', []), ('hang', 'H1', [1])],
+                    'different_count': [('coverage_gap', 'undetermined', [])],
+                    'complete': [('coverage_gap', 'undetermined', [])],
+                    'missing': [],
+                }[peer])
+
+    def test_completed_collective_reports_a_minority_signature(self):
+        reports, decoder = [], WaitDecoder()
+        analysis = LiveAnalysis(Config(slow_warmup_ops=100), reports.append)
+        for rank in range(4):
+            raw = Event.from_buffer_copy(event(1, rank, 0, 0))
+            raw.nranks = 4
+            analysis.add(decoder.consume(bytes(raw)))
+        for rank in range(4):
+            raw = Event.from_buffer_copy(event(4, rank, 1, 200, 100))
+            raw.nranks = 4
+            if rank == 2:
+                raw.count -= 4
+            analysis.add(decoder.consume(bytes(raw)))
+        analysis.evaluate()
+        self.assertEqual([(r['category'], r['kind'], r['roots']) for r in reports],
+                         [('collective_mismatch', 'H2', [2])])
+
+    def test_frame_busy_keeps_known_alignment_with_completed_peers(self):
+        results, decoder = [], WaitDecoder()
+        analysis = LiveAnalysis(Config(hang_s=.1), results.append)
+        for rank in range(2):
+            analysis.add(decoder.consume(event(1, rank, 0, 0)))
+            analysis.add(decoder.consume(event(2, rank, 1, 1_000)))
+        raw = Event.from_buffer_copy(event(6, 1, 1, 3_000))
+        raw.reason = b'frame_slot_busy'
+        analysis.add(decoder.consume(bytes(raw)))
+        analysis.add(decoder.consume(event(4, 0, 1, 5_000, 4_000)))
+        analysis.add(decoder.consume(event(3, 0, 2, 200_010_000, 200_000_000)))
+        analysis.evaluate()
+        self.assertEqual([(r['category'], r['kind'], r['roots']) for r in results],
+                         [('coverage', 'skipped', []), ('hang', 'H1', [1])])
+
+    def test_completed_collective_distinguishes_builtin_reductions_at_the_same_shape(self):
+        reports, decoder = [], WaitDecoder()
+        analysis = LiveAnalysis(Config(), reports.append)
+        for rank in range(4):
+            raw = Event.from_buffer_copy(event(1, rank, 0, 0))
+            raw.nranks = 4
+            analysis.add(decoder.consume(bytes(raw)))
+        for rank in range(4):
+            raw = Event.from_buffer_copy(event(4, rank, 1, 200, 100))
+            raw.nranks, raw.mode, raw.frameGroups = 4, 1 << 30, 3 if rank == 2 else 1
+            analysis.add(decoder.consume(bytes(raw)))
+        analysis.evaluate()
+        self.assertEqual([(r['category'], r['kind'], r['roots']) for r in reports],
+                         [('collective_mismatch', 'H2', [2])])
+
+    def test_same_host_linear_tree_reads_identity_from_initialization(self):
+        for different_hosts in (False, True):
+            with self.subTest(different_hosts=different_hosts):
+                reports, decoder = [], WaitDecoder()
+                analysis = LiveAnalysis(Config(baseline_ms=1., repeats=1, window_s=.1),
+                                        reports.append)
+                for rank in range(4):
+                    raw = Event.from_buffer_copy(event(1, rank, 0, 0))
+                    raw.nranks = 4
+                    raw.host = f'host-{rank if different_hosts else 0}'.encode()
+                    analysis.add(decoder.consume(bytes(raw)))
+                for op in range(1, 4):
+                    for rank in range(4):
+                        duration = 2 if rank == 2 or op != 1 else 60
+                        raw = Event.from_buffer_copy(event(4, rank, op, op * 200_000_000,
+                                                          duration * 1_000_000))
+                        raw.nranks, raw.algorithm, raw.channels[0].parent = 4, b'TREE', rank - 1
+                        analysis.add(decoder.consume(bytes(raw)))
+                    analysis.evaluate()
+                diagnoses = [(r['kind'], r['roots']) for r in reports if r['category'] == 'slow']
+                self.assertEqual(diagnoses, [] if different_hosts else [('S1', [2])])
+
     def tree_states(self, op, durations):
         states = {}
         decoder = WaitDecoder(defer_channels=True)
@@ -283,6 +430,28 @@ class LiveDecisionTests(unittest.TestCase):
                                    for r in items if r['category'] == 'slow']
         self.assertEqual(signature(results), [(3, 'detected', [], 'dynamic'), (4, 'S1', [1], 'dynamic')])
         self.assertEqual(signature(results), signature(analyze(history, cfg)))
+
+    def test_slow_warmup_excludes_startup_and_preserves_later_diagnoses(self):
+        cfg = Config(window_s=.1, baseline_rounds=1, baseline_ms=1.,
+                     repeats=1, slow_warmup_ops=2)
+        reports, history = [], []
+        analysis, decoder = LiveAnalysis(cfg, reports.append), WaitDecoder()
+        for rank in range(2):
+            analysis.add(decoder.consume(event(1, rank, 0, 0)))
+        for op, durations in enumerate(((16, 1), (1, 22), (1, 1), (15, 2), (1, 1)), 1):
+            for rank, duration in enumerate(durations):
+                record = decoder.consume(event(4, rank, op, op * 200_000_000,
+                                               duration * 1_000_000))
+                history.append(record)
+                analysis.add(record)
+            analysis.evaluate()
+        for rank in range(2):
+            analysis.add(decoder.consume(event(8, rank, 5, 1_002_000_000)))
+        analysis.evaluate()
+        result = lambda rows: [(r['op_count'], r['kind'], r['roots'], r['baseline'])
+                               for r in rows if r['category'] == 'slow']
+        self.assertEqual(result(reports), [(4, 'S1', [1], 'dynamic')])
+        self.assertEqual(result(analyze(history, cfg)), result(reports))
 
     def test_completed_prefix_retires_while_backlogged_and_tolerates_slot_order(self):
         cfg = Config(window_s=.05, baseline_ms=1., baseline_rounds=100, repeats=1)

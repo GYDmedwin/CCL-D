@@ -31,7 +31,7 @@ def _decode(records, indices):
     return list(_decode_events(records, indices)), {}
 
 
-def _decode_coalesced(records, indices, keep_wait_snapshots=False):
+def _decode_coalesced(records, indices, keep_wait_snapshots=False, hang_ns=None):
     """Retain progress updates until the same rank and operation completes."""
     pending = {}
     updates = []
@@ -49,7 +49,11 @@ def _decode_coalesced(records, indices, keep_wait_snapshots=False):
             # of the lifecycle, even when one pull contains an entire operation.
             keep_entry = (event.get('native_p2p') or
                           event.get('coverage') in ('completion_only', 'plan_completion_only'))
-            if earlier and (keep_entry or (keep_wait_snapshots and any(
+            # Preserve pre-completion progress when the same batch can
+            # contain an entire timeout. A first sample may have arrived
+            # in the previous batch, so even one final snapshot matters.
+            keep_progress = hang_ns is not None and event.get('duration_ns', 0) >= hang_ns
+            if earlier and (keep_entry or keep_progress or (keep_wait_snapshots and any(
                     prev['event'] == 'snapshot' and (prev.get('wait_probe') is True or
                     prev.get('tree_wait_probe') is True) for _, prev in earlier))):
                 updates.extend(earlier)
@@ -83,9 +87,10 @@ class ParallelAnalysis(LiveAnalysis):
         super().__init__(cfg, emit)
         self.context = multiprocessing.get_context('spawn')
         self.workers = workers
-        self.decode = _decode_coalesced if coalesce_completed else _decode
-        if coalesce_completed and (cfg.ring_wait_phases or cfg.tree_cross_host_phases):
-            self.decode = partial(_decode_coalesced, keep_wait_snapshots=True)
+        self.decode = _decode
+        if coalesce_completed:
+            self.decode = partial(_decode_coalesced, hang_ns=cfg.hang_s * 1e9,
+                                  keep_wait_snapshots=cfg.ring_wait_phases or cfg.tree_cross_host_phases)
         self.coalesced = Counter()
         # Each shard always uses the same process. A Ring-wait pair may span
         # batches, so the worker must retain its decoder between calls.

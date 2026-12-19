@@ -105,6 +105,45 @@ class ArchiveTests(unittest.TestCase):
                     self.assertEqual((c["ring_prev"], c["ring_next"], c["wait_data_spins"],
                                       c["wait_credit_spins"]), (3, 1, 37, 3))
 
+    def test_direct_edge_timestamp_keeps_legacy_layout(self):
+        for tag, count, tail, valid in [(0, 80, 0, False), (0x31574452, 80, 0, True),
+                                        (0x31574452, 80, 1, False), (0x31574452, 0, 0, False)]:
+            final = event(4)
+            final.nChannels, final.windowNs, final.startNs = 1, 1000, final.nowNs-1000
+            final.algorithm, final.protocol, final.reason = b"Ring", b"Simple", b"ring_wait_v1"
+            final.channels[0].parent = -1
+            raw = event(7)
+            raw.reserved, raw.nChannels = 4, 1
+            c = raw.channels[0]
+            c.parent, c.sendChanges, c.send, c.recv = 3, 1, count, 2
+            c.recvChanges, c.sendDelta, c.recvDelta = final.nowNs-700, tag, tail
+            self.assertEqual(len(bytes(raw)), 2088)
+            pair = [bytes(raw), bytes(final)]
+            e = list(storage.events(self.archive(pair)))[0]
+            self.assertEqual(e["channels"][0].get("first_data_wait_observed_mono_ns"),
+                             final.nowNs-700 if valid else None)
+
+    def test_terminal_wait_cut_round_trip(self):
+        final = event(4)
+        final.nChannels, final.windowNs, final.startNs = 1, 1000, final.nowNs-1000
+        final.algorithm, final.protocol, final.reason = b"Ring", b"Simple", b"ring_wait_v1"
+        final.channels[0].parent = -1
+        raw = event(7)
+        raw.reserved, raw.nChannels = 4, 1
+        c = raw.channels[0]
+        c.parent, c.sendChanges, c.send, c.recv = 3, 1, 76543, 88888
+        c.recvChanges = final.nowNs-700
+        c.sendDelta = (0x32574452 << 32) | 625
+        c.recvDelta = (22 << 32) | (1 << 31) | 11
+        pair = [bytes(raw), bytes(final)]
+        edge = list(storage.events(self.archive(pair)))[0]["channels"][0]
+        self.assertEqual(edge['wait_cut_age_ns'], 625)
+        self.assertEqual((edge['wait_cut_data'], edge['wait_cut_credit']), (11, 22))
+        self.assertTrue(edge['wait_cut_recv_pending'])
+        self.assertFalse(edge['wait_cut_send_pending'])
+        self.assertEqual(edge['first_data_wait_observed_mono_ns'], final.nowNs-700)
+        self.assertEqual((edge['wait_data_spins'], edge['wait_credit_spins']), (76543, 88888))
+
     def test_lossless_for_fragments_and_unknown_bytes(self):
         rows = []
         for i in range(4):

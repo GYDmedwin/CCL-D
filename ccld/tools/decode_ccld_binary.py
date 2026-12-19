@@ -2,6 +2,8 @@
 """Decode fixed-size CCL-D binary records into the existing JSONL contract."""
 import argparse
 import ctypes
+import functools
+from types import MappingProxyType
 import json
 from pathlib import Path
 import signal
@@ -52,6 +54,8 @@ KINDS = {1: 'comm_init', 2: 'entered', 3: 'snapshot', 4: 'complete', 5: 'heartbe
 CHANNEL_FIELDS = struct.Struct('<ii6Q')
 CHANNEL_PARENTS = struct.Struct('<ii48x')
 WAIT_CHANNEL_FIELDS = struct.Struct('<ii3Q24x')
+# Only Ring wait payloads can carry RDW1. Legacy rows have a zero suffix.
+_RING_OBSERVATIONS = struct.Struct('<ii6Q')
 TREE_WAIT_CHANNEL_FIELDS = struct.Struct('<5i9I')
 assert (ctypes.sizeof(Channel) == CHANNEL_FIELDS.size == CHANNEL_PARENTS.size
         == WAIT_CHANNEL_FIELDS.size == TREE_WAIT_CHANNEL_FIELDS.size)
@@ -60,6 +64,24 @@ assert (ctypes.sizeof(Channel) == CHANNEL_FIELDS.size == CHANNEL_PARENTS.size
 def channel_payload(raw, n_channels):
     offset = Event.channels.offset
     return bytes(raw[offset:offset + n_channels * CHANNEL_FIELDS.size])
+
+
+_COUNTERS = struct.Struct('<iiQQ32x')
+
+
+@functools.lru_cache(maxsize=256)
+def _counter_summary(payload):
+    # Keyed by every channel byte, including channel ID and parent. Wait
+    # counters are a separate payload and are never shared or reconstructed.
+    vector = {}
+    active = False
+    for cid, parent, send, recv in _COUNTERS.iter_unpack(payload):
+        vector[cid] = (parent, send, recv)
+        if send or recv:
+            active = True
+    if len(vector) * _COUNTERS.size != len(payload):
+        return None, active  # duplicate IDs invalidate a progress history
+    return MappingProxyType(vector), active
 
 
 class ChannelMetrics:
@@ -75,6 +97,12 @@ class ChannelMetrics:
 
     def __reduce__(self):
         return (type(self), (self.payload, self.window_ns, self.wait_payload, self.tree_wait_payload))
+
+    def counter_summary(self):
+        """Use the fixed-width counters until the mutable dictionary view is exposed."""
+        if self._decoded is not None or type(self.payload) is not bytes:
+            return None
+        return _counter_summary(self.payload)
 
     def parents(self):
         return dict(CHANNEL_PARENTS.iter_unpack(self.payload))
@@ -92,8 +120,9 @@ class ChannelMetrics:
         if self._decoded is None:
             wait = {}
             if self.wait_payload is not None:
-                wait = {cid: (prev, nxt, data, credit)
-                        for cid, prev, data, credit, nxt in WAIT_CHANNEL_FIELDS.iter_unpack(self.wait_payload)}
+                wait = {cid: (prev, nxt, data, credit, first, tag, reserved)
+                        for cid, prev, data, credit, nxt, first, tag, reserved
+                        in _RING_OBSERVATIONS.iter_unpack(self.wait_payload)}
             tree = {}
             if self.tree_wait_payload is not None:
                 for cid, parent, child0, child1, child2, _, *counts in TREE_WAIT_CHANNEL_FIELDS.iter_unpack(self.tree_wait_payload):
@@ -109,7 +138,18 @@ class ChannelMetrics:
                            'send_delta_per_ms': send_delta * 1e6 / self.window_ns,
                            'recv_delta_per_ms': recv_delta * 1e6 / self.window_ns}
                 if wait:
-                    prev, nxt, data, credit = wait[cid]
+                    prev, nxt, data, credit, first, tag, stamp = wait[cid]
+                    v2 = tag >> 32 == 0x32574452
+                    if v2:
+                        # RDW2: lower bound on the sample age, two exact
+                        # prefixes and flags for subsequent visible work.
+                        channel['wait_cut_age_ns'] = tag & 0xffffffff
+                        channel['wait_cut_data'] = stamp & 0x7fffffff
+                        channel['wait_cut_credit'] = (stamp >> 32) & 0x7fffffff
+                        channel['wait_cut_recv_pending'] = bool(stamp & (1 << 31))
+                        channel['wait_cut_send_pending'] = bool(stamp & (1 << 63))
+                    if first and data and (v2 or (tag == 0x31574452 and not stamp)):
+                        channel['first_data_wait_observed_mono_ns'] = first
                     channel.update(ring_prev=prev, ring_next=nxt, wait_data_spins=data,
                                    wait_credit_spins=credit)
                 if tree:

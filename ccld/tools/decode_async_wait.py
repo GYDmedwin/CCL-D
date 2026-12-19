@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import struct
 import sys
 import time
 
@@ -38,6 +39,89 @@ def progress_key(e, kind):
     return e.hash, e.rank, e.seq, e.nowNs, kind
 
 
+# Compare exactly the bytes used by the normal decoder to validate a Ring.
+# Read IDs, predecessor and successor in C, skipping only *dynamic* counters.
+# A concatenation of fixed-width integer fields is injective (no digest).
+_SNAPSHOT_TOPOLOGY = tuple(struct.Struct('<' + 'Q48x' * n)
+                           for n in range(RECORD_CHANNELS + 1))
+_RING_TOPOLOGY = tuple(struct.Struct('<' + 'Q16xQ24x' * n)
+                       for n in range(RECORD_CHANNELS + 1))
+_U64 = struct.Struct('<Q')
+
+
+class SnapshotTemplate:
+    """One validated V1 wait/snapshot or wait/complete pair. Never cache a mutable channel view.
+
+    Caller verifies that the two headers agree on op and timestamp and the
+    decoder has no outstanding pair/fragment. On a topology or header change
+    the standard decoder validates the entire new pair.
+    """
+    def __init__(self, wait, raw, event):
+        self.wait_prefix = wait[:24]
+        self.wait_header = wait[40:Event.channels.offset]
+        self.prefix = raw[:24]
+        self.work = raw[48:64]
+        self.members = raw[72:80]
+        self.header = raw[88:Event.channels.offset]
+        self.prototype = event.copy()
+        self.bandwidth = None
+        if event['event'] == 'complete':
+            n = event['world_size']
+            factor = 2.0 if event['op'] == 'AllReduce' else 1.0
+            self.bandwidth = event['bytes'] * factor * (n - 1) / n
+        channels = self.prototype.pop('channels')
+        self.payload = channels.payload
+        self.ring = channels.wait_payload
+        self.tree = channels.tree_wait_payload
+        self.topology = _SNAPSHOT_TOPOLOGY[len(channels)].unpack
+        self.peers = self.topology(self.payload)
+        if self.ring is not None:
+            self.wait_topology = _RING_TOPOLOGY[len(self.ring) // WAIT_CHANNEL_FIELDS.size].unpack
+            self.neighbors = self.wait_topology(self.ring)
+
+    def decode(self, wait, raw, op, stamp):
+        offset = Event.channels.offset
+        if (wait[:24] != self.wait_prefix or wait[40:offset] != self.wait_header or
+                raw[:24] != self.prefix or raw[48:64] != self.work or
+                raw[72:80] != self.members or raw[88:offset] != self.header):
+            return None
+        # Wait records can carry RDW1/RDW2 data, prefixes, and pending bits.
+        # Preserve the new bytes even when all counters appear unchanged.
+        ring, tree = self.ring, self.tree
+        if ring is not None:
+            updated = wait[offset:offset + len(ring)]
+            if updated != ring:
+                if self.wait_topology(updated) != self.neighbors:
+                    return None
+                ring = updated
+        elif wait[offset:offset + len(tree)] != tree:
+            # Tree also enforces zero counters on absent neighbors.
+            return None
+        payload = raw[offset:offset + len(self.payload)]
+        if payload == self.payload:
+            payload = self.payload
+        elif self.topology(payload) != self.peers:
+            return None
+        start = _U64.unpack_from(raw, 40)[0]
+        window = _U64.unpack_from(raw, 64)[0]
+        if not window:
+            raise ValueError('invalid channel snapshot dimensions')
+        event = self.prototype.copy()
+        if 'first_progress_observed_mono_ns' in event:
+            first = _U64.unpack_from(raw, 80)[0]
+            if not start <= first < stamp:
+                raise ValueError('first progress is outside the observed operation')
+            event['first_progress_observed_mono_ns'] = first
+        event['mono_ns'], event['op_count'] = stamp, op
+        event['start_mono_ns'], event['duration_ns'] = start, max(0, stamp - start)
+        if self.bandwidth is not None:
+            duration = event['duration_ns']
+            event['busbw_gbps'] = self.bandwidth / duration if duration else 0.0
+        event['channels'] = ChannelMetrics(payload, window, ring, tree)
+        self.payload, self.ring = payload, ring
+        return event
+
+
 class WaitDecoder:
     """Join wait records and publish only complete progress observations."""
 
@@ -45,6 +129,42 @@ class WaitDecoder:
         self.pending = {}
         self.fragments = {}
         self.defer_channels = defer_channels
+        self._headers = {}
+        self._ring = None
+
+    def _record(self, e, raw):
+        """One validated V1 layout per kind. No pending key or channel view is reused."""
+        # Exclude every dynamic word. Header identity includes the exact
+        # type, rank, world, operation signature, mode, layout and reason.
+        # The first sample, every fence and every native P2P record goes
+        # through the general decoder, including its extra field checks.
+        header = raw[:24], raw[48:64], raw[72:80], raw[88:Event.channels.offset]
+        previous = self._headers.get(e.type)
+        if previous is None or previous[0] != header:
+            record = decode_event(e, raw)
+            if not record.get('coverage') and not record.get('native_p2p'):
+                template = record.copy()
+                template.pop('channels', None)
+                self._headers[e.type] = header, template
+            return record
+        record = previous[1].copy()
+        record['mono_ns'], record['op_count'] = e.nowNs, e.seq
+        if e.type != 2:
+            if not e.windowNs:
+                raise ValueError('invalid channel snapshot dimensions')
+            start, stamp = e.startNs, e.nowNs
+            duration = max(0, stamp - start)
+            record['start_mono_ns'], record['duration_ns'] = start, duration
+            if 'first_progress_observed_mono_ns' in record:
+                first = (e.frameChannels << 32) | e.frameBytes
+                if not start <= first < stamp:
+                    raise ValueError('first progress is outside the observed operation')
+                record['first_progress_observed_mono_ns'] = first
+            record['channels'] = ChannelMetrics(channel_payload(raw, e.nChannels), e.windowNs)
+            if e.type == 4:
+                factor = 2.0 if record['op'] == 'AllReduce' else 1.0
+                record['busbw_gbps'] = e.bytes * factor * (e.nranks - 1) / e.nranks / duration if duration else 0.0
+        return record
 
     def consume(self, raw):
         e = parse_event(raw)
@@ -65,10 +185,17 @@ class WaitDecoder:
             payload = channel_payload(raw, e.nChannels)
             peers = {}
             if e.type == RING_WAIT:
-                for cid, prev, _, _, nxt in WAIT_CHANNEL_FIELDS.iter_unpack(payload):
-                    if cid in peers or not 0 <= cid < MAX_CHANNELS or not 0 <= prev < e.nranks or nxt >= e.nranks:
-                        raise ValueError('invalid Ring-wait channel or neighbor')
-                    peers[cid] = prev
+                # A block boundary may split a pair. Even on a topology hit,
+                # check its pending key and attach this record's entire payload.
+                identity = (e.nranks, _RING_TOPOLOGY[e.nChannels].unpack(payload))
+                if self._ring is not None and self._ring[0] == identity:
+                    peers = self._ring[1].copy()
+                else:
+                    for cid, prev, _, _, nxt in WAIT_CHANNEL_FIELDS.iter_unpack(payload):
+                        if cid in peers or not 0 <= cid < MAX_CHANNELS or not 0 <= prev < e.nranks or nxt >= e.nranks:
+                            raise ValueError('invalid Ring-wait channel or neighbor')
+                        peers[cid] = prev
+                    self._ring = identity, peers.copy()
             else:
                 for cid, parent, c0, c1, c2, reserved, *counts in TREE_WAIT_CHANNEL_FIELDS.iter_unpack(payload):
                     neighbors = (parent, c0, c1, c2)
@@ -81,7 +208,10 @@ class WaitDecoder:
                     peers[cid] = parent
             self.pending[key] = (e.type, peers, payload)
             return None
-        record = decode_event(e, raw, allow_fragment=part is not None)
+        if self.defer_channels and type(raw) is bytes and e.version == 1 and e.type in (2, 3, 4):
+            record = self._record(e, raw)
+        else:
+            record = decode_event(e, raw, allow_fragment=part is not None)
         if record.get("native_p2p"):
             return record
         if e.type == RANK_STREAM_LOST or (e.type == 6 and record['reason'] == 'agent_reconnect'):

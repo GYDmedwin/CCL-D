@@ -8,7 +8,8 @@ from collections import Counter
 from pathlib import Path
 
 RANK_LISTS = ('roots', 'compute_roots', 'communication_roots', 'compute_candidates',
-              'communication_candidates', 'candidate_ranks', 'missing_ranks', 'unknown_ranks', 'late_entry_ranks', 'admission_unobserved_ranks')
+              'communication_candidates', 'candidate_ranks', 'missing_ranks', 'unknown_ranks', 'late_entry_ranks', 'admission_unobserved_ranks', 'local_entry_outliers',
+              'data_wait_observers')
 HEAD = ('kind', 'global_roots', 'roots', 'comm_hash', 'op_count', 'category',
         'rank_mapping_status', 'rank_scope', 'group', 'candidate_kind', 'rank', 'global_rank')
 INTERMEDIATE = {'detected', 'group_candidate', 'skipped', 'resolved', 'overlapping_wait'}
@@ -105,11 +106,13 @@ def compact(row):
     op = (row.get('operation_profile') or {}).get('op')
     if op:
         header['op'] = op
-    for k in ('reason', 'baseline_warning', 'entry_check', 'evidence_scope', 'method'):
+    for k in ('reason', 'baseline_warning', 'entry_check', 'evidence_scope', 'method', 'provisional',
+              'verified_condition', 'confirmed_kind', 'confirmed_at_op', 'corroborates_op', 'confirmed_prior_ops',
+              'entry_scope', 'service_scope', 'service_confirmed', 'admission_status'):
         if k in row:
             header[k] = row[k]
     for k in ('compute_candidates', 'candidate_ranks', 'missing_ranks', 'unknown_ranks',
-              'compute_roots', 'communication_roots', 'communication_candidates'):
+              'compute_roots', 'communication_roots', 'communication_candidates', 'late_entry_ranks', 'local_entry_outliers'):
         if not row.get(k) or row[k] == row.get('roots'):
             continue
         if k == 'communication_candidates' and row.get('kind') == 'S1':
@@ -135,23 +138,28 @@ def add_output_arguments(parser):
 def format_rows(rows, maps, args):
     groups = {}
     for original in rows:
-        if (args.summary_only or args.group_summary) and original.get('kind') in INTERMEDIATE:
+        if ((args.summary_only or args.group_summary) and original.get('kind') in INTERMEDIATE
+                and not (args.summary_only and original.get('verified_condition'))):
             continue
         row = maps.enrich(original)
         if args.group_summary:
             profile = row.get('operation_profile')
             key = (row.get('comm_hash'), row.get('category'), row.get('kind'), row.get('group'),
-                   json.dumps(profile, sort_keys=True), row.get('rank_mapping_status'))
+                   json.dumps(profile, sort_keys=True), row.get('rank_mapping_status'),
+                   bool(row.get('provisional')))
             header, counts = groups.setdefault(key, (
                 {k: row[k] for k in HEAD if k in row and k not in
                  ('global_roots', 'roots', 'op_count', 'rank', 'global_rank', 'candidate_kind')}, Counter()))
+            if row.get('provisional'):
+                header['provisional'] = True
             if profile:
                 header['operation_profile'] = profile
             counts[tuple(row.get('roots', ())), tuple(row.get('global_roots') or ())] += 1
         elif args.report:
             first = {k: v for k, v in compact(row).items()
                      if k in ('kind', 'global_roots', 'roots', 'comm_hash', 'op_count', 'op',
-                              'rank_mapping_status', 'candidate_kind', 'category')}
+                              'rank_mapping_status', 'candidate_kind', 'category', 'provisional',
+                              'confirmed_at_op', 'confirmed_kind', 'verified_condition')}
             detail = {k: v for k, v in row.items() if k not in first}
             if 'op' in first:
                 detail['operation_profile'] = {k: v for k, v in row['operation_profile'].items() if k != 'op'}
