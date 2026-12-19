@@ -17,7 +17,7 @@ from .ccld_analyze import (acknowledged_exclusion, add_decision_arguments, add_l
                            completion_checkpoint, decision_config, exclusion_report, matches_fence_entry, result_common,
                            SlowWindows, UNOBSERVED_COLLECTIVE)
 from .clock_bounds import ClockBounds
-from .hang_evidence import exit_witnesses, with_exit_witnesses
+from .hang_evidence import interrupted_after_prefix, exit_witnesses, with_exit_witnesses, ProgressHistory
 from .results import RankMaps
 from .cross_domain import CrossDomainWaits, missing_at
 from .wait_history import WaitHistory, TRANSPARENT
@@ -82,6 +82,9 @@ class Communicator:
         self.rank_losses = {}
         self.rank_loss_check = None
         self.pending = defaultdict(dict)
+        self.progress_history = {}
+        self.prior_complete = None
+        self.reported_h3 = None
         self.phase_samples = {} if cfg.ring_wait_phases or cfg.tree_cross_host_phases else None
         self.phase_size = 0
         self.phase_lost = set()
@@ -107,6 +110,8 @@ class Communicator:
             return
         self.gap = True
         self.pending.clear()
+        self.progress_history.clear()
+        self.prior_complete = None
         if self.phase_samples is not None:
             self.phase_samples.clear()
             self.phase_size = 0
@@ -197,6 +202,16 @@ class Communicator:
                     self.mark_gap(op, 'launch fence completion does not match its entry')
                     return
                 event = dict(event, _entry_matched=True)
+            # A single timed-out snapshot can witness someone's absence.
+            # A counter plateau needs at least two observations.
+            if kind == 'snapshot' and (event['duration_ns'] >= self.cfg.hang_s * 1e9
+                                       or (previous is not None and previous['event'] == 'snapshot')):
+                samples = self.progress_history.setdefault(op, {})
+                if rank not in samples:
+                    samples[rank] = ProgressHistory()
+                    if previous is not None and previous['event'] == 'snapshot':
+                        samples[rank].add(previous, self.cfg.hang_s * 1e9)
+                samples[rank].add(event, self.cfg.hang_s * 1e9)
             if kind == 'complete' and previous is not None and previous['event'] == 'complete':
                 event = dict(event, _terminal_conflict=True)
             if (previous is None or kind == 'complete' or
@@ -242,15 +257,19 @@ class Communicator:
             self.phase_size += 1
         series.append(event)
 
-    def diagnose_hang(self, states):
+    def diagnose_hang(self, states, *, previous=None, samples=None):
         if not any(e.get('duration_ns', 0) >= self.cfg.hang_s * 1e9 for e in states.values()):
             return
         progress = [{'comm_hash': self.comm, 'rank': rank, 'world_size': self.world,
                      'op_count': op, 'mono_ns': 0, 'event': 'comm_init',
                      'host': self.rank_hosts.get(rank)} for rank, op in self.observed.items()]
         for item in analyze_comm(self.comm, progress + list(states.values()), self.cfg,
-                                 tree_references=self.tree_references):
+                                 tree_references=self.tree_references, prior_complete=previous,
+                                 progress_history=samples):
             if item['category'] != 'hang':
+                continue
+            if (item.get('observed_after_completion') and item.get('phase') != 'admission'
+                    and item['op_count'] == self.reported_h3):
                 continue
             if item.get('phase') == 'admission_transition' and self.last_hang and (
                     self.last_hang[0] == item['op_count'] and self.last_hang[1] == 'H1'):
@@ -307,6 +326,8 @@ class Communicator:
                 self.last_hang = key
                 if item['kind'] in ('H1', 'H2', 'H3'):
                     self.reported_stall = item['op_count']
+                    if item['kind'] == 'H3':
+                        self.reported_h3 = item['op_count']
                 self.emit(item)
 
     def report_blocked_signature(self, states):
@@ -334,6 +355,8 @@ class Communicator:
         losses = [{'rank': rank, 'last_op_count': item['op_count'], 'process_exited': item['process_exited']}
                   for rank, item in sorted(self.rank_losses.items())]
         verified = [item for item in losses if item['process_exited']]
+        diagnosed = (self.last_hang is not None and self.last_hang[0] >= self.next_op and
+                     self.last_hang[1] in ('H2', 'H3'))
         if verified and len(self.observed) == self.world and not self.gap:
             # On a caught-up cut, all node records before the snapshot have
             # arrived. A witness may already be in the same pulled batch.
@@ -341,15 +364,21 @@ class Communicator:
             states = self.pending.get(op, {})
             if not any(e['event'] in ('skipped', 'dropped') or fence_record(e) for e in states.values()):
                 witnesses = exit_witnesses(op, states, self.rank_losses, self.rank_hosts)
+                if not witnesses and not diagnosed and self.unobserved_collective is None:
+                    later = interrupted_after_prefix(
+                        op, self.pending.get, self.rank_losses, self.rank_hosts, self.world,
+                        lambda e: fence_record(e) or barrier(e))
+                    if later:
+                        op, witnesses = later
                 if witnesses:
                     item = with_exit_witnesses(result_common(self.comm, op, 'rank_liveness'), witnesses)
+                    if op > self.next_op:
+                        item.update(first_unconfirmed_op=self.next_op, completed_by_survivors_through=op - 1)
                     fields = {k: v for k, v in item.items()
                               if k not in ('comm_hash', 'op_count', 'reason')}
                     self.mark_gap(op, item['reason'], rank_streams=losses, **fields)
                     return
 
-        diagnosed = (self.last_hang is not None and self.last_hang[0] >= self.next_op and
-                     self.last_hang[1] in ('H2', 'H3'))
         stamped = any(e.get('host') and e.get('process_exited') for e in self.rank_losses.values())
         if not shut_down and stamped:
             return
@@ -376,7 +405,7 @@ class Communicator:
             reason = ('rank stream ended without verified process exit' if not verified else
                       'rank process exited without evidence of an interrupted collective')
             fields = {}
-            if verified and any(e.get('host') for e in self.rank_losses.values()):
+            if verified and stamped:
                 fields.update(category='rank_liveness', candidate_kind='rank_exit',
                               candidate_ranks=[e['rank'] for e in verified])
             self.mark_gap(None, reason, rank_streams=losses, **fields)
@@ -388,6 +417,10 @@ class Communicator:
             kinds = {e['event'] for e in states.values()}
             lifecycle_only = any(fence_record(e) for e in states.values())
             if len(states) != self.world or not kinds <= {'complete', 'skipped'}:
+                if self.ended and not self.rank_losses and self.ended.difference(states):
+                    self.mark_gap(self.next_op, 'closed rank streams lack this operation',
+                                  missing_trace_ranks=sorted(self.ended.difference(states)))
+                    return
                 if (allow_partial_hang and not self.rank_losses and not lifecycle_only
                         and not kinds.intersection(('skipped', 'dropped'))):
                     if self.unobserved_collective is not None:
@@ -417,6 +450,8 @@ class Communicator:
                 self.report_blocked_signature(states)
             self.next_op += 1
             del self.pending[op]
+            samples = self.progress_history.pop(op, None)
+            previous, self.prior_complete = self.prior_complete, states
             start = states[0]['mono_ns' if states[0]['event'] == 'skipped' else 'start_mono_ns']
             if start < self.rank0_entry_ns:
                 self.mark_gap(op, 'rank-0 entry times were out of order')
@@ -446,11 +481,12 @@ class Communicator:
                 if self.admission_reported != op:
                     self.emit(mismatch)
             else:
-                self.diagnose_hang(states)
+                self.diagnose_hang(states, previous=previous, samples=samples)
                 # A live Hang already accounts for this exact operation.
                 # Keep its recovery record but do not also count its duration
                 # as an independent slow vote or teach it to the baseline.
-                if op == self.reported_stall:
+                if op == self.reported_stall or any(
+                        e['duration_ns'] >= self.cfg.hang_s * 1e9 for e in states.values()):
                     self._take_phases(op)
                     continue
                 heapq.heappush(self.completed_by_time, (states[0]['mono_ns'], op, states))

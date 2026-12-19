@@ -62,7 +62,9 @@ class Reader:
             cuts = dict(self.db.execute("SELECT k,cut FROM cuts"))
             anchors = dict(self.db.execute("SELECT comm,ts FROM anchors"))
         self.epoch, _, self.retired, _, _ = pulse
-        self.pos = 0
+        self.pos = self.read_pos = self.evaluated = 0
+        self.unfinished = {}
+        self.sealed = self.unsafe = 0
         return pulse, cuts, anchors
 
     def mixed_loss(self, prior, floors):
@@ -84,9 +86,26 @@ class Reader:
         with self.snapshot():
             epoch, head, retired, unsafe, drops = self.header()
             (sealed,) = self.db.execute("SELECT sealed FROM pulse").fetchone()
-            require(sealed in (0, 1), "Missing, interrupted or inconsistent node streams")
+            require(sealed in (-1, 0, 1), "Invalid node seal")
             require(epoch == self.epoch and head >= self.pos, "Rolling sequence reset")
-            require(not unsafe, "Ambiguous or late source records")
+            require(unsafe >= self.unsafe and (not self.sealed or self.sealed == sealed),
+                    "Rolling coverage state moved backwards")
+            if unsafe != self.unsafe or (sealed and not self.sealed):
+                # Isolate only identifiable gaps. Older collectors never emitted
+                # rank_stream_lost. The aggregate unsafe flag alone is insufficient.
+                streams, ends = rolling.stream_manifest(self.db)
+                keys = rolling.unsafe_streams(self.db, unsafe)
+                require(keys is not None and all(k.removesuffix("/p2p") in streams for k in keys),
+                        "Ambiguous source records cannot be localized")
+                for k in keys:
+                    self.unfinished[k.split("/")[0]] = "ambiguous or late source records"
+                if sealed:
+                    missing = streams.keys() - ends.keys()
+                    require(streams and sealed == (-1 if missing or unsafe else 1),
+                            "Missing or inconsistent node streams")
+                    for k in missing:
+                        self.unfinished[k.split("/")[0]] = "rank stream has no terminal record"
+                self.sealed, self.unsafe = sealed, unsafe
             if retired > max(self.pos, self.retired):
                 raise Overrun(
                     f"{self.folder.name} reader at {self.pos}, retired through batch {retired}"
@@ -125,6 +144,7 @@ class Reader:
                 meta = self.db.execute(
                     "SELECT kind,raw FROM meta WHERE part>? AND part<=? ORDER BY part,kind", params
                 ).fetchall()
+        self.read_pos = end
         return end, head, meta, parts, bool(sealed), drops
 
 
@@ -133,9 +153,14 @@ class Overrun(Exception):
 
 
 def leading_readers(engine, count, exhausted):
+    ahead, needed = reader_pressure(engine, count, exhausted)
+    return ahead - needed
+
+
+def reader_pressure(engine, count, exhausted):
     """Leave a fast writer's backlog in SQLite until the next operation can close."""
     if count < 2:
-        return set()
+        return set(), set()
     ahead, needed = set(), set()
     for state in engine.comms.values():
         if state.gap or len(state.pending) + len(state.completed_by_time) < state.MAX_PENDING // 2:
@@ -152,17 +177,31 @@ def leading_readers(engine, count, exhausted):
         if waiting:
             needed.update(waiting)
             ahead.update(owners.values())
-    return ahead - needed
+    return ahead, needed
 
 
-def consume(engine, decoder, meta, parts, floors, anchors, source=0):
+def consume(engine, decoder, meta, parts, floors, anchors, source=0, excluded=()):
+    """Submit every event in order. Reuse only byte-identical snapshot layouts."""
+    import struct
+    from ccld.tools.decode_async_wait import WaitDecoder
+    from ccld.tools.decode_ccld_binary import ChannelMetrics, OBSERVED_PROGRESS
+
     count = 0
+    can_pair = type(decoder) is WaitDecoder and decoder.defer_channels
+    if excluded:
+        # The reader has proven the gap belongs to these communicators. A
+        # half-pair or fragment left in a previous batch must not fail finish()
+        # for intact peers. Each decoder key starts with the communicator ID.
+        blocked = {int(c, 16) for c in excluded}
+        for pending in (decoder.pending, decoder.fragments):
+            for identity in tuple(pending):
+                if identity[0] in blocked:
+                    del pending[identity]
 
-    def feed(raw):
-        nonlocal count
-        event = decoder.consume(raw)
-        count += 1
-        if event is None:
+    def submit(event):
+        if event is not None and event.get("event") == "wait_observation":
+            raise ValueError("Rolling mode does not support type 9 wait observations")
+        if event is None or event["comm_hash"] in excluded:
             return
         engine.add(event)
         if event["event"] == "comm_init":
@@ -179,21 +218,69 @@ def consume(engine, decoder, meta, parts, floors, anchors, source=0):
     for kind, blob in meta:
         if kind == 1:
             (raw,) = unpack(blob)
-            feed(raw)
+            submit(decoder.consume(raw))
+            count += 1
     for k, top, blob in parts:
         floor = floors.get(k if k.endswith("/p2p") else k.split("/")[0], 0)
         if top <= floor:
             continue
+        # A repeated snapshot pair can differ only in sequence/timestamps
+        # and the rate window. Compare BOTH entire channel payloads, including
+        # all counters, peers and wait spins. Retain one template per block.
+        wait = previous = None
+        skip = k.partition("/")[0] in excluded
         for raw in unpack(blob):
-            _, _, _, comm, seq, _, rank, _ = HEAD.unpack_from(raw)
+            magic, version, kind, comm, seq, stamp, rank, world = HEAD.unpack_from(raw)
             tag = rolling.tag_for(comm, rank) + ("/p2p" if seq >> 63 else "")
             require(k == tag and top >= (seq & MAX_SEQ), "Damaged communication key")
-            if (seq & MAX_SEQ) > floor:
-                feed(raw)
+            if (seq & MAX_SEQ) <= floor:
+                continue
+            count += 1
+            if skip:
+                # Verify the storage identity above, but never create new
+                # decoder state for a quarantined domain.
+                require(kind != 9, "Rolling mode does not support type 9 wait observations")
+                require(magic == 0x444C4343 and version in (1, 2) and rank < world
+                        and kind in (2, 3, 4, 6, 7, 10), "Damaged excluded stream header")
+                continue
+            if wait is not None:
+                if (kind == 3 and version == 1 and wait[24:40] == raw[24:40]
+                        and not (raw[99] & (OBSERVED_PROGRESS >> 24))):
+                    layout = wait[:24], wait[40:], raw[:24], raw[48:64], raw[72:]
+                    if layout == previous:
+                        start = struct.unpack_from("<Q", raw, 40)[0]
+                        window = struct.unpack_from("<Q", raw, 64)[0]
+                        require(window, "invalid channel snapshot dimensions")
+                        event = template.copy()
+                        event["mono_ns"], event["op_count"] = stamp, seq
+                        event["start_mono_ns"], event["duration_ns"] = start, max(0, stamp - start)
+                        event["channels"] = ChannelMetrics(payload, window, ring, tree)
+                    else:
+                        # The standard decoder validates the pair before use.
+                        submit(decoder.consume(wait))
+                        event = decoder.consume(raw)
+                        previous = None
+                        if event and (event.get("wait_probe") or event.get("tree_wait_probe")):
+                            channels = event["channels"]
+                            payload, ring, tree = channels.payload, channels.wait_payload, channels.tree_wait_payload
+                            previous, template = layout, event.copy()
+                    submit(event)
+                    wait = None
+                    continue
+                submit(decoder.consume(wait))
+                wait = None
+            if (can_pair and version == 1 and kind in (7, 10) and raw[12:16] == b"\x03\0\0\0"
+                    and not decoder.pending and not decoder.fragments):
+                wait = raw
+            else:
+                submit(decoder.consume(raw))
+        if wait is not None:
+            submit(decoder.consume(wait))
     for kind, blob in meta:
         if kind != 1:
             (raw,) = unpack(blob)
-            feed(raw)
+            submit(decoder.consume(raw))
+            count += 1
     return count
 
 
@@ -232,6 +319,7 @@ class Journal:
             self.old.get("config", config) == config, "Use the original analyzer settings to resume"
         )
         self.ok = self.old.get("coverage_ok", True)
+        self.gapped = set(self.old.get("gapped_domains", ()))
         self.rows = self.old.get("rows", 0)
         self.restarts = self.old.get("restarts", -1) + 1
         self.suffix = self.old.get("baseline_rebuilt_after_trim", False)
@@ -255,15 +343,19 @@ class Journal:
             row = json.loads(line)
             self.uncommitted.add(key(row))
             self.rows += 1
-            if row.get("category") == "coverage_gap":
+            if row.get("category") in ("coverage_gap", "rank_liveness"):
                 self.ok = False
+                if row.get("comm_hash"):
+                    self.gapped.add(row["comm_hash"])
         stream.seek(0, 2)
         self.durable = offset
 
     def emit(self, row):
-        if row.get("category") == "coverage_gap":
+        if row.get("category") in ("coverage_gap", "rank_liveness"):
             self.ok = False
-        elif self.rebuilding:
+            if row.get("comm_hash"):
+                self.gapped.add(row["comm_hash"])
+        if self.rebuilding and row.get("category") != "coverage_gap":
             return
         if self.uncommitted and key(row) in self.uncommitted:
             self.uncommitted.remove(key(row))
@@ -297,7 +389,13 @@ class Journal:
             output_bytes=current,
             config=self.config,
             epoch=[r.epoch for r in readers],
-            cursor=[r.pos for r in readers],
+            # A read can succeed while decode or evaluation fails. Only the
+            # checkpoint cursor is an ACK to the writer after output fsync.
+            analysis_workers=getattr(engine, "analysis_workers", 1),
+            read_cursor=[r.read_pos for r in readers],
+            evaluated_cursor=[r.evaluated for r in readers],
+            cursor=[r.evaluated for r in readers],
+            gapped_domains=sorted(self.gapped),
             committed=heads,
             updated_ns=time.time_ns(),
             restarts=self.restarts,
@@ -319,7 +417,7 @@ class Journal:
         if error:
             item["error"] = error
             item["epoch"] = self.old.get("epoch", item["epoch"])
-        rolling.post(self.path, item)
+        rolling.checkpoint(self.path, item)
         self.old = item
         self.at = now
 
@@ -327,13 +425,18 @@ class Journal:
 def monitor(base, readers, log, cfg, period, stopped):
     from ccld.analyzer.live import LiveAnalysis, Endpoint, Communicator
 
+    from watch_workers import Workers, workers_for
+
+    count = workers_for(len(readers))
     total = 0
     heads = []
     announced = False
     attempts = collections.deque()
     while True:
         engine = LiveAnalysis(cfg, log.emit)
+        engine.analysis_workers = count
         endpoints = [Endpoint("rolling", i) for i in range(len(readers))]
+        pool = None
         floors, anchors = {}, {}
         try:
             starts = [r.start() for r in readers]
@@ -353,7 +456,6 @@ def monitor(base, readers, log, cfg, period, stopped):
             log.rebuilding = any(prior)
             old_caught = log.old.get("last_caught_up", False)
             for i, ((_, _, retired, unsafe, drops), cuts, times) in enumerate(starts):
-                require(not unsafe, "Ambiguous or late source records")
                 anchors.update(times)
                 if retired > prior[i] and not attempts:
                     log.gap(f"node-{i}: saved cursor {prior[i]} predates evicted batch {retired}")
@@ -364,6 +466,8 @@ def monitor(base, readers, log, cfg, period, stopped):
                 if r.retired <= prior[i] and not attempts and r.mixed_loss(prior[i], floors):
                     log.gap(f"node-{i}: unread operations below common retention boundary")
             log.suffix |= bool(floors)
+            if count > 1:
+                pool = Workers(count, len(readers), cfg, floors, anchors)
             if not announced:
                 log.save(
                     "rebuilding" if log.rebuilding else "watching",
@@ -375,14 +479,14 @@ def monitor(base, readers, log, cfg, period, stopped):
                 )
                 print("CCLD_WATCH_READY", base / "watch.jsonl", flush=True)
                 announced = True
-            exhausted = set()
+            exhausted, excluded = set(), set()
             while True:
                 before = time.monotonic()
                 if stopped():
                     log.save("stopped", readers, heads, engine, total, True)
                     return 130
                 try:
-                    paused = leading_readers(engine, len(readers), exhausted)
+                    paused = pool.paused if pool else leading_readers(engine, len(readers), exhausted)
                     limits = prior if log.rebuilding else [None] * len(readers)
                     batches = [
                         r.batch(r.pos if i in paused else limits[i], Communicator.MAX_PENDING // 2)
@@ -396,9 +500,24 @@ def monitor(base, readers, log, cfg, period, stopped):
                 heads = [b[1] for b in batches]
                 moved = False
                 exhausted.clear()
+                # Do this across all nodes before consuming any new records.
+                # A lost stream must never masquerade as an H1 in a peer view.
+                lost = {}
+                for r in readers:
+                    for comm in sorted(r.unfinished.keys() - excluded):
+                        excluded.add(comm)
+                        if pool:
+                            lost[comm] = r.unfinished[comm]
+                            continue
+                        state = engine.comms.pop(comm, None)
+                        if comm not in log.gapped:
+                            log.emit(dict(category="coverage_gap", kind="undetermined", roots=[],
+                                          comm_hash=comm, op_count=state.next_op if state else None,
+                                          reason=r.unfinished[comm]))
                 for i, (r, ep, batch) in enumerate(zip(readers, endpoints, batches)):
                     end, head, meta, parts, sealed, drops = batch
-                    total += consume(engine, ep.decoder, meta, parts, floors, anchors, i)
+                    if not pool:
+                        total += consume(engine, ep.decoder, meta, parts, floors, anchors, i, excluded)
                     moved |= r.pos != end
                     r.pos = end
                     if (sealed and end == head) or (log.rebuilding and end == prior[i]):
@@ -407,22 +526,32 @@ def monitor(base, readers, log, cfg, period, stopped):
                         log.ok = False
                 caught = all(r.pos == h for r, h in zip(readers, heads))
                 final = caught and all(b[4] for b in batches)
-                if log.rebuilding and [r.pos for r in readers] == prior:
-                    engine.evaluate(allow_partial_hang=old_caught)
+                rebuilt = log.rebuilding and [r.pos for r in readers] == prior
+                # A sealed batch can still prove an admission mismatch.
+                # Communicator.evaluate rejects missing closed-member evidence
+                # without hiding valid all-member signatures in the same cut.
+                partial = old_caught if rebuilt else caught and not log.rebuilding
+                if pool:
+                    total += pool.cut(batches, lost, partial, exhausted, final and not rebuilt, log, engine)
+                else:
+                    engine.evaluate(allow_partial_hang=partial)
+                for r in readers:
+                    r.evaluated = r.pos
+                if rebuilt:
                     log.rebuilding = False
                     exhausted.clear()
-                    # Re-evaluate pending hangs only on a fresh, caught-up snapshot.
                     continue
-                engine.evaluate(allow_partial_hang=caught and not log.rebuilding)
                 if final:
                     for ep in endpoints:
                         ep.decoder.finish()
-                    require(
-                        not engine.comms and not engine.gaps,
-                        "Incomplete or gapped communicator at shutdown",
-                    )
+                    # All batches have been examined. A domain-level gap is a
+                    # coverage failure, not a failed transaction on every node.
+                    for state in engine.comms.values():
+                        state.mark_gap(state.next_op, "unclosed or partially registered communicator")
+                    if engine.gaps or engine.comms:
+                        log.ok = False
                     log.save("finished", readers, heads, engine, total, True)
-                    print("CCLD_WATCH_FINISHED", log.rows, flush=True)
+                    print("CCLD_WATCH_FINISHED", log.rows, "coverage_ok", log.ok, flush=True)
                     return 0 if log.ok else 2
                 log.save(
                     "rebuilding" if log.rebuilding else "watching", readers, heads, engine, total
@@ -442,6 +571,9 @@ def monitor(base, readers, log, cfg, period, stopped):
             message = "Repeated overruns. Increase rolling retention or analyzer resources."
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
+        finally:
+            if pool:
+                pool.close()
         log.gap(message)
         if all(hasattr(r, "epoch") for r in readers):
             log.save("error", readers, heads, engine, total, True, message)

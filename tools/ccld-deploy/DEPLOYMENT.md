@@ -169,6 +169,8 @@ python3 "$KIT/deploy.py" train "$I" -- bash train_node.sh
 
 适用于新编译的 RCCL。构建目录中需同时保留 `librccl.so.1` 和旁边的 `ccld-offline/`，训练环境应提供带 sqlite3 的 Python 3.10 或更新版本。旧库无法识别这组参数，仍可能写出全量文件。
 
+升级时请在下次训练前更新所有节点的部署副本。CMake 配置阶段会把采集器复制到构建目录。仅更新源码目录无法更新已经部署的副本。使用原构建参数重新运行 CMake 配置，随库一并部署生成的 `ccld-offline/`。同时更新分析主机的 `ccld/` 和 `tools/ccld-deploy/`，包括 `watch_workers.py`。不要在正在采集的任务中途替换文件。
+
 如果原脚本已经设置 `LD_PRELOAD`、`NCCL_CCLD_ENABLE=1` 和 `NCCL_CCLD_OUT_DIR`，只需保留或增加下面两行，继续使用原来的 torchrun 命令。
 
 ```bash
@@ -217,6 +219,20 @@ python3 "$KIT/deploy.py" replay
 cat "$CCLD_RUN/retention.json"
 ```
 输出 analysis.jsonl 和 replay.log。retention.json 按组列出首尾操作编号、保留次数、完成次数和组内 Rank 0 的实际跨度。rolling/node-编号/ 下是 recent.sqlite 与 status.json。不要用普通二进制解码器直接读取数据库。
+
+**只有部分通信组完整时如何复核**
+
+先执行默认回放。若所有成员均已提交一次集合通信，签名冲突可以在获得完成记录前确定。此时即便有 H2 结果，未收齐的完成记录仍会导致覆盖不完整，可从 `retention.json` 的 `first_incomplete` 查看该组首次未收齐完成记录的操作号。历史滚动库若有成员缺少结束记录，或某条流的操作序号有歧义，默认回放会拒绝自动定责。保留本次作业目录和全部节点的原始文件。确认训练已经停止、各节点采集器已写出 `status.json` 后，可在原目录单独复核完整通信组。
+
+```bash
+python3 "$KIT/deploy.py" replay -- --complete-domains
+```
+
+此命令仅适用于具有批次和封存信息的滚动库。它检查节点清单、数据库完整性、成员注册和结束记录，再按通信组核对共同保留区间内的集合通信序号、逐成员入场和完成记录。缺失成员、记录流中断或记录不完整的组会被跳过。若节点文件缺失、库损坏或封存信息矛盾，无法可靠界定影响范围，会拒绝回放。训练仍在运行时请用第 10 节的常驻分析器。
+
+- `analysis-complete-domains.jsonl` 保存可复核的结果和缺口提示，`replay-complete-domains.log` 保存回放日志。两者与默认回放的输出分开。
+- 能完成分组检查时，`retention-complete-domains.json` 列出各通信组的范围及跳过原因。若有缺口，回放返回码为 2，即使另一个完整组已经定位到了异常。缺口记录的 `roots` 为空，不得用缺席成员补填。
+- 回放只覆盖仍共同保留的历史。时间或空间限制已经淘汰的记录不会被恢复。复核请沿用原分析参数，避免把重新学习基线产生的差异当作新的故障。
 
 ### 3   确实需要全量原始文件时
 
@@ -307,6 +323,14 @@ brief 去掉中间判定，保留未决结果与覆盖缺口。groups 按通信�
 
 > 假设组内顺序对应全局 [1, 3, 5, 7]，则 roots 为 [0, 2] 时 global_roots 为 [1, 5]。空列表表示没有列出已确认根因，null 表示映射不可用。候选和 detected 不等于最终定责。
 
+### 4   区分候选、确认和恢复
+
+- 一次操作由 `comm_hash` 和 `op_count` 标识。先确认全局映射，再逐操作看集合。轮换晚到时每次命中的 Rank 可以不同，切勿把整段时间内出现过的人合并成一次多人故障。
+- `detected` 和 `undetermined` 保留信号或候选。`provisional=true` 表示暂定，只看 `kind` 会把暂定 H1 当成确认。恢复时看 `resolved` 的 `verified_condition`、`confirmed_kind` 和 `global_late_entry_ranks`。多人未入场只能证明等待在发生，不能据此将每个人都定为独立故障源。
+- S3 需分别核实 `global_compute_roots` 和 `global_communication_roots`。计算侧表示有额外入场延迟，不能直接推断硬件或算子故障。`confirmed_at_op` 表示在哪一次操作获得足够证据，根因仍对应原 `op_count`。`corroborates_op` 指向得到后续支持的早先操作，后续观察自身仍可能未定。若 `evidence_scope=ordered_subset`，候选仅供排查。另列的 `local_entry_outliers` 是同机观察到的额外入场间隔，不能据此认定它们在全组最迟入场。
+- 单看训练退出码不能确认诊断完整。四机任务需检查四份 `rolling/node-*/status.json`。常驻模式下应核对 `finished.json` 的 `basic_checks_ok`、`watch.state=finished`、`watch.coverage_ok` 和各节点 `watch_head` 与 `watch.cursor`。若有未读淘汰、缺口或采集器退出，先保留现场并核查受影响的通信组。已确认读过的旧记录可能按预算回收，常驻结果和事后可回放范围因此可能不同。
+- `rank_exit` 需要进程退出证据。仅有数据中断时，先查采集器状态和同机其他 Rank 的后续等待记录。进程异常终止的作业可以同时出现局部退出定位和作业覆盖不完整。
+
 ## 08  运行参数、排查与回退
 
 首次使用保留原训练参数。先确认 Rank 数据进入了分析器，再判断诊断窗口和故障类型是否匹配。建议在相同训练配置下比较接入前后的稳定步时。
@@ -378,7 +402,11 @@ python3 "$KIT/rolling.py" export "$CCLD_RUN/export-01" > "$CCLD_RUN/export-01.js
 
 ## 10  边训练边分析滚动文件
 
-在原离线命令上加 --watch。每台训练机负责写入本机的滚动库，节点 0 启动一个常驻分析器，从共享目录读取已提交的新批次。训练进程不需要配置 CCL-D 的 TCP 地址。
+在原离线命令上加 `--watch`。每台训练机写入一个滚动库，节点 0 启动一个常驻分析器，从共享目录读取已提交的新批次。训练进程无需配置 CCL-D 的 TCP 地址。直接预加载时，也可以另开终端启动 `follow.py`。同一作业只运行一个常驻分析器。
+
+**分析 CPU 的使用。** 默认单节点串行处理。多节点按通信组分配 CPU 工作进程，自动数量取节点数的两倍、分析器可用 CPU 数的四分之一向下取整和 8 中的最小值，至少为 1。需要限制 CPU 使用时，可在启动常驻分析器之前设置环境变量，例如 `export CCLD_WATCH_WORKERS=2`。可设为 1 至 32 的整数，1 表示由主进程串行分析。恢复默认值用 `unset CCLD_WATCH_WORKERS`。此选项仅影响滚动文件常驻分析，普通一次回放和 TCP 在线分析不受影响。
+
+每个通信组的全部成员由同一个进程按原顺序处理。不同组的输出行先后可能改变，请用 `comm_hash` 和 `op_count` 对照。若主要负载集中在一个通信组，增加工作进程的收益有限。工作进程共享同一个分析入口和一份结果文件。任一工作进程未成功处理，本批次不会被确认为已完成。
 
 ### 1   单机直接启动
 
@@ -412,7 +440,7 @@ tail -f "$CCLD_RUN/watch.jsonl"
 ```
 按 Ctrl+C 退出查看。仅在映射 verified 时采用 global_roots。S1 指通信晚入场。若 entry_gap_is_lower_bound 为真，入场差为下界。
 
-> 每次训练使用新的作业目录。该功能需完整使用新版启动包，不能接管原生 .ccldbin 或旧版滚动库。请勿与 online 或 --full-trace 同开。
+> 每次训练使用新的作业目录。请使用同一分支配套的分析器和完整工具目录，包括 `watch_workers.py`。常驻分析要求具有事务锁及批次信息的滚动库，无法直接分析原生 .ccldbin。请勿与 online 或 --full-trace 同开。
 
 ## 11  判断是否追平与处理中断
 
@@ -428,10 +456,15 @@ cat "$CCLD_RUN/finished.json"
 | 检查项 | 含义与操作 |
 | --- | --- |
 | state | watching 表示运行中。rebuilding 或 resyncing 表示重建。结束后应为 finished。 |
-| cursor / committed | 两个数组按节点一一对应。前者为处理位置，后者为最近看到的提交位置。差值持续扩大时检查分析 CPU 和共享盘延迟。 |
+| committed / read_cursor | 按节点排列的批次号。前者是最近看到的数据库提交位置，后者是读取位置。差值持续扩大时检查共享盘性能和分析 CPU。 |
+| evaluated_cursor | 已完成本轮分析的批次位置。部分操作仍可能在等待其他成员，暂时没有可定责结果。 |
+| cursor | 检查点已确认的位置。只有批次完成分析且新增输出写入磁盘后才推进。重建期间保留上次确认位置。这也是自动常驻模式下采集器回收数据所依据的游标。 |
+| gapped_domains | 已知存在覆盖问题的通信组。无法归到具体组的缺口另见 watch.jsonl，因此还须检查 coverage_ok。 |
 | coverage_ok | 出现 false 或 coverage_gap 时存在证据风险。缺口不构成任何 Rank 的定责证据。 |
 | updated_ns | 运行期间应持续更新。长时间无变化时检查 watch.log、各节点采集日志和进程状态。 |
 | reader_ack | 各节点的 status.json 显示已确认批次。delayed_trims 记录为保护未读数据而暂缓清理的次数。 |
+
+出现 `pressure_evictions` 表示为满足节点容量预算，部分旧操作被提前回收。自动常驻模式优先回收已确认的历史。若硬容量限制迫使回收尚未确认的数据，`unread_pressure_evictions` 会增加，请检查覆盖缺口和实际保留范围。普通滚动采集没有读者确认机制，即便该计数为零，也需检查保留区间。
 
 ### 2   中断后恢复
 
@@ -443,9 +476,15 @@ python3 "$KIT/follow.py" "$CCLD_RUN"
 
 跨节点写入速度不一致时，常驻分析器根据最早未收齐的通信操作，优先读取仍缺成员的节点。领先节点的未读批次暂留在它的滚动数据库里，不会提前确认已读。训练无需等待分析器。排查延迟时，可逐节点比较 `watch-status.json` 的 `cursor` 与 `committed`，并检查 `rolling/node-*/status.json` 中的 `source_drops` 和 `pressure_evictions`。游标短时落后并不代表数据丢失。若未读记录因硬容量限制被回收，或来源本身丢失数据，仍按覆盖缺口处理。收尾时还须核对 `coverage_ok`，仅凭游标追平不能证明每次操作都已完成成员匹配。
 
+在独立终端按 Ctrl+C 主动停止 `follow.py` 时，分析器保存检查点，状态为 `stopped`，退出码为 130。此时训练可以继续，未读历史仍受容量限制。请勿在训练所在终端按 Ctrl+C 来停止分析器。停止查看 `tail -f` 只影响显示。
+
 ### 3   训练后复核
 
-自动模式检查 finished.json 中各训练退出码为 0、basic_checks_ok 为 true，并查看 watch 的 state 和 coverage_ok。需要原始数据对照时，按第 5 页回放，使用相同的诊断参数。analysis.jsonl 只反映共同保留区间，watch.jsonl 可包含更早的结论。
+自动启动器会尽量保留训练程序的退出码。训练成功后，请单独确认 `finished.json` 中各项 `training_exit_codes` 为 0、`basic_checks_ok` 为 true。常驻分析还需确认 `watch-status.json` 的 `state=finished`、`coverage_ok=true` 且各节点 `cursor` 追平 `committed`。直接预加载时没有启动器的 `finished.json`，请查看各节点 `status.json` 和实际使用的分析器结果。
+
+- **正常结束或有意退出**。正常训练请让所有进程关闭通信组。进程有意提前退出、框架清理不完全和意外中断都可能导致记录流提前结束。单凭断开连接或缺失记录无法认定进程故障。核对作业退出原因、`rank_stream_losses`、`unfinished_streams` 和 `source_drops`。只有具备进程退出证据及仍有对端在等待等佐证时，才可能报告 `rank_exit`。报告无法判断退出是否出于人为安排。
+- **有结果但覆盖不完整**。若只能确认某通信组存在缺口，常驻分析会保留其他组的有效结果，已出具的早期结果需结合缺口位置复核。`finished` 表示处理已结束。若 `coverage_ok=false`，独立运行的 `follow.py` 仍返回 2。若为 `error`，先查看 `watch.log` 或终端错误，保留原库和输出，检查损坏或缺失的记录。
+- **复核结果**。按第 5 节使用相同参数回放。`analysis.jsonl` 仅反映当前共同保留区间，`watch.jsonl` 可以包含更早的诊断。常驻分析已确认的 Hang 在恢复后仍可保留。
 
 > 默认约每 0.2 秒检查新增批次。它不决定故障阈值或端到端延迟。保留时间需覆盖现场排查需求。请勿在作业运行中截断 watch.jsonl、复制活动数据库或清理作业目录。
 
@@ -506,3 +545,12 @@ python3 -m ccld.analyzer.ccld_analyze "$DST" \
 出现 Legacy Compact summary 表示旧文件部分操作只存了摘要。可读出已有信息，无法据此恢复缺失的通道或树结构。若有原始文件，请重新归档。只有旧摘要时，应注明证据不完整。
 
 > 逐字节校验通过只说明归档与原件一致。判断故障是否命中还要对齐通信组、操作序号、全局 Rank 和注入轮次。候选与确认结果应分开统计。
+
+### 滚动常驻模式的回收与异常退出
+
+- `watch-status.json` 是恢复与验收依据。只有结果已同步且进度已发布，分析器才更新同目录的 `watch.ack`。该文件按节点保存定长确认信息，由采集器在后台读取，禁止手动编辑。读不到、校验失败、来自其他运行、越界或回退的确认都不会推进回收。旧版与新版部署工具请成套更新。
+- 持续存储压力超过预算时，检查 `unread_pressure_evictions`、`source_drops`、`coverage_ok` 和 `gapped_domains`。已确认回收不代表原始证据可无限期回放。数据库本身的写入或共享文件系统不可用仍会影响采集。
+- `rank_exit` 表示经证实的进程退出影响了集合通信。退出前有未写出的尾部记录时，只有其余成员在同一通信域连续完成、随后出现同机成员在退出后的等待快照，才可跨过这段记录。此时 `first_unconfirmed_op` 标明最早未获完整记录的操作，`completed_by_survivors_through` 是其余成员完成的末次操作，`op_count` 是实际观察到受阻的操作。缺失记录仍然计入覆盖风险，不能用作健康基线或 H1 定责。
+- 当 `evidence_scope=repeated_directional_wait` 时，连续独立调用中有同方向等待，扣除前驱重叠后的最短服务时间也偏离健康历史，但未越过整次通信告警门槛。可通过 `global_communication_candidates` 和 `supporting_ops` 排查。该记录不参与正式定责或其他告警投票。
+- 当 `evidence_scope=local_admission_skew` 时，重复出现的入场偏差仍在整次通信告警门槛内。若 `rank_mapping_status=verified`，请用 `global_compute_candidates` 和 `supporting_ops` 核对对应的训练进程和调用。候选不会自动写入 `roots`。
+- 混合异常下，某个 Rank 在本机上一操作结束后长时间未提交，仍有可能早于其他节点入场。`local_entry_outliers` 仅供排查。仅当确有晚到和独立通信停滞的证据时，才可确认相应调用的混合异常。若出现 `confirmed_at_op`，它是补足证据的调用号，`op_count` 才是发生故障的调用号。

@@ -139,9 +139,12 @@ def main():
                 "updated_ns:",
                 w["updated_ns"],
             )
-            print(
-                "unread batches at last check:", [h - c for h, c in zip(w["committed"], w["cursor"])]
-            )
+            read = w.get("read_cursor", w["cursor"])
+            print("unread batches at last check:", [h - c for h, c in zip(w["committed"], read)])
+            print("read:", read, "evaluated:", w.get("evaluated_cursor", w["cursor"]),
+                  "durably acknowledged:", w["cursor"])
+            if w.get("gapped_domains"):
+                print("incomplete domains:", w["gapped_domains"])
             if w.get("baseline_rebuilt_after_trim"):
                 print("Baseline rebuilt from retained suffix. Review calibration depth.")
             if w.get("error"):
@@ -260,6 +263,9 @@ def main():
         if not recent:
             cmd.extend(flags + args.extra)
         out = run / ("replayed.jsonl" if replay_copy else "analysis.jsonl")
+        if recent and role == "replay" and "--complete-domains" in args.extra:
+            log = run / "replay-complete-domains.log"
+            out = run / "analysis-complete-domains.jsonl"
         check(
             not log.exists() and not out.exists(),
             "Already used. Use native commands with a different output for repeat analysis.",

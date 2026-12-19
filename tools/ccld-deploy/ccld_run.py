@@ -42,15 +42,39 @@ def load(path):
     return json.loads(path.read_text())
 
 
-def stop(proc, seconds=6):
+def stop(proc, seconds=6, trace=None):
     if proc is not None and proc.poll() is None:
         proc.terminate()
         try:
-            proc.wait(seconds)
+            if trace is None:
+                proc.wait(seconds)
+            else:
+                try:
+                    proc.wait(seconds / 2)
+                except sp.TimeoutExpired:
+                    # Only the private child launched with --local-stack
+                    # after READY has installed this native signal handler.
+                    proc.send_signal(signal.SIGUSR1)
+                    proc.wait(seconds / 2)
         except sp.TimeoutExpired:
             proc.kill()
-            proc.wait()
+            try:
+                proc.wait(timeout=2)
+            except sp.TimeoutExpired:
+                # A filesystem operation in uninterruptible sleep can outlive
+                # SIGKILL. Never block all peers waiting for this helper.
+                say("Owned helper still blocked after shutdown request.", proc.pid)
             say("Timeout stopping owned helper; check for incomplete coverage.")
+        finally:
+            if trace is not None:
+                try:
+                    with trace.open("rb") as f:
+                        data = f.read(65536)
+                    if data:
+                        say("Collector slow shutdown. Local traceback follows.", data.decode(errors="replace"))
+                    trace.unlink()
+                except OSError:
+                    pass
 
 
 def address(nodes, explicit):
@@ -387,7 +411,7 @@ def main():
             log = run / f"collector-{i}.log"
             with log.open("xb") as f:
                 agent = sp.Popen(
-                    [sys.executable, str(HERE / "rolling.py"), "serve", str(i), str(local)],
+                    [sys.executable, str(HERE / "rolling.py"), "serve", str(i), str(local), "--local-stack"],
                     start_new_session=True,
                     stdout=f,
                     stderr=sp.STDOUT,
@@ -437,21 +461,25 @@ def main():
                 pass
         rc = train.returncode
         post(run / f"train-exit-{i}.json", {"rc": rc})
-        if i == 0:
-            wait_for(
-                lambda: all_marks("train-exit"),
-                "remaining training launchers to exit",
-                check_abort=False,
-            )
-            clean = True
-            if online:
-                if center.poll() is None:
-                    center.terminate()
-                    center.wait(20)
-                clean = center.returncode == 0 and summary_ok(run, n)
-            post(run / "drained.json", {"center_ok": clean})
-        else:
-            wait_for(lambda: (run / "drained.json").is_file(), "analyzer drain", check_abort=False)
+        # Rolling writers only receive from ranks on their own node.
+        # Seal each local prefix before waiting for peers. A crashed rank
+        # can otherwise strand its own evidence behind remote GPU timeouts.
+        if not recent:
+            if i == 0:
+                wait_for(
+                    lambda: all_marks("train-exit"),
+                    "remaining training launchers to exit",
+                    check_abort=False,
+                )
+                clean = True
+                if online:
+                    if center.poll() is None:
+                        center.terminate()
+                        center.wait(20)
+                    clean = center.returncode == 0 and summary_ok(run, n)
+                post(run / "drained.json", {"center_ok": clean})
+            else:
+                wait_for(lambda: (run / "drained.json").is_file(), "analyzer drain", check_abort=False)
         if arch:
             arch.done.set()
             arch.join(15)
@@ -465,7 +493,7 @@ def main():
             ok = not warned and agent.poll() is None
             # The receiver drains before the final commit and reader ACK.
             # Allow time for both phases plus shared filesystem lock waits.
-            stop(agent, max(20, min(60, a.wait_s * 0.5)))
+            stop(agent, max(20, min(60, a.wait_s * 0.5)), local.with_suffix(".stack"))
             if agent.returncode != 0:
                 (run / f"collector-failed-{i}").touch()
             valid = run / "rolling" / f"node-{i}" / "status.json"
@@ -478,7 +506,9 @@ def main():
                 and not report["unfinished_streams"]
                 and not report["ambiguous_streams"]
                 and not report["source_drops"]
-                and not report["pressure_evictions"]
+                and not report.get("rank_stream_losses", 0)
+                and (not report["pressure_evictions"]
+                     or (a.watch and not report.get("unread_pressure_evictions", 1)))
                 and report["parts"]
             )
             if not ok:
@@ -496,6 +526,9 @@ def main():
         )
         if i == 0:
             wait_for(lambda: all_marks("check"), "node checks", check_abort=False)
+            if recent:
+                # Every check follows a training exit and local close.
+                post(run / "drained.json", {"center_ok": True})
             checks = [load(run / f"check-{j}.json") for j in range(n)]
             clean = load(run / "drained.json")["center_ok"] and all(
                 c["node_ok"] and c["bin_ok"] for c in checks

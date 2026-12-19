@@ -173,7 +173,11 @@ class Tests(unittest.TestCase):
         self.until(self.state.exists)
         import signal
 
-        p.send_signal(signal.SIGSTOP)
+        # Do not stop the reader in a shared file lock. This test simulates
+        # analysis falling behind between snapshots, not lock-holder failure.
+        with rolling.transaction_slot(self.w.path, writer=True):
+            p.send_signal(signal.SIGSTOP)
+            os.waitpid(p.pid, os.WUNTRACED)
         for op in range(1, 14):
             self.pair(op)
         p.send_signal(signal.SIGCONT)
@@ -236,9 +240,20 @@ class Tests(unittest.TestCase):
         self.seal(1)
         self.assertEqual(self.start().wait(5), 2)
         self.assertEqual(load(self.state)["cursor"], [0])
+        self.assertEqual(load(self.state)["evaluated_cursor"], [0])
+        self.assertEqual(load(self.state)["read_cursor"], [self.w.part])
         self.assertEqual(load(self.state)["state"], "error")
         self.assertEqual(self.rows()[0]["category"], "coverage_gap")
         self.assertFalse(self.rows()[0]["roots"])
+
+    def test_sealed_missing_member_is_not_a_live_hang(self):
+        self.w.ingest(event(2, 0, 1, 100))
+        self.w.ingest(event(3, 0, 1, 2_000_000_100, 2_000_000_000))
+        self.seal(1)
+        self.assertEqual(self.start().wait(5), 2)
+        self.assertFalse(load(self.state)["coverage_ok"])
+        self.assertTrue(any(r["category"] == "coverage_gap" for r in self.rows()))
+        self.assertFalse(any(r.get("roots") for r in self.rows()))
 
     def test_crash_after_output_before_checkpoint(self):
         # Retain a complete but not checkpointed result and a torn last line.
@@ -251,7 +266,7 @@ class Tests(unittest.TestCase):
         self.until(lambda: any(r.get("kind") == "H1" for r in self.rows()))
         proc.kill()
         proc.wait()
-        rolling.post(self.state, initial)
+        rolling.checkpoint(self.state, initial)
         with self.file.open("ab") as f:
             f.write(b'{"kind":')
         proc = self.start()
@@ -279,14 +294,14 @@ class Tests(unittest.TestCase):
             self.pair(op)
         self.assertEqual(self.w.db.execute("SELECT count(*) FROM cuts").fetchone()[0], 0)
         self.assertGreater(self.w.blocked, 0)
-        rolling.post(self.state, dict(epoch=["unrelated"], cursor=[self.w.part]))
+        rolling.checkpoint(self.state, dict(epoch=["unrelated"], cursor=[self.w.part]))
         self.w._advance_reader(self.w.clock(), True)
         self.assertEqual(self.w.ack, 0)
-        rolling.post(self.state, dict(epoch=[self.w.epoch], cursor=[self.w.part - 4]))
+        rolling.checkpoint(self.state, dict(epoch=[self.w.epoch], cursor=[self.w.part - 4]))
         self.w._advance_reader(self.w.clock(), True)
         self.pair(15)
         self.assertEqual(set(self.w.drop_through.values()), {10})
-        rolling.post(self.state, dict(epoch=[self.w.epoch], cursor=[self.w.part]))
+        rolling.checkpoint(self.state, dict(epoch=[self.w.epoch], cursor=[self.w.part]))
         self.w._advance_reader(self.w.clock(), True)
         self.pair(16)
         self.assertEqual(set(self.w.drop_through.values()), {12})
@@ -315,6 +330,7 @@ class Tests(unittest.TestCase):
             self.w.ingest(event(4, 0, n, n * 100 + 1, 1)[:296] + rng.randbytes(1792))
         self.w.flush()
         self.assertGreater(self.w.pressure, 0)
+        self.assertGreater(self.w.unread_evictions, 0)
         self.assertGreater(self.w.db.execute("SELECT evicted FROM pulse").fetchone()[0], 0)
         self.assertLessEqual(self.w.path.stat().st_size, self.w.limit * 4096)
 

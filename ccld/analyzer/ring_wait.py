@@ -15,10 +15,12 @@ if __package__:
     from .admission import WindowSupport
     from .clock_bounds import rank_clock_shifts
     from .service_evidence import service_witness
+    from .ring_roles import entry_bounds
 else:
     from admission import WindowSupport
     from clock_bounds import rank_clock_shifts
     from service_evidence import service_witness
+    from ring_roles import entry_bounds
 
 
 PHASE_WINDOW_NS = 2_500_000
@@ -475,14 +477,19 @@ class PairVotes:
         self.hits += int(vote is not None)
         if not item:
             return
-        if vote and self.hits >= max(2,repeats) and item.get('detections',0) >= repeats:
+        # The bilateral phase has its own repetition counter. Neither
+        # a service-window count nor an admission vote can confirm it.
+        if vote and self.hits >= max(2,repeats):
             late,sender,method = vote
             comp = [] if late is None else [late]
             out = dict(item, kind='S2' if late is None else 'S3',
                        roots=sorted(set(comp+[sender])),compute_roots=comp,
                        communication_roots=[sender],method=method,
-                       evidence_scope='two_rank_send_phase',pair_confirmations=self.hits)
-            out.pop('reason',None)
+                       evidence_scope='two_rank_send_phase', pair_confirmations=self.hits,
+                       detections=self.hits)
+            for key in ('reason', 'entry_check', 'candidate_kind', 'compute_candidates',
+                        'entry_gap_ms', 'entry_gap_is_lower_bound', 'anchor_ops'):
+                out.pop(key, None)
             return out
         if item.get('kind') in ('S2','S3') or (item.get('kind')=='undetermined' and not item.get('roots')):
             return dict(item,kind='detected',roots=[],compute_roots=[],communication_roots=[],reason='two-rank send evidence incomplete')
@@ -547,7 +554,7 @@ class ServiceWindows:
         self.support.reset()
 
     def consider(self, op, states, entry, dynamic, cfg, *, fast_base=0, snapshots=None,
-                 hosts=None, anchors=(), previous=None):
+                 hosts=None, anchors=(), previous=None, clocks=None):
         self.observation = None
         ds = [v['duration_ns'] / 1e6 for v in states.values()]
         lo, hi = min(ds), max(ds)
@@ -626,16 +633,19 @@ class ServiceWindows:
             self.invalidate()
             return False
         sender = tops[0]
-        others = tuple(sorted(r for r, gap in entry.items() if r != sender and gap > skew_limit))
-        self.pending = (lo, hi, op, states, base, sender, others, skew_limit, entry)
+        others = tuple(sorted(r for r, gap in entry.items() if gap > skew_limit))
+        proof = entry_bounds(states, hosts, previous, anchors, others, clocks) if others else None
+        ambiguous = (sender in others or bool(others and (not proof or proof[0] <= skew_limit))
+                     or (not others and hi - lo > max(skew_limit, base * cfg.slow_threshold)))
+        self.pending = (lo, hi, op, states, base, sender, others, skew_limit, entry, ambiguous)
         return True
 
     def flush(self, window, cfg):
         if self.pending is None:
             return None
-        lo, hi, op, states, base, sender, others, limit, entry = self.pending
+        lo, hi, op, states, base, sender, others, limit, entry, ambiguous = self.pending
         self.pending = None
-        if len(others) > 1:
+        if ambiguous or len(others) > 1:
             self.support.reset()
         else:
             self.support.add((sender, others), op, window, states[0]['mono_ns'], cfg)
@@ -646,9 +656,9 @@ class ServiceWindows:
                     admission_limit_ms=limit, entry_gap_ms=max((entry[r] for r in others), default=0.))
         if states[0].get('_phase_capacity_lost'):
             data['phase_coverage'] = 'phase_budget_exhausted'
-        if len(others) > 1:
+        if ambiguous or len(others) > 1:
             data.update(kind='undetermined', roots=[], compute_candidates=list(others),
-                        communication_candidates=[sender], reason='multiple independent local entry gaps')
+                        communication_candidates=[sender], reason='unresolved collective entry order')
         elif self.support.count < max(3, cfg.repeats):
             data.update(kind='detected', roots=[], compute_candidates=list(others),
                         communication_candidates=[sender], reason='waiting for consistent service windows')

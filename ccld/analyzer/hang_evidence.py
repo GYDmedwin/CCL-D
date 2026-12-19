@@ -58,6 +58,54 @@ def exit_witnesses(op, states, losses, hosts):
     return ranks
 
 
+def interrupted_after_prefix(first, get_states, losses, hosts, world, excluded):
+    """An abrupt exit may discard a suffix of its producer's pending writes.
+
+    Walk a contiguous prefix only if all peers except the same exited member
+    independently completed every ordinal. Never synthesize a completion for
+    the missing member. Only a post-exit survivor can witness interrupted work.
+    """
+    absent = None
+    op = first
+    peers = set(range(world))
+    while True:
+        states = get_states(op)
+        if not states or any(e.get('event') not in ('entered', 'snapshot', 'complete')
+                             or e.get('_terminal_conflict') or excluded(e) for e in states.values()):
+            return None
+        if any(str(e.get('op', '')).lower().replace('_', '') not in
+               ('allreduce', 'reducescatter', 'allgather', 'broadcast', 'reduce')
+               for e in states.values()):
+            return None
+        for field in ('op', 'datatype', 'count', 'reduction_op'):
+            if len({e[field] for e in states.values() if e.get(field) is not None}) > 1:
+                return None
+        done = {r for r, e in states.items() if e['event'] == 'complete'}
+        missing = peers - done
+        if absent is None:
+            if len(missing) != 1:
+                return None
+            absent = next(iter(missing))
+            loss = losses.get(absent)
+            if (not loss or not loss.get('process_exited') or loss.get('partial_record')
+                    or not loss.get('host') or loss['host'] != hosts.get(absent)
+                    or loss['op_count'] > op):
+                return None
+        if absent in done or (absent in states and
+                               (op > first or states[absent]['mono_ns'] > loss['mono_ns'])):
+            return None
+        if missing != {absent}:
+            # A gap in an independent stream invalidates the alignment.
+            if set(states) != peers - {absent} or any(
+                    e['event'] != 'snapshot' for e in states.values()):
+                return None
+            witnesses = exit_witnesses(op, states, losses, hosts)
+            if set(witnesses) == {absent}:
+                return op, witnesses
+            return None
+        op += 1
+
+
 def with_exit_witnesses(item, witnesses):
     # A process that witnessed an already verified exit was still alive
     # afterwards. Its own later teardown cannot be the earlier exit.
@@ -71,3 +119,178 @@ def with_exit_witnesses(item, witnesses):
     return dict(result, kind='undetermined', candidate_kind='rank_exit',
                 candidate_ranks=earliest or sorted(witnesses),
                 reason='multiple verified exits cannot be ordered by the surviving peer evidence')
+
+
+def _progress(event):
+    """Cumulative counters on exactly one channel layout, never rates or waiter spins."""
+    channels = event.get('channels')
+    if not channels or len(channels) != event.get('n_channels', len(channels)):
+        return None
+    summary = getattr(channels, 'counter_summary', None)
+    if summary is not None and (counters := summary()) is not None:
+        # Keep the returned mapping private to this history. Mutating a
+        # decoded event must never alter another operation's evidence.
+        return counters[0].copy() if counters[0] is not None else None
+    vector = {}
+    for channel in channels:
+        if not isinstance(channel, dict):
+            return None
+        cid = channel.get('id')
+        send, recv = channel.get('send_count'), channel.get('recv_count')
+        if (type(cid) is not int or cid in vector or type(send) is not int
+                or type(recv) is not int or min(send, recv) < 0):
+            return None
+        vector[cid] = (channel.get('tree_parent'), send, recv)
+    return vector
+
+
+def _continues(before, after):
+    if not before or not after or before.keys() != after.keys():
+        return False
+    for cid, (parent, send, recv) in before.items():
+        p, s, r = after[cid]
+        if p != parent or s < send or r < recv:
+            return False
+    return True
+
+
+def _operation(event):
+    return tuple(event.get(k) for k in (
+        'comm_hash', 'op_count', 'rank', 'world_size', 'start_mono_ns',
+        'op', 'count', 'datatype', 'algorithm', 'protocol', 'reduction_op'))
+
+
+class ProgressHistory:
+    """Fixed space per pending member, independent of the number of polls.
+
+    Keep the current monotone counter run and one timeout-length plateau.
+    Neither a completion nor a missing sample can manufacture a plateau.
+    Different long plateaus cannot safely be combined into a single episode.
+    """
+    __slots__ = ('key', 'start', 'last', 'vector', 'plateau', 'first_timeout', 'invalid')
+
+    def __init__(self):
+        self.key = self.last = self.vector = self.plateau = self.first_timeout = None
+        self.invalid = False
+
+    def add(self, sample, threshold_ns):
+        if self.invalid:
+            return
+        stamp = sample.get('mono_ns')
+        start = entry_time(sample)
+        if (sample.get('event') != 'snapshot' or start is None
+                or sample.get('duration_ns') != stamp - start):
+            self.invalid = True
+            return
+        vector = _progress(sample)
+        if self.last is None:
+            self.key = _operation(sample)
+            self.start = stamp
+        elif (stamp < self.last or _operation(sample) != self.key
+              or not _continues(self.vector, vector)):
+            self.invalid = True
+            return
+        elif vector != self.vector:
+            if stamp == self.last:
+                self.invalid = True
+                return
+            self.start = stamp
+        elif stamp - self.start >= threshold_ns:
+            if self.plateau is not None and self.plateau[0] != self.start:
+                self.invalid = True
+                return
+            self.plateau = (self.start, stamp, vector)
+        if self.first_timeout is None and stamp - start >= threshold_ns:
+            self.first_timeout = stamp
+        self.last = stamp
+        self.vector = vector
+
+    def matches(self, end):
+        return (not self.invalid and not end.get('_terminal_conflict')
+                and end.get('event') == 'complete' and _operation(end) == self.key
+                and self.last <= end['mono_ns'] and entry_time(end) is not None
+                and end['duration_ns'] == end['mono_ns'] - end['start_mono_ns']
+                and _continues(self.vector, _progress(end)))
+
+    def before_completion(self, end):
+        if self.plateau is None or not self.matches(end):
+            return None
+        return self.plateau
+
+
+def witnessed_admission(delayed, states, hosts, threshold_ns, previous, samples):
+    """Bound a recovered absence by an actual local timeout before entry.
+
+    A long terminal callback or a delayed reader cannot create this witness.
+    Clip the interval to previous local completions so that work still queued
+    behind the preceding collective cannot count toward an admission timeout.
+    """
+    op = states[0]['op_count']
+    if op > 1 and (not previous or previous.keys() != states.keys()):
+        return None
+    drained = defaultdict(int)
+    for rank, end in states.items():
+        host = hosts.get(rank)
+        start = entry_time(end)
+        if (not host or start is None or end.get('_terminal_conflict')
+                or end['duration_ns'] != end['mono_ns'] - start):
+            return None
+        if op > 1:
+            pred = previous[rank]
+            if (pred['op_count'] != op - 1 or pred['event'] != 'complete'
+                    or pred.get('_terminal_conflict')):
+                return None
+            drained[host] = max(drained[host], pred['mono_ns'])
+    witnesses = {}
+    for rank in delayed:
+        host = hosts[rank]
+        entry = states[rank]['start_mono_ns']
+        for peer, sample in samples.items():
+            if peer in delayed or hosts.get(peer) != host or sample.first_timeout is None:
+                continue
+            begin = max(drained[host], states[peer]['start_mono_ns'])
+            if (any(begin + threshold_ns <= stamp < entry
+                    for stamp in (sample.first_timeout, sample.last)) and sample.matches(states[peer])):
+                witnesses[rank] = peer
+                break
+    # Never turn partial support for a cohort into an isolated culprit.
+    return witnesses if witnesses.keys() == delayed.keys() else None
+
+
+def stalled_interval(states, hosts, threshold_ns, previous, samples):
+    """Require a common plateau on each host after admission and predecessor drain.
+
+    Hosts can have arbitrary clock offsets. Join their local evidence only by
+    collective identity. The returned duration is the minimum local span, not
+    a cross-host wall-clock estimate or a claim of simultaneous observation.
+    """
+    if not samples or states.keys() != samples.keys():
+        return None
+    groups, frozen = {}, {}
+    op = states[0]['op_count']
+    if op > 1 and (not previous or previous.keys() != states.keys()):
+        return None
+    for rank, end in states.items():
+        host = hosts.get(rank)
+        plateau = samples[rank].before_completion(end)
+        if not host or plateau is None:
+            return None
+        begin, stamp, counts = plateau
+        if op > 1:
+            pred = previous[rank]
+            if pred['op_count'] != op - 1 or pred['event'] != 'complete':
+                return None
+            begin = max(begin, pred['mono_ns'])
+        low, high = groups.get(host, (begin, stamp))
+        groups[host] = max(low, begin, end['start_mono_ns']), min(high, stamp)
+        channels = [dict(id=cid, tree_parent=p, send_count=s, recv_count=r)
+                    for cid, (p, s, r) in counts.items()]
+        frozen[rank] = dict(end, event='snapshot', mono_ns=stamp,
+                            duration_ns=stamp - end['start_mono_ns'], channels=channels)
+    width = min(hi - lo for lo, hi in groups.values())
+    if width < threshold_ns:
+        return None
+    delayed, immature = admission_phase(frozen, hosts, threshold_ns)
+    if delayed or immature:
+        return None
+    return frozen, width
