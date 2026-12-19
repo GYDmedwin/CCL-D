@@ -1,5 +1,7 @@
 > 本目录为 CCL-D 的 DTK 26.10 原生移植候选。请先阅读 [CCL-D 构建与接入](CCLD-DTK2610.md) 及[实测范围](tools/ccld-deploy/VALIDATION.md)。下方保留海光原始说明。
 
+> [滚动离线部署与并行回放](tools/ccld-deploy/DEPLOYMENT.md#封存后并行回放)支持对已经封存的作业单独复算。运行 `python3 "$CCLD_HOME/tools/ccld-deploy/follow.py" "$CCLD_RUN" --replay-to "$out"`，将 `$out` 指向作业目录外尚未创建的新目录。
+
 # RCCL
 
 ROCm Communication Collectives Library

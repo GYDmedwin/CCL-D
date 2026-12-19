@@ -3,6 +3,7 @@
 from __future__ import annotations
 import argparse
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import json
 import hashlib
@@ -885,20 +886,19 @@ def unsafe_streams(db, count):
     return keys
 
 
-def readers(base, n, stack, excluded=None):
-    sources = []
-    cuts = collections.defaultdict(int)
-    world = {}
-    registered = collections.defaultdict(set)
-    reports = []
-    seen = set()
-    for i in range(n):
+def readers(base, n, stack, excluded=None, *, workers=1):
+    """Check sealed stores in node order. Only explicit replay opts into parallel I/O."""
+    require(n > 0, "No registered streams")
+    require(type(workers) is int and workers > 0, "Invalid replay worker count")
+    width = min(n, workers, 8) if sqlite3.threadsafety else 1
+    first = json.loads((base / "rolling/node-0/status.json").read_text())
+
+    def check(i, owner):
         folder = base / "rolling" / f"node-{i}"
-        rep = json.loads((folder / "status.json").read_text())
-        reports.append(rep)
+        rep = first if i == 0 else json.loads((folder / "status.json").read_text())
         require(
             rep["version"] == 2
-            and rep["cfg"] == reports[0]["cfg"]
+            and rep["cfg"] == first["cfg"]
             and rep["received"]
             and rep["streams"],
             f"node {i} missing records or different settings",
@@ -910,15 +910,51 @@ def readers(base, n, stack, excluded=None):
             )
         path = (folder / "recent.sqlite").absolute()
         require(path.stat().st_size == rep["db_bytes"], "Truncated store")
-        db = stack.enter_context(
-            contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True))
-        )
+        db = owner.enter_context(contextlib.closing(sqlite3.connect(
+            path.as_uri() + "?mode=ro", uri=True, check_same_thread=width == 1)))
+        # The caller takes exclusive ownership of this same open snapshot
+        # after the future completes. Never re-open between integrity and seal.
         db.execute("BEGIN")
         require(db.execute("PRAGMA quick_check").fetchone() == ("ok",), "Damaged offline store")
         require(
             db.execute("SELECT count(*) FROM parts").fetchone()[0] == rep["parts"],
             "Segment count changed",
         )
+        return db, rep
+
+    def ordered():
+        if width == 1:
+            for i in range(n):
+                yield check(i, owners)
+            return
+        pending = collections.deque()
+        for i in range(n):
+            # Each worker owns a different stack. Only this thread changes owners.
+            owner = owners.enter_context(contextlib.ExitStack())
+            pending.append(pool.submit(check, i, owner))
+            if len(pending) == width:
+                yield pending.popleft().result()
+        for future in pending:
+            yield future.result()
+
+    # On any error drain workers before closing even unconsumed snapshots.
+    with contextlib.ExitStack() as owners, contextlib.ExitStack() as tasks:
+        if width > 1:
+            pool = tasks.enter_context(ThreadPoolExecutor(max_workers=width, thread_name_prefix="ccld-seal"))
+        result = _merge_readers(ordered(), excluded)
+        stack.enter_context(owners.pop_all())
+        return result
+
+
+def _merge_readers(checked, excluded):
+    sources = []
+    cuts = collections.defaultdict(int)
+    world = {}
+    registered = collections.defaultdict(set)
+    reports = []
+    seen = set()
+    for i, (db, rep) in enumerate(checked):
+        reports.append(rep)
         bound = dict(db.execute("SELECT k,cut FROM cuts"))
         require(bound == rep["cuts"], "Retention boundary mismatch")
         for k, cut in bound.items():
