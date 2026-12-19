@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import socket
+import stat
 import subprocess as sp
 import sys
 import threading
@@ -89,6 +90,59 @@ def address(nodes, explicit):
         "Set --bind to this node’s IPv4 on the job network.",
     )
     return str(addr)
+
+
+def forget_clock_key(run):
+    try:
+        (run / "clock.private").unlink(missing_ok=True)
+    except OSError:
+        say("WARNING: cannot remove clock.private. Keep this run private.")
+
+
+def start_clock(run, nodes, bind):
+    """Publish before auto.json so no reader can see a partial credential."""
+    server = None
+    created = False
+    try:
+        from clock_probe import make_server
+        private(run)
+        server = make_server(address(nodes, bind))
+        fd = os.open(run / "clock.private", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+        with os.fdopen(fd, "w") as stream:
+            json.dump(server.config, stream)
+        return server
+    except BaseException as exc:
+        if created:
+            forget_clock_key(run)
+        if server is not None:
+            server.close()
+        if not isinstance(exc, Exception):
+            raise
+        say("WARNING: clock service unavailable. Continuing without clock samples.")
+        return None
+
+
+def collector_env(run, session):
+    """Give only the rolling writer access to the per-job secret."""
+    env = os.environ.copy()
+    env.pop("CCLD_CLOCK_CONFIG", None)
+    if session:
+        try:
+            # Never follow a link or block startup on a substituted FIFO.
+            fd = os.open(run / "clock.private", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "r") as stream:
+                st = os.fstat(fd)
+                require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid()
+                        and not st.st_mode & 0o077 and st.st_size <= 4096,
+                        "Untrusted clock configuration")
+                data = json.load(stream)
+            require(isinstance(data, dict) and data.get("session") == session,
+                    "Clock session mismatch")
+            env["CCLD_CLOCK_CONFIG"] = json.dumps(data)
+        except (OSError, ValueError, RuntimeError, RecursionError):
+            say("WARNING: no verified clock configuration. Continuing without clock samples.")
+    return env
 
 
 class Archive(threading.Thread):
@@ -223,7 +277,14 @@ def main():
         action="store_true",
         help="offline rolling files: run one incremental analyzer on node 0",
     )
+    p.add_argument(
+        "--clock-bounds", action="store_true",
+        help="multi-node rolling offline only: collect authenticated clock bounds over job TCP",
+    )
     a = p.parse_args(argv[:cut])
+    if a.clock_bounds and (a.nodes < 2 or a.mode != "offline" or a.full_trace
+                           or "--clock-bounds" not in argv[:cut]):
+        p.error("--clock-bounds requires multi-node rolling offline mode")
     if a.watch and (a.full_trace or a.mode != "offline"):
         p.error("--watch requires rolling offline mode")
     n, i = a.nodes, a.index
@@ -282,7 +343,7 @@ def main():
     if a.watch and any(
         v.split("=")[0] in ("--tree-cross-host-phases", "--timeout-s") for v in a.analyzer_arg
     ):
-        p.error("TCP timeouts and cross-host clock sampling require online mode")
+        p.error("TCP timeout and Tree phase options require online mode")
     home = absolute("CCLD_HOME")
     require((home / "ccld/analyzer/live.py").is_file(), "Check CCLD_HOME")
     lib = absolute("CCLD_LIB") if os.getenv("CCLD_LIB") else home / "build-ccld-gfx936/librccl.so"
@@ -300,10 +361,11 @@ def main():
         )
     os.environ["CCLD_RUN"] = str(run)
     os.environ.pop("CCLD_PULL_TOKEN", None)
+    os.environ.pop("CCLD_CLOCK_CONFIG", None)
     say("Run directory", run, "node", i)
     own = run / f"owner-{i}"
     abort = run / "startup-error"
-    agent = center = train = arch = None
+    agent = center = train = arch = clock = None
     rc = None
     claimed = False
 
@@ -353,6 +415,7 @@ def main():
         "bin_mib": a.bin_mib,
         "rolling": recent,
         "watch": a.watch,
+        "clock_bounds": a.clock_bounds,
     }
 
     def spawn_watch(first):
@@ -370,7 +433,10 @@ def main():
     try:
         if i == 0:
             sp.run([*DEPLOY, "init", a.mode, str(n)], check=True)
-            post(run / "auto.json", {**cfg, "analyzer_args": a.analyzer_arg})
+            if a.clock_bounds:
+                clock = start_clock(run, n, a.bind)
+            post(run / "auto.json", {**cfg, "analyzer_args": a.analyzer_arg,
+                                     "clock_session": clock.config["session"] if clock else None})
             if recent:
                 (run / "traces").rmdir()
         else:
@@ -413,6 +479,7 @@ def main():
                 agent = sp.Popen(
                     [sys.executable, str(HERE / "rolling.py"), "serve", str(i), str(local), "--local-stack"],
                     start_new_session=True,
+                    env=collector_env(run, settings.get("clock_session") if a.clock_bounds else None),
                     stdout=f,
                     stderr=sp.STDOUT,
                 )
@@ -420,6 +487,8 @@ def main():
         post(run / f"node-ready-{i}.json", {"hostname": socket.gethostname()})
         if i == 0:
             wait_for(lambda: all_marks("node-ready"), "all nodes", (agent,))
+            if clock is not None:
+                forget_clock_key(run)
             if online:
                 center = sp.Popen([*DEPLOY, "center", "--", *a.analyzer_arg], start_new_session=True)
                 wait_for(
@@ -578,6 +647,9 @@ def main():
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, signal.SIG_IGN)
+        if clock is not None:
+            forget_clock_key(run)
+            clock.close()
         stop(train, 10)
         stop(center, 15)
         if arch and arch.is_alive():

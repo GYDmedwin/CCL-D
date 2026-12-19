@@ -13,7 +13,7 @@ from test_domain_coverage import sample
 
 
 class WorkerParity(unittest.TestCase):
-    def run_cut(self, owners, damage=False):
+    def run_cut(self, owners, damage=False, length=9, bad_part=3):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg = dict(ops=0, seconds=600, mib=16)
@@ -27,21 +27,21 @@ class WorkerParity(unittest.TestCase):
                     for comm in (42, 77):
                         for r in range(i*4, i*4 + 4):
                             w.ingest(sample(1, r, 0, comm))
-                    for op in range(1, 10):
+                    for op in range(1, length+1):
                         for comm in (42, 77):
                             for kind in (2, 4):
                                 for r in range(i*4, i*4 + 4):
                                     w.ingest(sample(kind, r, op, comm))
-                        if op % 3 == 0:
+                        if length > 9 or op % 3 == 0:
                             w.flush()
                     for comm in (42, 77):
                         for r in range(i*4, i*4 + 4):
-                            w.ingest(sample(8, r, 9, comm))
+                            w.ingest(sample(8, r, length, comm))
                     w.finish()
                     if i == 1 and damage:
                         with sqlite3.connect(folder / "recent.sqlite") as db:
-                            db.execute("UPDATE parts SET body=? WHERE k=? AND part=3",
-                                         (b"bad block", "000000000000004d/7"))
+                            db.execute("UPDATE parts SET body=? WHERE k=? AND part=?",
+                                         (b"bad block", "000000000000004d/7", bad_part))
                 finally:
                     w.db.close()
             result = subprocess.run(
@@ -61,7 +61,9 @@ class WorkerParity(unittest.TestCase):
             p = SimpleNamespace(pid=77)
             b.send('ready')
             with self.assertRaisesRegex(TimeoutError, '77'):
-                collect_replies([(a, p), (a, p)], timeout=.01)
+                from concurrent.futures import Future
+                import time
+                collect_replies([Future()], [(a, p)], time.monotonic() + .01)
         finally:
             a.close()
             b.close()

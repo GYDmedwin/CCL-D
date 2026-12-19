@@ -112,6 +112,299 @@ class TestMixedEpisode(unittest.TestCase):
         self.assertEqual((row['kind'], row['compute_candidates'], row['roots']),
                          ('detected', [1], []))
 
+    def test_early_producer_can_still_block_a_real_edge(self):
+        def trace(op, states, samples):
+            t = states[2]['start_mono_ns'] + MS
+            states[2]['channels'][0]['first_data_wait_observed_mono_ns'] = t
+            samples[2][0]['channels'][0]['first_data_wait_observed_mono_ns'] = t
+        rows = episode(trace, ordered=False, rounds=6)
+        confirmed = [row for row in rows if row['roots']]
+        self.assertTrue(confirmed)
+        for row in confirmed:
+            self.assertEqual(row['kind'], 'S3')
+            self.assertEqual(row['compute_roots'], [1])
+            self.assertEqual(row['communication_roots'], [6])
+            self.assertEqual(row['data_wait_observers'], [2])
+            self.assertEqual(row['evidence_scope'], 'direct_ring_dependency')
+            self.assertEqual(row['service_scope'], 'after_admission')
+            self.assertLess(row['entry_gap_lower_ms'], 0)
+            self.assertGreater(row['min_observed_lead_ms'], 1)
+            self.assertGreaterEqual(len(set(row['supporting_ops'])), 3)
+
+    def test_dependency_uses_the_same_direction_before_accepting_service_only(self):
+        from ccld.analyzer.ring_roles import RoleRun
+        def trial(offset_rank, *, mark=True, depth=3, conflict=False):
+            history = []
+            for i in range(depth):
+                prior, _ = group(i + 1, i * 12, i * 12 + 9, late=offset_rank, delay=7 if not i else 0)
+                history.append((i+1, {r:(e['start_mono_ns'], e['mono_ns'], HOSTS[r])
+                                      for r,e in prior.items()}))
+            tracker = RoleRun()
+            rows = []
+            for op in range(7, 11):
+                begin = op * 40
+                states, samples = group(op, begin, begin+35, delay=6, sample=begin+20)
+                prev = {r:((begin-19) * MS + (0 if r < 4 else 1_000_000 * MS),
+                           (begin-1) * MS + (0 if r < 4 else 1_000_000 * MS)) for r in states}
+                if mark:
+                    for e in (states[2], samples[2][0]):
+                        e['channels'][0]['first_data_wait_observed_mono_ns'] = (begin+1)*MS
+                row = dict(kind='S2', roots=[6], compute_roots=[], communication_roots=[6],
+                           evidence_scope='whole_call', min_fresh_service_ms=29,
+                           op_count=op, t_base_ms=2., launch_envelope_ms=28.,
+                           detections=8, supporting_ops=list(range(1, 9)))
+                if conflict:
+                    row['communication_roots'] = row['roots'] = [5]
+                tracker.check_edges(row, states, HOSTS, prev, history, samples, None, CFG)
+                rows.append(row)
+            return rows
+        for rank in (0, 2, 7):
+            # A delayed receiver or an unrelated straggler on either host
+            # cannot explain a late producer on 1 -> 2.
+            rows = trial(rank)
+            self.assertEqual([r['kind'] for r in rows],
+                             ['undetermined', 'undetermined', 'S3', 'S3'])
+            self.assertEqual(rows[0]['roots'], [])
+            self.assertNotIn('communication_roots', rows[0])
+            self.assertEqual(rows[2]['supporting_ops'], [7,8,9])
+            self.assertEqual(rows[2]['roots'], [1,6])
+            self.assertEqual(rows[2]['min_edge_excess_ms'], 3.)
+        # Same-direction skew, missing marked waits and contradictory
+        # senders must never manufacture a second root.
+        for rows in (trial(1), trial(0, mark=False), trial(0, depth=1), trial(0, conflict=True)):
+            self.assertTrue(all(r['kind'] == 'S2' for r in rows))
+
+    def test_cold_service_mean_cannot_erase_a_recent_direct_wait(self):
+        from ccld.analyzer.ring_roles import RoleRun, _recent_service
+        def simulate(ages, seq=(1,2,3), missing=False, same_edge=False):
+            anchors = []
+            for i,duration in zip(seq, ages):
+                prior, _ = group(i, 20*i, 20*i+duration, delay=2 if same_edge else 0)
+                anchors.append((i,{r:(e['start_mono_ns'],e['mono_ns'],HOSTS[r])
+                                   for r,e in prior.items()}))
+            tracker, out = RoleRun(), []
+            for op in range(7, 11):
+                start = op * 45
+                states, samples = group(op,start,start+37,delay=6,sample=start+22)
+                prev = {r:(e['start_mono_ns']-(20 if r == 1 else 14)*MS,
+                           e['start_mono_ns']-(7 if r == 1 else 1)*MS)
+                        for r,e in states.items()}
+                if not missing:
+                    for e in (states[2], samples[2][0]):
+                        e['channels'][0]['first_data_wait_observed_mono_ns'] = (start+1)*MS
+                row = dict(kind='S2', roots=[6], compute_roots=[], communication_roots=[6],
+                           evidence_scope='whole_call', min_fresh_service_ms=31,
+                           op_count=op, t_base_ms=7., detections=6,
+                           supporting_ops=list(range(1,7)))
+                tracker.check_edges(row, states, HOSTS, prev, anchors, samples,None,CFG)
+                out.append(row)
+            return out, _recent_service(anchors,states,10)
+        rows, span = simulate([11,3,4])
+        self.assertEqual(span,4.)
+        self.assertEqual(rows[-1]['kind'],'S3')
+        self.assertEqual(rows[-1]['entry_nomination'],'independent_idle_recent')
+        self.assertEqual(rows[-1]['roots'],[1,6])
+        self.assertEqual(rows[-1]['t_base_ms'],7.)
+        for trial in (simulate([3,4]), simulate([3,4,3],seq=(1,2,4)),
+                      simulate([11,9,4]), simulate([11,3,4],missing=True),
+                      simulate([11,3,4],same_edge=True)):
+            self.assertTrue(all(row['kind']=='S2' for row in trial[0]))
+
+    def test_direct_edge_requires_both_live_phases(self):
+        for fault in ('after', 'alien', 'other-edge', 'counter', 'missing',
+                      'double', 'rank-only', 'epoch', 'truncated', 'masked', 'no-post',
+                      'conflict', 'lost-mark', 'past-receive', 'reduction', 'zero', 'sender-edge'):
+            def trace(op, states, samples):
+                peer = 3 if fault == 'other-edge' else 2
+                q = states[peer]
+                edge = q['channels'][0]
+                t = q['start_mono_ns'] + MS
+                if fault == 'rank-only':
+                    q['first_progress_observed_mono_ns'] = t
+                    return
+                if fault == 'missing' and op % 2:
+                    return
+                if fault == 'after':
+                    t = states[1]['start_mono_ns'] + MS
+                if fault == 'alien':
+                    t = q['start_mono_ns'] - 1
+                if fault == 'counter':
+                    edge['recv_count'] += 1
+                if fault == 'truncated':
+                    q['_phase_capacity_lost'] = True
+                if fault == 'double':
+                    edge['wait_data_spins'] = 0
+                if fault == 'no-post':
+                    samples.clear()
+                if fault == 'masked':
+                    t = states[1]['start_mono_ns'] - 1
+                edge['first_data_wait_observed_mono_ns'] = t
+                if samples and fault != 'lost-mark':
+                    old = samples[peer][0]['channels'][0]
+                    old['first_data_wait_observed_mono_ns'] = t
+                    if fault == 'conflict':
+                        old['first_data_wait_observed_mono_ns'] += 1
+                    if fault == 'past-receive':
+                        old_time = t + MS
+                        samples[peer].insert(0,dict(samples[peer][0], mono_ns=old_time,
+                                                   duration_ns=old_time-q['start_mono_ns']))
+                    if fault == 'reduction':
+                        samples[7][0]['reduction_op'] = 'max'
+                    if fault == 'sender-edge':
+                        states[7]['channels'][0]['recv_count'] -= 1
+                    if fault == 'zero':
+                        for participant in (states[6], samples[6][0]):
+                            participant['channels'][0].update(send_count=0, recv_count=0)
+                if fault == 'epoch':
+                    return 'epoch'
+            with self.subTest(fault=fault):
+                rows = episode(trace, ordered=False, rounds=7)
+                self.assertFalse([r for r in rows if r.get('evidence_scope') == 'direct_ring_dependency'])
+
+    def test_short_call_prefix_requires_live_work_after_admission(self):
+        def run(change=None):
+            def mark(op, states, samples):
+                for r, state in states.items():
+                    cut = samples[r][0]
+                    ch = state['channels'][0]
+                    ch.update(wait_cut_age_ns=cut['mono_ns']-state['start_mono_ns'],
+                              wait_cut_data=1, wait_cut_credit=1,
+                              wait_cut_recv_pending=True, wait_cut_send_pending=True)
+                # The first observable wait on the edge precedes submission.
+                states[2]['channels'][0]['first_data_wait_observed_mono_ns'] = states[2]['start_mono_ns']+MS
+                left = states[5]['channels'][0]
+                right = states[7]['channels'][0]
+                if change == 'no_credit_work':
+                    left['wait_cut_send_pending'] = False
+                if change == 'no_data_work':
+                    right['wait_cut_recv_pending'] = False
+                if change == 'regression':
+                    left['wait_cut_credit'] = 999
+                if change == 'premature':
+                    left['wait_cut_age_ns'] = MS
+                if change == 'partial':
+                    right.pop('wait_cut_age_ns')
+                receiver = states[2]['channels'][0]
+                if change == 'reset':
+                    receiver['wait_cut_data'] = 0
+                if change == 'future':
+                    receiver['wait_cut_age_ns'] = 10**13
+                if change == 'bad_flag':
+                    receiver['wait_cut_send_pending'] = 7
+                if change == 'other_regression':
+                    states[3]['channels'][0]['wait_cut_credit'] = 999
+                if change == 'cut_and_snapshot':
+                    snapshots = samples[3]
+                    samples.clear()
+                    samples[3] = snapshots
+                    return
+                if change == 'no-mark':
+                    states[2]['channels'][0].pop('first_data_wait_observed_mono_ns')
+                samples.clear()
+            return [r for r in episode(mark, ordered=False, rounds=6)
+                    if r.get('evidence_scope') == 'direct_ring_dependency']
+        rows = run()
+        self.assertTrue(rows)
+        self.assertTrue(all(r['roots'] == [1, 6] for r in rows))
+        for fault in ('no_credit_work', 'no_data_work', 'regression', 'premature', 'partial', 'no-mark',
+                      'reset', 'future', 'bad_flag', 'other_regression', 'cut_and_snapshot'):
+            with self.subTest(fault=fault):
+                self.assertEqual(run(fault), [])
+
+    def test_rendezvous_does_not_imply_an_independent_producer(self):
+        from ccld.analyzer.ring_roles import independent_idle, _local_frontier
+        states, _ = group(9, 100, 140, delay=6)
+        # Previous completion times differ by much more than the
+        # subsequent admission gap. Global idle times overlap.
+        idle = [20, 21, 22, 23, 24, 25, 26, 27]
+        previous = {r: (e['start_mono_ns'] - 40*MS, e['start_mono_ns'] - idle[r]*MS)
+                    for r, e in states.items()}
+        self.assertEqual(independent_idle(states, previous, 3), ())
+        self.assertEqual(_local_frontier(states, HOSTS, previous, 3), (1,))
+        previous[1] = (70*MS, 104*MS)
+        self.assertEqual(_local_frontier(states, HOSTS, previous, 3), ())
+        aligned, _ = group(9, 100, 140)
+        self.assertEqual(_local_frontier(aligned, HOSTS, previous, 3), ())
+
+    def test_rendezvous_requires_a_live_reciprocal_wait(self):
+        def trace(op, states, samples):
+            for r, state in states.items():
+                extra = (op - 6) * 20 * MS
+                for e in [state] + samples[r]:
+                    e['start_mono_ns'] += extra
+                    e['mono_ns'] += extra
+                # A spread of completion times on each host hides the idle
+                # outlier without changing the next round's submit order.
+                state['mono_ns'] += (10 if r == 1 else 0) * MS
+                state['duration_ns'] = state['mono_ns'] - state['start_mono_ns']
+            if positive:
+                q = states[2]
+                for e in [q]+samples[2]:
+                    e['channels'][0]['first_data_wait_observed_mono_ns'] = q['start_mono_ns'] + MS
+        for positive in (False, True):
+            rows = episode(trace, rounds=7, ordered=False)
+            hits = [r for r in rows if r.get('evidence_scope') == 'direct_ring_dependency'
+                    and r.get('entry_nomination') == 'local_submission_gap']
+            self.assertEqual(bool(hits), positive)
+            self.assertTrue(all(r['compute_roots'] == [1] and r['communication_roots'] == [6]
+                                for r in hits))
+
+
+    def test_joint_order_never_erases_or_substitutes_direct_evidence(self):
+        """Drive the arbitration boundary while retaining the real per-edge checks."""
+        from unittest.mock import patch
+        from ccld.analyzer.ring_roles import RoleRun
+        original = RoleRun.check_edges
+
+        def trial(missing=False, conflict=False):
+            def arbitrate(owner, row, *args):
+                if row['op_count'] == 9:
+                    row.update(kind='S3', roots=[1, 6], compute_roots=[1],
+                               communication_roots=[6], evidence_scope='after_admission')
+                    row.pop('compute_candidates', None)
+                    row.pop('communication_candidates', None)
+                elif row['op_count'] > 9:
+                    row.update(kind='detected', compute_candidates=[3] if conflict else [1],
+                               communication_candidates=[6], roots=[], evidence_scope='after_admission')
+                original(owner, row, *args)
+
+            def trace(op, states, samples):
+                for r, state in states.items():
+                    for e in [state] + samples[r]:
+                        e['start_mono_ns'] += (op - 6) * 20 * MS
+                        e['mono_ns'] += (op - 6) * 20 * MS
+                    state['mono_ns'] += (10 if r == 1 else 0) * MS
+                    state['duration_ns'] = state['mono_ns'] - state['start_mono_ns']
+                if op < 9 or (op == 9 and missing):
+                    return
+                for e in [states[2]] + samples[2]:
+                    e['channels'][0]['first_data_wait_observed_mono_ns'] = states[2]['start_mono_ns'] + MS
+
+            with patch.object(RoleRun, 'check_edges', arbitrate):
+                return episode(trace, rounds=5, ordered=False)
+
+        for missing, conflict in ((False, False), (True, False), (False, True)):
+            rows = trial(missing, conflict)
+            original_row, = [r for r in rows if r['op_count'] == 9]
+            self.assertEqual(original_row['evidence_scope'], 'after_admission')
+            last, = [r for r in rows if r['op_count'] == 11]
+            if missing or conflict:
+                self.assertEqual(last['kind'], 'detected')
+            else:
+                self.assertEqual(last['kind'], 'S3')
+                self.assertEqual(last['supporting_ops'], [9, 10, 11])
+                self.assertEqual(last['roots'], [1, 6])
+
+    def test_terminal_flush_does_not_establish_service(self):
+        def flush(op, states, samples):
+            t = states[2]['start_mono_ns'] + MS
+            for s in (states[2], samples[2][0]):
+                s['channels'][0]['first_data_wait_observed_mono_ns'] = t
+            for r in (5,7):
+                samples[r][0]['channels'][0].update(send_count=12, recv_count=12)
+        rows = episode(flush, ordered=False, rounds=7)
+        self.assertFalse([r for r in rows if r.get('evidence_scope') == 'direct_ring_dependency'])
+
     def test_coincident_starts_do_not_disprove_a_fresh_idle_gap(self):
         def shifted(op, states, samples):
             begin = 40 + 30 * (op - 7)

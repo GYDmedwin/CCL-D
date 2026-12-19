@@ -118,7 +118,8 @@ class RankDiagnosisEvidence(unittest.TestCase):
         for state in states:
             state["mono_ns"] = 1510*MS
             state["duration_ns"] = state["mono_ns"] - state["start_mono_ns"]
-        result = analyze(rows + states, cfg)[0]
+        early = [dict(e, mono_ns=510*MS, duration_ns=510*MS - e["start_mono_ns"]) for e in states]
+        result = analyze(rows + early + states, cfg)[0]
         self.assertEqual((result["kind"], result["roots"]), ("H3", [2]))
 
     def test_exit_after_completed_prefix_survives_a_batched_read(self):

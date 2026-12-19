@@ -1,6 +1,12 @@
 """Use admission and liveness evidence in the clock domain that produced it."""
 from collections import defaultdict
 
+if __package__ and '.' in __package__:
+    from ..tools.decode_ccld_binary import ChannelMetrics as _ChannelMetrics
+else:
+    # Offline JSONL analysis also runs as an independent script.
+    _ChannelMetrics = None
+
 
 def entry_time(event):
     start = event.get('mono_ns') if event.get('event') == 'entered' else event.get('start_mono_ns')
@@ -124,7 +130,10 @@ def with_exit_witnesses(item, witnesses):
 def _progress(event):
     """Cumulative counters on exactly one channel layout, never rates or waiter spins."""
     channels = event.get('channels')
-    if not channels or len(channels) != event.get('n_channels', len(channels)):
+    if not channels:
+        return None
+    size = len(channels)
+    if size != event.get('n_channels', size):
         return None
     summary = getattr(channels, 'counter_summary', None)
     if summary is not None and (counters := summary()) is not None:
@@ -155,9 +164,10 @@ def _continues(before, after):
 
 
 def _operation(event):
-    return tuple(event.get(k) for k in (
-        'comm_hash', 'op_count', 'rank', 'world_size', 'start_mono_ns',
-        'op', 'count', 'datatype', 'algorithm', 'protocol', 'reduction_op'))
+    return (event.get('comm_hash'), event.get('op_count'), event.get('rank'),
+            event.get('world_size'), event.get('start_mono_ns'), event.get('op'),
+            event.get('count'), event.get('datatype'), event.get('algorithm'),
+            event.get('protocol'), event.get('reduction_op'))
 
 
 class ProgressHistory:
@@ -165,52 +175,75 @@ class ProgressHistory:
 
     Keep the current monotone counter run and one timeout-length plateau.
     Neither a completion nor a missing sample can manufacture a plateau.
-    Different long plateaus cannot safely be combined into a single episode.
+    Different long plateaus cannot safely be combined after recovery. A
+    live cut can still prove a new plateau from its own latest observations.
     """
-    __slots__ = ('key', 'start', 'last', 'vector', 'plateau', 'first_timeout', 'invalid')
+    __slots__ = ('key', 'start', 'last', 'vector', 'plateau', 'first_timeout', 'invalid', 'multiple', '_payload')
 
     def __init__(self):
         self.key = self.last = self.vector = self.plateau = self.first_timeout = None
-        self.invalid = False
+        self.invalid = self.multiple = False
+        self._payload = None
 
     def add(self, sample, threshold_ns):
         if self.invalid:
             return
-        stamp = sample.get('mono_ns')
-        start = entry_time(sample)
-        if (sample.get('event') != 'snapshot' or start is None
+        stamp = sample.get('mono_ns', -1)
+        start = sample.get('start_mono_ns')
+        if (sample.get('event') != 'snapshot' or type(start) is not int or not 0 <= start <= stamp
                 or sample.get('duration_ns') != stamp - start):
             self.invalid = True
             return
-        vector = _progress(sample)
+        # Only an unexposed binary view guarantees that the bytes are
+        # authoritative. Never retain the view or consult a mutable dictionary
+        # from another observation. The previous vector is our own copy.
+        channels = sample.get('channels')
+        payload = (channels.payload if type(channels) is _ChannelMetrics
+                   and channels._decoded is None and type(channels.payload) is bytes else None)
+        repeated = payload is not None and payload == self._payload
+        if repeated:
+            # Preserve the per-sample declared dimension check.
+            size = len(channels)
+            repeated = sample.get('n_channels', size) == size
+        vector = self.vector if repeated else _progress(sample)
         if self.last is None:
             self.key = _operation(sample)
             self.start = stamp
         elif (stamp < self.last or _operation(sample) != self.key
-              or not _continues(self.vector, vector)):
+              or (not repeated and not _continues(self.vector, vector))):
             self.invalid = True
             return
-        elif vector != self.vector:
+        elif not repeated and vector != self.vector:
             if stamp == self.last:
                 self.invalid = True
                 return
             self.start = stamp
         elif stamp - self.start >= threshold_ns:
             if self.plateau is not None and self.plateau[0] != self.start:
-                self.invalid = True
-                return
+                self.multiple = True
             self.plateau = (self.start, stamp, vector)
         if self.first_timeout is None and stamp - start >= threshold_ns:
             self.first_timeout = stamp
         self.last = stamp
         self.vector = vector
+        # Invalid or duplicate IDs never qualify for the identity shortcut.
+        self._payload = payload if vector else None
 
     def matches(self, end):
-        return (not self.invalid and not end.get('_terminal_conflict')
+        return (not self.invalid and not self.multiple and not end.get('_terminal_conflict')
                 and end.get('event') == 'complete' and _operation(end) == self.key
                 and self.last <= end['mono_ns'] and entry_time(end) is not None
                 and end['duration_ns'] == end['mono_ns'] - end['start_mono_ns']
                 and _continues(self.vector, _progress(end)))
+
+    def current_plateau(self, event):
+        """A past plateau cannot describe a snapshot that has since advanced."""
+        if (self.invalid or not self.vector or self.plateau is None
+                or self.plateau[:2] != (self.start, self.last)
+                or event.get('event') != 'snapshot' or event.get('mono_ns') != self.last
+                or _operation(event) != self.key or _progress(event) != self.vector):
+            return None
+        return self.plateau
 
     def before_completion(self, end):
         if self.plateau is None or not self.matches(end):
@@ -257,7 +290,7 @@ def witnessed_admission(delayed, states, hosts, threshold_ns, previous, samples)
     return witnesses if witnesses.keys() == delayed.keys() else None
 
 
-def stalled_interval(states, hosts, threshold_ns, previous, samples):
+def stalled_interval(states, hosts, threshold_ns, previous, samples, *, active=False):
     """Require a common plateau on each host after admission and predecessor drain.
 
     Hosts can have arbitrary clock offsets. Join their local evidence only by
@@ -272,13 +305,15 @@ def stalled_interval(states, hosts, threshold_ns, previous, samples):
         return None
     for rank, end in states.items():
         host = hosts.get(rank)
-        plateau = samples[rank].before_completion(end)
+        plateau = (samples[rank].current_plateau(end) if active
+                   else samples[rank].before_completion(end))
         if not host or plateau is None:
             return None
         begin, stamp, counts = plateau
         if op > 1:
             pred = previous[rank]
-            if pred['op_count'] != op - 1 or pred['event'] != 'complete':
+            if (pred['op_count'] != op - 1 or pred['event'] != 'complete'
+                    or pred.get('_terminal_conflict')):
                 return None
             begin = max(begin, pred['mono_ns'])
         low, high = groups.get(host, (begin, stamp))

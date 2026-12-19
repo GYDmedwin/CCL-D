@@ -1,4 +1,4 @@
-"""Job-local bounded RCCL offline capture, no TCP, no changes to the library ABI."""
+"""Job-local bounded RCCL offline capture, optional clock observations, no changes to the library ABI."""
 
 from __future__ import annotations
 import argparse
@@ -148,14 +148,18 @@ def unpack(blob):
         stream.eof and not stream.unused_data and 0 < len(data) <= BATCH * (SIZE + 2),
         "Invalid, damaged or oversized retention block",
     )
-    off = 0
-    while off < len(data):
-        require(off + 2 <= len(data), "Truncated retention record")
-        (n,) = LENGTH.unpack_from(data, off)
+    off, limit = 0, len(data)
+    length = LENGTH.unpack_from
+    while off < limit:
+        if off + 2 > limit:
+            raise ValueError("Truncated retention record")
+        (n,) = length(data, off)
         off += 2
-        require(0 < n <= SIZE and off + n <= len(data), "Invalid retention row size")
-        yield data[off : off + n].ljust(SIZE, b"\0")
-        off += n
+        end = off + n
+        if not 0 < n <= SIZE or end > limit:
+            raise ValueError("Invalid retention row size")
+        yield data[off:end].ljust(SIZE, b"\0")
+        off = end
 
 
 @functools.lru_cache(maxsize=4096)
@@ -229,6 +233,7 @@ class Window:
         self.stream_losses = 0
         self.blocks = {}
         self.meta = {}
+        self.clock_log = None
         self.part = 0
         self.count = self.used = self.dropped = self.pressure = self.late = 0
         self.gaps = set()
@@ -281,6 +286,8 @@ class Window:
             require(
                 k not in self.starts, "Duplicate registration or writer reconnected; inspect coverage"
             )
+            if self.clock_log:
+                self.clock_log.observe_init(raw)
             self.starts.add(k)
         require(k in self.starts and k not in self.ended, "Record outside communicator lifetime")
         self.count += 1
@@ -439,6 +446,7 @@ class Window:
             for k, (lo, _, _, _) in self.blocks.items():
                 self.pinned[k] = min(lo, self.pinned.get(k, lo))
         self.part += 1
+        clock_rows = self.clock_log.collect(self.part) if self.clock_log else ()
         # Group by stream so channel layouts and headers share the same compression dictionary.
         batch = [
             (k, hi, lo, self.part, now, zlib.compress(b, 1))
@@ -457,6 +465,8 @@ class Window:
                         "UPDATE pulse SET head=?,unsafe=?,drops=?",
                         (self.part, len(self.gaps), self.dropped),
                     )
+                    if clock_rows:
+                        self.clock_log.write(self.db, clock_rows)
                     if self.gaps:
                         # Publish the identities with the warning, even when the
                         # offending record itself was older than the cutoff.
@@ -568,7 +578,7 @@ def _death_notification(selector, process, handles):
         return None
 
 
-def receive_frames(sockpath, stopped, emit):
+def receive_frames(sockpath, stopped, emit, *, publish_ready=False):
     from ccld.tools.live_transport import process_exited, rank_stream_lost_record
     from ccld.tools.wait_observation import peer_process
 
@@ -576,10 +586,21 @@ def receive_frames(sockpath, stopped, emit):
     # tearing down. Confirm its identity and exit without stalling other sockets.
     with contextlib.ExitStack() as handles, selectors.DefaultSelector() as sel, \
             socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
-        srv.bind(str(sockpath))
-        srv.listen(256)
-        srv.setblocking(False)
-        sel.register(srv, selectors.EVENT_READ)
+        # Automatic preload clients use the public socket inode as READY.
+        # bind() creates that inode before the kernel accepts connections.
+        # Publish only after listen(), atomically and without replacing an
+        # existing endpoint. Managed clients wait for the explicit message.
+        address = sockpath.with_name(".bind-" + sockpath.name) if publish_ready else sockpath
+        srv.bind(str(address))
+        try:
+            srv.listen(256)
+            srv.setblocking(False)
+            sel.register(srv, selectors.EVENT_READ)
+            if publish_ready:
+                os.link(address, sockpath)
+        finally:
+            if publish_ready:
+                address.unlink(missing_ok=True)
         print("CCLD_OFFLINE_READY", flush=True)
         active = {}
         closing = []
@@ -797,7 +818,12 @@ def serve(base, index, sockpath, released=None):
         "Socket requires a private directory",
     )
     store = Window(folder / "recent.sqlite", cfg)
-    if json.loads((base / "auto.json").read_text()).get("watch"):
+    auto = json.loads((base / "auto.json").read_text())
+    raw_clock = os.environ.pop("CCLD_CLOCK_CONFIG", None)
+    if raw_clock and auto.get("clock_bounds"):
+        from rolling_clock import attach
+        store.clock_log = attach(store, index, raw_clock, auto.get("clock_session"))
+    if auto.get("watch"):
         store.protect_reader(base, index, background=True)
     stop = False
 
@@ -816,13 +842,18 @@ def serve(base, index, sockpath, released=None):
         return stop
 
     try:
-        receive_stats = drain(store, lambda emit: receive_frames(sockpath, stopped, emit))
+        receive_stats = drain(store, lambda emit: receive_frames(
+            sockpath, stopped, emit, publish_ready=released is not None))
         sockpath.unlink(missing_ok=True)
         report = store.finish()
     finally:
+        if store.clock_log:
+            store.clock_log.sensor.close()
         if store.watch and store.poller:
             store.poller.close()
     faulthandler.cancel_dump_traceback_later()
+    if auto.get("clock_bounds"):
+        report["clock_samples"] = store.clock_log.total if store.clock_log else 0
     report.update(receive_stats)
     post(folder / "status.json", report)
     print("CCLD_OFFLINE_CLOSED", report["received"], flush=True)
@@ -978,6 +1009,8 @@ def review(base, n, extras, export=None):
     with contextlib.ExitStack() as stack:
         excluded = {}
         dbs, cuts, world, reports = readers(base, n, stack, excluded if args.complete_domains else None)
+        from rolling_clock import load_history
+        clocks = load_history(dbs)
         report["complete_domains_only"] = args.complete_domains
         report["pressure_evictions"] = sum(x["pressure_evictions"] for x in reports)
         report["source_drops"] = sum(x["source_drops"] for x in reports)
@@ -1027,6 +1060,8 @@ def review(base, n, extras, export=None):
                                     excluded[c] = "duplicate member event"
                                 index[op] = index.get(op, 0) | bit
 
+                        if clocks is not None and e["event"] == "comm_init":
+                            e["host"] = clocks.local_host(i, e.get("host"))
                         rows.append(e)
                     decoder.finish()
                 finally:
@@ -1098,11 +1133,11 @@ def review(base, n, extras, export=None):
                 item["origin_op"] = anchor[0]
                 a.SlowWindows = AnchoredWindows
                 try:
-                    output.extend(a.analyze(rows, cfg, rank_maps=maps))
+                    output.extend(a.analyze(rows, cfg, rank_maps=maps, clocks=clocks))
                 finally:
                     a.SlowWindows = stock
             else:
-                output.extend(a.analyze(rows, cfg, rank_maps=maps))
+                output.extend(a.analyze(rows, cfg, rank_maps=maps, clocks=clocks))
             # Valid signatures and rank-exit evidence survive an incomplete
             # tail. Their presence does not certify completion coverage.
             if item["complete"] != len(ops):
@@ -1118,6 +1153,8 @@ def review(base, n, extras, export=None):
             report["communicators"][c]["reason"] = reason
             output.append(dict(comm_hash=c, category="coverage_gap", kind="undetermined",
                                roots=[], reason=reason))
+        if clocks is not None:
+            report["clock_evidence"] = clocks.status()
         report["coverage_ok"] = not (excluded or report["source_drops"]
             or any(r.get("rank_stream_losses") for r in reports)
             or any(r.get("category") == "coverage_gap" for r in output))

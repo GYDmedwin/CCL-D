@@ -554,7 +554,7 @@ class ServiceWindows:
         self.support.reset()
 
     def consider(self, op, states, entry, dynamic, cfg, *, fast_base=0, snapshots=None,
-                 hosts=None, anchors=(), previous=None, clocks=None):
+                 hosts=None, anchors=(), previous=None, clocks=None, learn=True):
         self.observation = None
         ds = [v['duration_ns'] / 1e6 for v in states.values()]
         lo, hi = min(ds), max(ds)
@@ -562,7 +562,7 @@ class ServiceWindows:
             self.invalidate()
             return False
         if not dynamic or len(self.history) < 3:
-            if not entry:
+            if not entry or not learn:
                 return False
             self.history.append((hi, max(entry.values())))
             self.reference = None
@@ -613,7 +613,7 @@ class ServiceWindows:
                 self.invalidate()
             return False
         if hi <= limit:
-            if cfg.rolling_baseline:
+            if learn and cfg.rolling_baseline:
                 self.history.append((hi, max(entry.values())))
                 self.updates += 1
                 # Amortize quantiles over healthy traffic. Recompute before

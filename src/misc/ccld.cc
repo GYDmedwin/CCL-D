@@ -207,6 +207,9 @@ struct CcldState : public CcldCacheAligned {
   CcldPendingTable<> pending;
   struct ChannelSample {
     uint64_t lastSend, lastRecv, dumpSend, dumpRecv, changesSend, changesRecv;
+    struct Cut { uint32_t send, recv, data, credit; };
+    Cut cuts[2];
+    uint64_t firstDataWaitNs;  // host observation, not device start time
   };
   struct Slot {
     std::atomic<int> phase{0};
@@ -218,6 +221,8 @@ struct CcldState : public CcldCacheAligned {
     std::atomic<bool> eventFailed{false};
     uint64_t seq = 0;
     uint64_t startNs = 0, lastDumpNs = 0, firstProgressNs = 0;
+    uint32_t cutAge = 0, priorAge = 0;
+    unsigned cutIndex = 0;
     uint64_t count = 0, bytes = 0;
     uint32_t builtinReduction = 0;
     int32_t root = -1;
@@ -645,10 +650,25 @@ static uint64_t ccldLoad(const uint64_t* value) {
   return __atomic_load_n(value, __ATOMIC_RELAXED);
 }
 
-static bool ccldSample(CcldState* state, CcldState::Segment& segment, unsigned local, bool done) {
+static bool ccldSample(CcldState* state, CcldState::Segment& segment, unsigned local, bool done, uint64_t pollNs) {
   CcldState::Slot& slot = segment.slots[local];
   const CcldChannel* channels = segment.counts(local, false);
-  bool changed=false;
+  bool changed=false, observedWait=false;
+  // A terminal poll may fall arbitrarily close to the preceding read.
+  // Preserve one closed interval between live polls. Its start provides
+  // the prefix, the most recent observation certifies another live poll.
+  // This keeps a tail of unknown length from overwriting the interval.
+  // Back off geometrically with observed age, without waking the poller.
+  // pollNs precedes the reads, hence is a lower bound on the checkpoint.
+  const uint64_t age = pollNs > slot.startNs ? pollNs - slot.startNs : 0;
+  const bool track = !done && slot.ringWait && !slot.treeWait && state->nranks > 2;
+  const bool checkpoint = track && slot.lastDumpNs == slot.startNs && age <= UINT32_MAX &&
+                          age > uint64_t(slot.cutAge) + slot.cutAge / 4;
+  if (checkpoint) {
+    slot.priorAge = slot.cutAge;
+    slot.cutIndex ^= 1;
+    slot.cutAge = uint32_t(age);
+  }
   uint64_t progress = 0;
   for (int channel = slot.channelLo; channel <= slot.channelHi; ++channel) {
     CcldState::ChannelSample& sample = slot.channels[channel];
@@ -658,12 +678,39 @@ static bool ccldSample(CcldState* state, CcldState::Segment& segment, unsigned l
       send += ccldLoad(&counts.send);
       recv += ccldLoad(&counts.recv);
     }
+    // A nonzero Data Wait count belongs to this slot and this incoming
+    // channel. Record only its first observation. No extra device stores,
+    // snapshots, or reads on the completion-only path.
+    if (track && (checkpoint || !sample.firstDataWaitNs)) {
+      const auto& edge = slot.ringWait[channel];
+      const uint64_t data = ccldLoad(&edge.data);
+      if (checkpoint) {
+        auto& cut = sample.cuts[slot.cutIndex];
+        cut.send = uint32_t(std::min<uint64_t>(send, UINT32_MAX));
+        cut.recv = uint32_t(std::min<uint64_t>(recv, UINT32_MAX));
+        cut.data = uint32_t(std::min<uint64_t>(data, UINT32_MAX));
+        cut.credit = uint32_t(std::min<uint64_t>(ccldLoad(&edge.credit), UINT32_MAX));
+      }
+      if (!sample.firstDataWaitNs && data) {
+        sample.firstDataWaitNs = UINT64_MAX;
+        observedWait = true;
+      }
+    }
     changed |= (send != sample.lastSend || recv != sample.lastRecv);
     if (send != sample.lastSend) ++sample.changesSend;
     if (recv != sample.lastRecv) ++sample.changesRecv;
     sample.lastSend = send;
     sample.lastRecv = recv;
     progress |= send | recv;
+  }
+  if (observedWait) {
+    // Timestamp *after* the batch of reads: the observation upper-bounds
+    // the first wait even if this polling thread was briefly descheduled.
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    const uint64_t upper = ccldNow();
+    for (int c = slot.channelLo; c <= slot.channelHi; ++c)
+      if (slot.channels[c].firstDataWaitNs == UINT64_MAX)
+        slot.channels[c].firstDataWaitNs = upper;
   }
   if (!done && slot.firstProgressNs == 0 && progress != 0)
     slot.firstProgressNs = ccldNow();
@@ -729,6 +776,30 @@ static size_t ccldEmitPart(CcldState* state, CcldState::Slot& slot, CcldLogType 
       wait->channels[i] = {static_cast<int32_t>(channel), state->ringPrev[channel],
           ccldLoad(&ring[channel].data), ccldLoad(&ring[channel].credit),
           static_cast<uint64_t>(state->ringNext[channel]), 0, 0, 0};
+      // Optional RDW1 extension in previously unused Ring payload words.
+      // The legacy decoder ignores the suffix. Never reuse Tree fields.
+      const uint64_t first = sample.firstDataWaitNs;
+      if (first >= slot.startNs && first && first < now && wait->channels[i].send) {
+        wait->channels[i].recvChanges = first;
+        wait->channels[i].sendDelta = 0x31574452u;
+      }
+      // RDW2 stores a lower time bound plus two 31-bit counter prefixes.
+      // Top bits say whether each direction still made observable progress.
+      // Only the optional witness is omitted on overflow. Raw totals are 64-bit.
+      // The prefix itself must be later than the analyzer's bound on
+      // admission. Do not extrapolate from an earlier checkpoint.
+      const bool closed = slot.priorAge && now > slot.startNs && slot.cutAge < now - slot.startNs;
+      const auto& cut = sample.cuts[slot.cutIndex ^ unsigned(closed)];
+      const uint32_t prefixAge = closed ? slot.priorAge : slot.cutAge;
+      if (type == CcldLogComplete && slot.lastDumpNs == slot.startNs && prefixAge &&
+          now > slot.startNs && prefixAge < now - slot.startNs &&
+          cut.data <= INT32_MAX && cut.credit <= INT32_MAX &&
+          cut.send < UINT32_MAX && cut.recv < UINT32_MAX) {
+        const uint64_t data = cut.data | (uint64_t(cut.recv < sample.lastRecv) << 31);
+        const uint64_t credit = cut.credit | (uint64_t(cut.send < sample.lastSend) << 31);
+        wait->channels[i].sendDelta = (uint64_t(0x32574452u) << 32) | prefixAge;
+        wait->channels[i].recvDelta = data | (credit << 32);
+      }
     }
   }
   return wait != nullptr ? 2 : 1;
@@ -829,7 +900,7 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
     ccldCancelFollowers(state,slot.followers);
   const bool done = slot.done.load(std::memory_order_acquire);
   const bool completionOnly = slot.root >= 0 || slot.mixedPlan;
-  const bool moved = !completionOnly && ccldSample(state, segment, local, done);
+  const bool moved = !completionOnly && ccldSample(state, segment, local, done, now);
   if (done) {
     const uint64_t endNs = slot.endNs.load(std::memory_order_relaxed);
     if (!completionOnly) {
@@ -1923,6 +1994,7 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   slot.activeGroups = ringCollective ? 1 : state->frameGroups;
   slot.ringWait = ringCollective && state->ringWaitEnabled ? waits : nullptr;
   slot.watch = {};
+  slot.cutAge = slot.priorAge = slot.cutIndex = 0;
   slot.firstProgressNs = 0;
   slot.count = start.count;
   slot.bytes = start.bytes;
