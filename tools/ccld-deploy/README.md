@@ -1,5 +1,7 @@
 # CCL-D 滚动离线采集与常驻分析
 
+[训练结束后并行回放](DEPLOYMENT.md#封存后并行回放)可在独立目录重新分析所有仍保留的记录。使用 `python3 "$CCLD_HOME/tools/ccld-deploy/follow.py" "$CCLD_RUN" --replay-to "$out"`，要求作业已正常封存，`$out` 为作业目录以外的新路径。不会更新原作业的读取进度。
+
 适用于 Linux 上的 RCCL 训练。使用个人仓库 `rccl` 分支中的 `tools/ccld-deploy` 和同版分析器。分析器和脚本请用本次交付的同一版本，需要带 sqlite3 的 Python 3.10 或更新版本。包内提供启动脚本、部署说明和 CPU 测试，配套源码与 librccl 另备。构建与环境配置见 [部署手册](DEPLOYMENT.md) 第 2 节。
 
 [旧版部署手册 PDF，直接预加载滚动模式请看下文](CCL-D-RCCL-Deployment.pdf) · [实机验证记录](VALIDATION.md)

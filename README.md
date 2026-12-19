@@ -39,6 +39,23 @@ keep the bundled `ccld-offline/` directory next to the rebuilt library. Set
 alongside the enable flag and output directory. Without retention settings
 the native output directory still selects unbounded raw files.
 
+### Replay a sealed rolling job
+
+From the same checkout, set `CCLD_HOME` and point `CCLD_RUN` at the original
+private job directory. Keep the manifests and all node databases together.
+
+```bash
+out="${CCLD_RUN%/}-replay-$(date +%Y%m%d-%H%M%S)-$$"
+python3 "$CCLD_HOME/tools/ccld-deploy/follow.py" "$CCLD_RUN" --replay-to "$out"
+```
+
+The [parallel replay guide](tools/ccld-deploy/DEPLOYMENT.md#封存后并行回放)
+explains the integrity checks, worker budget and fallback counters. Each
+communicator keeps a single decision owner. Idle workers can decode blocks
+from independent nodes. The fresh output directory contains `watch.jsonl`
+and `watch-status.json`. The original job and its acknowledgments stay intact.
+Check coverage before interpreting results. Replay cannot recover evicted data.
+
 ### Online Dense diagnostics on RCCL
 
 The [opt-in GPT example](experiments/dense-online/README.md) tracks wait

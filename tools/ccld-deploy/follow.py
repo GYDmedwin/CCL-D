@@ -36,6 +36,7 @@ class Reader:
         self.file = folder / "recent.sqlite"
         self.failed = folder.parent.parent / ("collector-failed-" + folder.name.removeprefix("node-"))
         self.identity = self.inode()
+        self.expected_seal = None
         self.db = sqlite3.connect(
             self.file.as_uri() + "?mode=ro", uri=True, timeout=0.5, isolation_level=None,
             # There is only ever one reader per connection. We submit
@@ -101,6 +102,8 @@ class Reader:
             epoch, head, retired, unsafe, drops = self.header()
             (sealed,) = self.db.execute("SELECT sealed FROM pulse").fetchone()
             require(sealed in (-1, 0, 1), "Invalid node seal")
+            if self.expected_seal is not None:
+                require((epoch, head, sealed) == self.expected_seal, "Sealed store changed during replay")
             require(epoch == self.epoch and head >= self.pos, "Rolling sequence reset")
             require(unsafe >= self.unsafe and (not self.sealed or self.sealed == sealed),
                     "Rolling coverage state moved backwards")
@@ -253,13 +256,18 @@ def _decode(decoder, meta, parts, floors, excluded, emit):
             (raw,) = unpack(blob)
             submit(decoder.consume(raw))
             count += 1
+    # Interleaved operation sizes defeat a single previous template.
+    # The key selects a likely match only. decode() still validates both
+    # full static headers and every channel against the stored topology.
+    # The cache is local to this read cut and never owns an open pair.
+    templates = {}
     for k, top, blob in parts:
         floor = floors.get(k if k.endswith("/p2p") else k.split("/")[0], 0)
         if top <= floor:
             continue
         # A block has one stream key. Verify its text once, then compare
         # numeric identities on every subsequent row of the block.
-        wait = template = stream = None
+        wait = stream = None
         skip = k.partition("/")[0] in excluded
         for raw in unpack(blob):
             magic, version, kind, comm, seq, stamp, rank, world = HEAD.unpack_from(raw)
@@ -281,20 +289,23 @@ def _decode(decoder, meta, parts, floors, excluded, emit):
                         and kind in (2, 3, 4, 6, 7, 10), "Damaged excluded stream header")
                 continue
             if wait is not None:
-                if kind == 3 and version == 1 and wait[24:40] == raw[24:40]:
+                if kind == wait[12] and version == 1 and wait[24:40] == raw[24:40]:
+                    key = (rank, kind, raw[48:56], raw[99])
+                    template = templates.get(key)
                     event = template.decode(wait, raw, seq, stamp) if template else None
                     if event is None:
                         submit(decoder.consume(wait))
                         event = decoder.consume(raw)
-                        template = None
                         if event and (event.get("wait_probe") or event.get("tree_wait_probe")):
-                            template = SnapshotTemplate(wait, raw, event)
+                            if len(templates) >= 32:
+                                templates.clear()
+                            templates[key] = SnapshotTemplate(wait, raw, event)
                     submit(event)
                     wait = None
                     continue
                 submit(decoder.consume(wait))
                 wait = None
-            if (can_pair and version == 1 and kind in (7, 10) and raw[12:16] == b"\x03\0\0\0"
+            if (can_pair and version == 1 and kind in (7, 10) and raw[12:16] in (b"\x03\0\0\0", b"\x04\0\0\0")
                     and not decoder.pending and not decoder.fragments):
                 wait = raw
             else:
@@ -341,7 +352,12 @@ def consume_ordered(engine, decoders, blocks, floors, anchors, excluded, executo
     Only one producer touches decoders. Only the consumer touches LiveAnalysis.
     Errors anywhere in a cut abort it before any reader cursor is committed.
     """
-    if executor is None or sum(len(p) for _, p in blocks) < 4:
+    # Scheduling two tiny blocks per future can cost more than decoding
+    # them, particularly when thousands of nodes report single events.
+    # Stream these directly; preserve the same source order and cut.
+    parts = sum(len(p) for _, p in blocks)
+    if (executor is None or parts < 4 or
+            sum(len(b) for _, rows in blocks for _, _, b in rows) < parts * 1024):
         return sum(consume(engine, decoders[i], m, p, floors, anchors, i, excluded)
                    for i, (m, p) in enumerate(blocks))
     total = 0
@@ -560,95 +576,161 @@ class Journal:
 
 
 class ReadCut:
-    """Read independent node databases concurrently. Keep the merge order fixed.
+    """Bounded work-sharing reads. The order of replies is always node order.
 
-    SQLite read locks are released on each lane before waiting at the barrier.
-    All lanes finish even on busy, overrun, or a broken input. Neither a
-    cursor nor a clock delta may advance on a partial set of replies.
+    A lane holds at most one SQLite transaction. Never reuse a connection
+    until all lanes from the previous read have joined, even on error.
     """
+    MAX_LANES = 16
+
     def __init__(self, readers):
         self.readers = tuple(readers)
         n = len(readers)
-        self.executor = (ThreadPoolExecutor(max_workers=min(n, 8), thread_name_prefix="ccld-read")
-                         if n > 1 and sqlite3.threadsafety != 0 else None)
-        self.next_read = {}
+        self.capacity = min(n, self.MAX_LANES) if sqlite3.threadsafety else 1
+        self.executor = (ThreadPoolExecutor(max_workers=self.capacity, thread_name_prefix="ccld-read")
+                         if self.capacity > 1 else None)
+        self.width = self.capacity
+        self.next_read = None
         self.stats = dict(prefetched=0, discarded=0, parallel=self.executor is not None, cuts=0, read_ms=0,
-                          sum_node_ms=0, max_node_ms=0, process_ms=0, checkpoint_ms=0)
+                          sum_node_ms=0, max_node_ms=0, process_ms=0, checkpoint_ms=0,
+                          max_lanes=self.capacity, lanes=self.width, read_tasks=0, cost_samples=0)
 
     @staticmethod
-    def _read(reader, target, span):
+    def _read(job, replies):
+        i, reader, target, span = job
         start = time.monotonic_ns()
-        data = reader.batch(target, span)
-        return data, time.monotonic_ns() - start
+        try:
+            data = reader.batch(target, span)
+        except Exception as exc:
+            # Finish the rest of the shard. A transient busy source must
+            # not hide a permanent fault in this lane or a different lane.
+            replies[i] = exc
+        else:
+            replies[i] = data, time.monotonic_ns() - start
+
+    @staticmethod
+    def _lanes(costs, limit):
+        # Estimate concurrency needed to cover blocking from wall time
+        # per unit of busy CPU. A median keeps an isolated slow node from
+        # forcing every local SQLite read through a contended thread pool.
+        ratios = sorted(elapsed / max(cpu, 1) for elapsed, cpu in costs)
+        return min(limit, max(1, round(ratios[len(ratios) // 2])))
+
+    def _dispatch(self, jobs, replies, background=False):
+        if not jobs:
+            return ()
+        queue = collections.deque(jobs)
+        if self.executor and not background and len(queue) > self.capacity:
+            # Sample real requests before launching lanes. Sampling inside
+            # the pool would count contention on Python/SQLite as useful I/O.
+            # Rotate the sample and never reread a sampled connection.
+            queue.rotate(-(self.stats["cuts"] * 3 % len(queue)))
+            costs = []
+            for _ in range(3):
+                job = queue.popleft()
+                cpu = time.thread_time_ns()
+                self._read(job, replies)
+                cpu = time.thread_time_ns() - cpu
+                result = replies[job[0]]
+                if not isinstance(result, Exception):
+                    costs.append((result[1], cpu))
+            if costs:
+                self.width = self._lanes(costs, self.capacity)
+                self.stats["cost_samples"] += len(costs)
+                self.stats["lanes"] = self.width
+
+        def drain():
+            # The deque hands each connection to exactly one lane. Faster
+            # lanes take the remaining work instead of waiting on a slow shard.
+            while True:
+                try:
+                    job = queue.popleft()
+                except IndexError:
+                    return
+                self._read(job, replies)
+
+        width = min(len(queue), self.width)
+        if self.executor is None or (width == 1 and not background):
+            drain()
+            return ()
+        self.stats["read_tasks"] += width
+        return [self.executor.submit(drain) for _ in range(width)]
+
+    @staticmethod
+    def _join(tasks):
+        if tasks:
+            wait(tasks)
+            for task in tasks:
+                task.result()
 
     def stage(self, heads, span):
-        """Overlap at most one cut of immutable backlog with owner computation.
-
-        A private copy holds the speculative metadata. In particular a future
-        seal, gap, clock sample or read cursor must never leak into this cut.
-        An open source near its head always gets a fresh poll after evaluation.
-        No speculative work runs during a restart, a retry or a single-lane read.
-        """
+        """At most one private read ahead, restricted to existing backlog."""
         if self.executor is None:
             return
         assert not self.next_read
+        jobs = []
         for i, (r, head) in enumerate(zip(self.readers, heads)):
             if head <= r.pos or (not r.sealed and head - r.pos <= READ_PARTS):
                 continue
             staged = copy.copy(r)
             staged.unfinished = r.unfinished.copy()
-            self.next_read[i] = (staged, span, self.executor.submit(self._read, staged, None, span))
+            jobs.append((i, staged, None, span))
+        if jobs:
+            replies = [None] * len(self.readers)
+            self.next_read = jobs, replies, self._dispatch(jobs, replies, background=True)
 
     def batch(self, paused, limits, span):
         start = time.monotonic_ns()
-        args = [(r, r.pos if i in paused else limits[i], span) for i,r in enumerate(self.readers)]
-        if self.executor is None:
-            replies = [self._read(*a) for a in args]
-        else:
-            pending, self.next_read = self.next_read, {}
-            requests, accept = [], []
-            for i, (r, limit, width) in enumerate(args):
-                if i in pending:
-                    staged, lookahead, req = pending[i]
-                    if limit is None and width == lookahead and staged.pos == r.pos:
-                        requests.append(req)
-                        accept.append((i, r, staged))
-                        continue
-                    # Backpressure or a cursor limit wins. Never reuse the
-                    # same SQLite handle until the speculative query exits.
-                    wait([req])
+        keep = []
+        if self.next_read:
+            jobs, replies, tasks = self.next_read
+            self.next_read = None
+            self._join(tasks)
+            for i, staged, _, width in jobs:
+                r = self.readers[i]
+                retry = (i in paused or limits[i] is not None or width != span or staged.pos != r.pos)
+                if not retry and not isinstance(replies[i], Exception):
+                    data = replies[i][0]
+                    # A sparse metadata jump can reach an open head. Use a
+                    # fresh poll for partial-Hang decisions in this case.
+                    retry = not data[4] and data[0] == data[1]
+                if retry:
+                    replies[i] = None
                     self.stats["discarded"] += 1
-                requests.append(self.executor.submit(self._read, r, limit, width))
-            wait(requests)
-            # The reader may have jumped over metadata-only parts. A staged
-            # read at an open head is stale for partial-Hang decisions even
-            # if the old distance exceeded READ_PARTS. Poll it anew.
-            keep = []
-            for i, r, staged in accept:
-                req = requests[i]
-                if not req.exception():
-                    data, _ = req.result()
-                    if not data[4] and data[0] == data[1]:
-                        requests[i] = self.executor.submit(self._read, r, None, span)
-                        self.stats["discarded"] += 1
-                        continue
-                keep.append((r, staged))
-            if len(keep) != len(accept):
-                wait(requests)
-            # Surface permanent errors even when another database is busy.
-            for req in requests:
-                exc = req.exception()
-                if exc is not None and not (isinstance(exc, sqlite3.OperationalError)
-                        and ("busy" in str(exc) or "locked" in str(exc))):
-                    req.result()
-            replies = [r.result() for r in requests]
-            for r, staged in keep:
-                r.clock_delta = staged.clock_delta
-                r.unsafe, r.sealed = staged.unsafe, staged.sealed
-                r.unfinished, r.read_pos = staged.unfinished, staged.read_pos
-                r.late = getattr(staged, "late", None)
-            self.stats["prefetched"] += len(keep)
+                else:
+                    keep.append((r, staged))
+        else:
+            replies = [None] * len(self.readers)
+        jobs = [(i, r, r.pos if i in paused else limits[i], span)
+                for i, r in enumerate(self.readers) if replies[i] is None]
+        # Preserve all cursor and coverage metadata on a failed read barrier.
+        # Reader.batch never changes pos, evaluated or the clock binding.
+        undo = [(r, r.clock_delta, r.unsafe, r.sealed, r.unfinished.copy(), r.read_pos, getattr(r, "late", None))
+                for _, r, _, _ in jobs if hasattr(r, "unfinished")]
+        try:
+            self._join(self._dispatch(jobs, replies))
+            busy = None
+            for reply in replies:
+                if isinstance(reply, Exception):
+                    if isinstance(reply, sqlite3.OperationalError) and (
+                            "busy" in str(reply) or "locked" in str(reply)):
+                        busy = reply
+                    else:
+                        raise reply
+            if busy is not None:
+                raise busy
+        except BaseException:
+            for r, delta, unsafe, sealed, unfinished, pos, late in undo:
+                r.clock_delta, r.unsafe, r.sealed = delta, unsafe, sealed
+                r.unfinished, r.read_pos, r.late = unfinished, pos, late
+            raise
+        for r, staged in keep:
+            r.clock_delta = staged.clock_delta
+            r.unsafe, r.sealed = staged.unsafe, staged.sealed
+            r.unfinished, r.read_pos = staged.unfinished, staged.read_pos
+            r.late = getattr(staged, "late", None)
         stats = self.stats
+        stats["prefetched"] += len(keep)
         stats["cuts"] += 1
         stats["read_ms"] += (time.monotonic_ns() - start) / 1e6
         stats["sum_node_ms"] += sum(r[1] for r in replies) / 1e6
@@ -658,13 +740,13 @@ class ReadCut:
     def close(self):
         if self.executor:
             self.executor.shutdown(wait=True)
-        self.next_read.clear()
+        self.next_read = None
 
 
 def monitor(base, readers, log, cfg, period, stopped):
     from ccld.analyzer.live import LiveAnalysis, Endpoint, Communicator
 
-    from watch_workers import Workers, attach_clocks, workers_for
+    from watch_workers import Workers, ReplayWorkers, attach_clocks, workers_for
 
     count = workers_for(len(readers))
     total = 0
@@ -716,7 +798,8 @@ def monitor(base, readers, log, cfg, period, stopped):
             bindings = tuple(r.clock_binding for r in readers)
             history = attach_clocks(engine, bindings)
             if count > 1:
-                pool = Workers(count, len(readers), cfg, floors, anchors, bindings)
+                factory = ReplayWorkers if all(getattr(r, "expected_seal", None) for r in readers) else Workers
+                pool = factory(count, len(readers), cfg, floors, anchors, bindings)
             if not announced:
                 log.save(
                     "rebuilding" if log.rebuilding else "watching",
@@ -893,6 +976,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("run", type=Path)
     p.add_argument("--poll-s", type=float, default=0.2)
+    p.add_argument("--replay-to", type=Path, metavar="NEW_DIRECTORY",
+                   help="Re-read sealed rolling stores into a fresh directory. Leave the source checkpoint untouched.")
     sys.path.insert(0, str(absolute("CCLD_HOME")))
     from ccld.analyzer import ccld_analyze as a
 
@@ -928,6 +1013,23 @@ def main():
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     with contextlib.ExitStack() as stack:
+        source = base
+        if args.replay_to is not None:
+            # A new checkpoint is mandatory. Never use the training writer's
+            # ACK file or a finished watcher's cursor for a fresh analysis.
+            target = args.replay_to.absolute()
+            require(not target.resolve().is_relative_to(source.resolve()),
+                    "Choose a replay directory outside the source job")
+            require(not target.exists(), "Replay output already exists")
+            # Use the same sealed manifest and SQLite integrity checks as the
+            # standalone replay. Release the validation readers before opening
+            # analysis lanes, including on machines with low FD limits.
+            with contextlib.ExitStack() as validation:
+                dbs, _, _, _ = rolling.readers(source, job["nodes"], validation, workers=8)
+                seals = [db.execute("SELECT epoch, head, sealed FROM pulse").fetchone() for db in dbs]
+                require(all(seal == 1 for _, _, seal in seals), "Expected sealed stores")
+            target.mkdir(mode=0o700)
+            base = target
         lock = stack.enter_context((base / "watch.lock").open("a"))
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -935,8 +1037,13 @@ def main():
             raise ValueError("A watcher already owns this job")
         readers = []
         for i in range(job["nodes"]):
-            r = Reader(base / "rolling" / f"node-{i}")
+            r = Reader(source / "rolling" / f"node-{i}")
             stack.callback(r.db.close)
+            if args.replay_to is not None:
+                with r.snapshot():
+                    require(r.db.execute("SELECT epoch, head, sealed FROM pulse").fetchone() == seals[i],
+                            "Sealed store changed during replay setup")
+                r.expected_seal = seals[i]
             readers.append(r)
         require(readers, "No rolling sources")
         out = stack.enter_context((base / "watch.jsonl").open("a+b"))

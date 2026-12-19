@@ -6,6 +6,12 @@ or wait updates. It says nothing about the physical cause of the stall.
 
 from operator import itemgetter
 
+if __package__ and '.' in __package__:
+    from ..tools.decode_ccld_binary import (ChannelMetrics as _ChannelMetrics,
+                                           _COUNTERS as _BINARY_COUNTERS, WAIT_CHANNEL_FIELDS)
+else:
+    _ChannelMetrics = None
+
 if __package__:
     from .clock_bounds import ClockBounds
 else:
@@ -58,6 +64,31 @@ def _offsets(states, hosts, anchors, origin):
     return {r: limits[hosts[r]] for r in states}
 
 
+def _raw_series_row(channels, size, topology, last):
+    # Only immutable, unexposed, naturally ordered binary Ring channels.
+    # Fall back for any other representation, including valid reorderings.
+    if (type(channels) is not _ChannelMetrics or channels._decoded is not None
+            or type(channels.payload) is not bytes or type(channels.wait_payload) is not bytes
+            or channels.tree_wait_payload is not None or type(channels.window_ns) is not int
+            or not 0 < channels.window_ns < 1 << 64 or type(size) is not int
+            or len(channels.payload) != size * _BINARY_COUNTERS.size
+            or len(channels.wait_payload) != size * WAIT_CHANNEL_FIELDS.size):
+        return None
+    values = {}
+    for i, (progress, wait) in enumerate(zip(_BINARY_COUNTERS.iter_unpack(channels.payload),
+                                              WAIT_CHANNEL_FIELDS.iter_unpack(channels.wait_payload))):
+        cid, _, send, recv = progress
+        wid, prev, data, credit, nxt = wait
+        if cid != i or wid != i or topology[i] != (prev, nxt):
+            return None
+        if last:
+            a, b, c, d = last[i]
+            if send < a or recv < b or data < c or credit < d:
+                return None
+        values[i] = (send, recv, data, credit)
+    return values
+
+
 def _series(final, samples):
     """Accept strictly ordered, comparable, non-regressing snapshots only."""
     size = final['n_channels']
@@ -75,6 +106,12 @@ def _series(final, samples):
                 or when <= prev or when - final['start_mono_ns'] != sample['duration_ns']
                 or any(sample.get(k) != final[k] for k in _IDENTITY)):
             return None
+        binary = (_raw_series_row(sample['channels'], size, topo, result[-1][1] if result else None)
+                  if sample is not final else None)
+        if binary is not None:
+            result.append((when, binary))
+            prev = when
+            continue
         values = {}
         for ch in sample['channels']:
             cid = ch['id']

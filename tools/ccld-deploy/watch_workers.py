@@ -11,6 +11,7 @@ import os
 import time
 
 from rolling import HEAD, require, unpack
+import wide_decode
 
 
 def workers_for(nodes):
@@ -48,7 +49,7 @@ def credits(engine):
     return result
 
 
-def _owner(pipe, cfg, nodes, floors, anchors, bindings=()):
+def _owner(pipe, cfg, nodes, floors, anchors, bindings=(), lanes=(), send=None):
     from ccld.analyzer.live import LiveAnalysis, Endpoint
     from follow import consume_ordered, reader_pressure, replay_frontiers
 
@@ -65,7 +66,8 @@ def _owner(pipe, cfg, nodes, floors, anchors, bindings=()):
             work = pipe.recv()
             if work is None:
                 return
-            blocks, lost, partial, exhausted, finish, deltas = work
+            blocks, lost, partial, exhausted, finish, deltas, *extra = work
+            token, job = extra if extra else (0, None)
             if history is not None:
                 history.extend(deltas)
             gaps = {}
@@ -74,7 +76,16 @@ def _owner(pipe, cfg, nodes, floors, anchors, bindings=()):
                 state = engine.comms.pop(comm, None)
                 gaps[comm] = state.next_op if state else None
             start = time.monotonic_ns()
-            total = consume_ordered(engine, decoders, blocks, floors, anchors, excluded, executor)
+            assisted = replayed = 0
+            if job and job[0] == 'expand':
+                wide_decode.expand(send, token, job[1], floors)
+                total = 0
+            elif job:
+                require(not excluded and job[0] == 'merge', 'Invalid decode assistance')
+                total, assisted, replayed = wide_decode.merge(
+                    engine, decoders, blocks, floors, anchors, lanes, token, job[1])
+            else:
+                total = consume_ordered(engine, decoders, blocks, floors, anchors, excluded, executor)
             evaluated = time.monotonic_ns()
             engine.evaluate(allow_partial_hang=partial)
             done = time.monotonic_ns()
@@ -95,7 +106,7 @@ def _owner(pipe, cfg, nodes, floors, anchors, bindings=()):
             pipe.send((None, rows, total, engine.events, engine.completed, gaps, pressure,
                        bool(engine.gaps or (finish and engine.comms)),
                        history.status() if history is not None else None,
-                       (evaluated - start, done - evaluated, live), credits(engine)))
+                       (evaluated - start, done - evaluated, live), credits(engine), assisted, replayed))
             rows.clear()
     except EOFError:
         pass
@@ -104,6 +115,10 @@ def _owner(pipe, cfg, nodes, floors, anchors, bindings=()):
     finally:
         executor.shutdown(wait=True)
         pipe.close()
+        if send is not None:
+            send.close()
+        for lane in lanes:
+            lane.close()
 
 
 def exchange(pipe, request):
@@ -237,11 +252,17 @@ class Workers:
         self.paused = set()
         self.count = count
         self.nodes = nodes
+        # One unidirectional pipe per possible helper. Only one merge owner
+        # can read them in a wave. Reassign only after a complete barrier.
+        self.merge_owner = None
+        self.token = self.assisted = self.assisted_cuts = self.fallback_chunks = 0
         context = multiprocessing.get_context('spawn')
+        pipes = [context.Pipe(duplex=False) for _ in range(count)]
+        lanes = tuple(q[0] for q in pipes)
         try:
-            for _ in range(count):
+            for _, sender in pipes:
                 host, remote = context.Pipe()
-                p = context.Process(target=_owner, args=(remote, cfg, nodes, floors, anchors, bindings),
+                p = context.Process(target=_owner, args=(remote, cfg, nodes, floors, anchors, bindings, lanes, sender),
                                     daemon=True)
                 p.start()
                 remote.close()
@@ -250,6 +271,10 @@ class Workers:
         except BaseException:
             self.close()
             raise
+        finally:
+            for reader, sender in pipes:
+                reader.close()
+                sender.close()
 
     def close(self):
         # With outstanding transfers close the far ends first. Joining a
@@ -301,6 +326,13 @@ class Workers:
         if self.queued_bytes >= self.MAX_QUEUED:
             advance = False
         jobs = []
+        assistance = {}
+        if (self.count > 1 and not self.placement.quarantine and not lost
+                and not self.paused and all(b[4] == 1 for b in batches)):
+            assistance = wide_decode.plan(parts, self.merge_owner)
+            if assistance:
+                self.merge_owner = next(iter(assistance))
+                self.token += 1
         self.pending.append((jobs, time.monotonic() + self.TIMEOUT, lost, bool(deltas), advance))
         self.peak = max(self.peak, len(self.pending))
         if len(self.pending) > 1:
@@ -308,23 +340,31 @@ class Workers:
         for j, (pipe, _) in enumerate(self.links):
             excluded = [c for c in lost if owners[int(c, 16)] == j]
             packet = (parts[j], excluded, partial, set(exhausted), finish, deltas)
+            if j in assistance:
+                packet += (self.token, assistance[j])
             jobs.append(self.lanes[j].submit(exchange, pipe, packet))
         return advance
+
+    def _reply(self, request):
+        jobs, deadline, lost, clocks, advance = request
+        replies = collect_replies(jobs, self.links, deadline)
+        if advance and any(r[6][0] or r[6][1] for r in replies):
+            raise ValueError("Uncertified reader pressure in queued work")
+        return replies, lost, clocks
 
     def drain(self, log, engine):
         # Check ALL replies before emitting any row of the wave. Route()
         # cannot run during this loop. An owner map can only be retired
         # against the last reply, since later work is already in flight.
-        wave = []
-        for jobs, deadline, lost, clocks, advance in self.pending:
-            replies = collect_replies(jobs, self.links, deadline)
-            if advance and any(r[6][0] or r[6][1] for r in replies):
-                raise ValueError("Uncertified reader pressure in queued work")
-            wave.append((replies, lost, clocks))
+        wave = [self._reply(request) for request in self.pending]
+        return self._publish(wave, log, engine)
+
+    def _publish(self, wave, log, engine):
         total = 0
         for idx, (replies, lost, clocks) in enumerate(wave):
             total += self._apply(replies, lost, clocks, log, engine, idx == len(wave) - 1)
         self.pending.clear()
+        self.merge_owner = None
         self.queued_bytes = 0
         return total
 
@@ -336,7 +376,13 @@ class Workers:
         self.placement.observe(replies, engine, retire=last)
         if last:
             self.credits = {c: hi for reply in replies for c, hi in reply[10].items()}
-        engine.analysis_load.update(peak_inflight=self.peak, overlapped_cuts=self.overlapped)
+        helped = sum(r[11] for r in replies)
+        self.assisted += helped
+        self.assisted_cuts += int(helped > 0)
+        self.fallback_chunks += sum(r[12] for r in replies)
+        engine.analysis_load.update(peak_inflight=self.peak, overlapped_cuts=self.overlapped,
+                                    assisted_records=self.assisted, assisted_cuts=self.assisted_cuts,
+                                    local_replay_chunks=self.fallback_chunks)
         engine.events.clear()
         engine.completed.clear()
         total = 0
@@ -361,4 +407,53 @@ class Workers:
             for row in rows:
                 log.emit(row)
         self.paused = ahead - needed
+        return total
+
+
+class ReplayWorkers(Workers):
+    """Slide over validated, sealed files without widening an evaluation cut.
+
+    The oldest certified reply can free input capacity while later cuts
+    are still decoding. Results stay private until a full barrier. Neither
+    ownership nor the durable cursor changes on a speculative reply.
+    """
+    MAX_CUTS = 12
+    MAX_STAGED = 32
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.sizes = []
+        self.staged = []
+        self.staged_rows = self.slides = 0
+
+    def submit(self, batches, lost, partial, exhausted, finish, deltas, *, advance=False):
+        require(all(b[4] for b in batches), "Parallel replay requires sealed inputs")
+        # Bound both raw bytes and the number of completed result batches.
+        # A large result (e.g. a candidate set spanning every rank) makes
+        # this a barrier immediately, even if the next input is tiny.
+        while (advance and len(self.pending) > 1 and
+               (len(self.pending) >= self.MAX_CUTS - 1 or self.queued_bytes >= self.MAX_QUEUED // 2)):
+            response = self._reply(self.pending[0])
+            replies = response[0]
+            self.staged.append(response)
+            self.pending.pop(0)
+            self.queued_bytes -= self.sizes.pop(0)
+            self.slides += 1
+            self.credits = {c: hi for r in replies for c, hi in r[10].items()}
+            self.staged_rows += sum(len(r[1]) for r in replies)
+            if (len(self.staged) >= self.MAX_STAGED or self.staged_rows >= 512
+                    or any(r[7] for r in replies)):
+                advance = False
+        before = self.queued_bytes
+        more = super().submit(batches, lost, partial, exhausted, finish, deltas, advance=advance)
+        self.sizes.append(self.queued_bytes - before)
+        return more
+
+    def drain(self, log, engine):
+        wave = self.staged + [self._reply(req) for req in self.pending]
+        total = self._publish(wave, log, engine)
+        engine.analysis_load['sealed_slides'] = self.slides
+        self.sizes.clear()
+        self.staged.clear()
+        self.staged_rows = 0
         return total

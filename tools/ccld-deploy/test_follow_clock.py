@@ -129,15 +129,17 @@ class FollowClocks(unittest.TestCase):
         pool.lanes = [SimpleNamespace(submit=lambda fn, pipe, req: sent.append(req))]*2
         pool.pending, pool.paused, pool.credits = [], set(), {}
         pool.queued_bytes = pool.peak = pool.overlapped = 0
+        pool.assisted = pool.assisted_cuts = pool.fallback_chunks = 0
         pool.links = [(SimpleNamespace(send=sent.append), None) for _ in range(2)]
         engine = SimpleNamespace(clocks=SimpleNamespace(), events={}, completed={})
         replies = [(None, (), 0, {}, {}, {}, (set(), set()), False,
-                    dict(hits=3*i, misses=2*i, conflicts=i), (0,0,()), {}) for i in (1, 2)]
+                    dict(hits=3*i, misses=2*i, conflicts=i), (0,0,()), {}, 0, 0) for i in (1, 2)]
         with patch.object(watch_workers, "collect_replies", return_value=replies):
             for delta in (((1,), (2,)), ((), ())):
                 pool.cut([(0, 0, (), (), False, 0)] * 2, {}, False, set(), False, None, engine, delta)
                 self.assertEqual([s[-1] for s in sent[-2:]], [delta, delta])
                 self.assertEqual(vars(engine.clocks), dict(hits=9, misses=6, conflicts=3))
+                self.assertEqual(engine.analysis_load['assisted_records'], 0)
 
     def test_bound_sqlite_worker_rebuild_matches_reader(self):
         readers = [self.reader(i, clock=True) for i in range(2)]

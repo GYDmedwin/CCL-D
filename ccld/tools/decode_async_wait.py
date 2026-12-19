@@ -50,7 +50,7 @@ _U64 = struct.Struct('<Q')
 
 
 class SnapshotTemplate:
-    """One validated V1 wait/snapshot pair. Never cache a mutable channel view.
+    """One validated V1 wait/snapshot or wait/complete pair. Never cache a mutable channel view.
 
     Caller verifies that the two headers agree on op and timestamp and the
     decoder has no outstanding pair/fragment. On a topology or header change
@@ -64,6 +64,11 @@ class SnapshotTemplate:
         self.members = raw[72:80]
         self.header = raw[88:Event.channels.offset]
         self.prototype = event.copy()
+        self.bandwidth = None
+        if event['event'] == 'complete':
+            n = event['world_size']
+            factor = 2.0 if event['op'] == 'AllReduce' else 1.0
+            self.bandwidth = event['bytes'] * factor * (n - 1) / n
         channels = self.prototype.pop('channels')
         self.payload = channels.payload
         self.ring = channels.wait_payload
@@ -109,6 +114,9 @@ class SnapshotTemplate:
             event['first_progress_observed_mono_ns'] = first
         event['mono_ns'], event['op_count'] = stamp, op
         event['start_mono_ns'], event['duration_ns'] = start, max(0, stamp - start)
+        if self.bandwidth is not None:
+            duration = event['duration_ns']
+            event['busbw_gbps'] = self.bandwidth / duration if duration else 0.0
         event['channels'] = ChannelMetrics(payload, window, ring, tree)
         self.payload, self.ring = payload, ring
         return event
