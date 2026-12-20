@@ -2,11 +2,13 @@
 
 ## 基座与使用范围
 
-本目录基于海光 [rccl-dtk 的 dtk-26.10 源码](https://github.com/HYGON-AI/rccl-dtk/tree/26e138bea1664b9bdae80e3d5b87a857ff675ea0)，在 DTK 26.10、Python 3.12 的 Megatron Core 0.19.2 训练容器内完成验证。CCL-D 采集与启动脚本最初移植自 `rccl` 的 `d75b461`。当前分支同步了 `07e0b6a` 的分析器和常驻读取修正，以及同次 Ring 操作的证据复核。请从本分支运行分析器和部署工具。实际验证范围见[验证记录](tools/ccld-deploy/VALIDATION.md)。
+本目录基于海光 [rccl-dtk 的 dtk-26.10 源码](https://github.com/HYGON-AI/rccl-dtk/tree/26e138bea1664b9bdae80e3d5b87a857ff675ea0)，在 DTK 26.10、Python 3.12 的 Megatron Core 0.19.2 训练容器内完成验证。CCL-D 采集与启动脚本最初移植自 `rccl` 的 `d75b461`。当前分支包含滚动读取、Tree 分支证据和同一次 Ring 操作的主机与设备联合裁决。请从本分支运行分析器和部署工具。实际验证范围见[验证记录](tools/ccld-deploy/VALIDATION.md)。
 
 镜像原库的构建标识为 `3b793e3`。公开分支和镜像同属 2.27.7，公开头文件逐字节相同。仅有这些证据无法断言内部分支与公开分支逐行相同。需要精确复现厂商构建的场合，请使用与该标识对应的完整源码和编译参数，重新应用增量并验收。
 
 ## 构建与核验
+
+下方为常规构建。要观察提交前的主机同步和提交后的设备排队，请改用[在线输入证据构建示例](tools/ccld-deploy/NATIVE_INPUT.md)。每次调用构建脚本都需显式传入 `CCLD_HOST_INPUT=ON`，否则默认关闭。用独立的构建目录并将 `CCLD_LIB` 指向新库。
 
 若需[直接滚动采集](tools/ccld-deploy/DEPLOYMENT.md#保留现有-ld_preload-训练命令)，请重新构建并随库一起部署同目录生成的 `ccld-offline/`。旧成品包只支持用启动器滚动采集。
 

@@ -14,7 +14,7 @@ else:
 MS = 1_000_000
 
 
-def direct_admission(states, previous, hosts, refs, snapshots, clocks, cfg, normal):
+def direct_admission(states, previous, hosts, refs, snapshots, clocks, cfg, normal, *, input_limit_ns=None, queue_credit=None):
     """Check a fresh, globally isolated late supplier, never a service cause.
 
     Exposure is calibrated against positive launch skew on the *same*
@@ -30,9 +30,14 @@ def direct_admission(states, previous, hosts, refs, snapshots, clocks, cfg, norm
     durations = [max(end - start for start, end, _ in group.values()) for _, group in refs]
     start = states[p]['start_mono_ns']
     elapsed = states[p]['duration_ns']
-    if (normal <= 0 or gaps[p] * MS <= normal
+    # For a measured input interval, evaluate the delay against its own
+    # prior launch budget. Transport variation after arrival can mask an
+    # input gap in duration differences. Never use this path for old traces.
+    floor = normal if input_limit_ns is None else input_limit_ns
+    if (normal <= 0 or floor <= 0 or gaps[p] * MS <= floor
             or any(g * MS > normal for r, g in gaps.items() if r != p)
-            or any(e['duration_ns'] - elapsed <= normal for r, e in states.items() if r != p)
+            or (input_limit_ns is None and any(e['duration_ns'] - elapsed <= normal
+                                                for r, e in states.items() if r != p))
             or max(e['duration_ns'] for e in states.values()) >= cfg.hang_s * 1e9):
         return
     # A second, independently delayed sender would leave a long service
@@ -41,9 +46,8 @@ def direct_admission(states, previous, hosts, refs, snapshots, clocks, cfg, norm
     ended = tuple(a for a in refs if all(r in a[1] and a[1][r][1] <= e['start_mono_ns']
                                          for r, e in states.items()))
     bounds = entry_bounds(states, hosts, previous, ended, (p,), clocks, include_release=True)
-    # Even after clock uncertainty and previous queue time are deducted,
-    # the isolated admission delay must exceed a complete normal operation.
-    if not bounds or bounds[0] * MS <= normal:
+    # Deduct clock uncertainty and previous queue time before comparison.
+    if not bounds or bounds[0] * MS <= floor:
         return
     local = max(e['mono_ns'] - start for r, e in states.items() if hosts[r] == hosts[p])
     upper = bounds[2] - start
@@ -53,9 +57,17 @@ def direct_admission(states, previous, hosts, refs, snapshots, clocks, cfg, norm
     # A large service interval cannot borrow another rank's tail budget.
     local_skew = max(max(end for _, end, h in group.values() if h == hosts[p])
                      - group[p][1] for _, group in refs)
-    within_service = (elapsed <= max(durations)
-                      and (local <= max(durations) or local - elapsed <= local_skew)
-                      and upper <= normal * (1 + cfg.slow_threshold))
+    # A certified common exposure can only reduce the service clock.
+    # Do not move admission, credit it to a different supplier, or
+    # change the observed spread between releases on the same host.
+    credit = 0
+    if queue_credit is not None:
+        owner, credit = queue_credit
+        if owner != p or not 0 < credit < min(elapsed, local, upper):
+            return
+    within_service = (elapsed - credit <= max(durations)
+                      and (local - credit <= max(durations) or local - elapsed <= local_skew)
+                      and upper - credit <= normal * (1 + cfg.slow_threshold))
     # Even an unresolved service phase must not erase a separately
     # witnessed late supplier or teach it as normal on the next call.
     snapshots = snapshots or {}
@@ -93,7 +105,7 @@ def direct_admission(states, previous, hosts, refs, snapshots, clocks, cfg, norm
                     return
             if first is None:
                 continue
-            limit = _edge_limit(refs, p, q, normal / MS, cfg)
+            limit = _edge_limit(refs, p, q, floor / MS, cfg)
             lead = start - max(first, previous[p][1], previous[q][1])
             if limit and lead > limit * MS:
                 hits.append((q, lead, limit))

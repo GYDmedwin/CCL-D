@@ -10,6 +10,8 @@ export CMAKE_PREFIX_PATH="${HYHAL_HOME:-/opt/hyhal}:$ROCM_PATH:$HIP_PATH:$ROCM_P
 arch="${GPU_TARGETS:-gfx936}"
 directory="${CCLD_BUILD_DIR:-$root/build-ccld-$arch}"
 case "$directory" in /*) ;; *) directory="$root/$directory";; esac
+host_input="${CCLD_HOST_INPUT:-OFF}"
+case "$host_input" in ON|OFF) ;; *) echo "CCLD_HOST_INPUT must be ON or OFF" >&2; exit 2;; esac
 codegen="${CCLD_GPU_CODEGEN:-1}"
 case "$codegen" in 1|2) ;; *) echo "CCLD_GPU_CODEGEN must be 1 or 2" >&2; exit 2;; esac
 mkdir -p "$directory"
@@ -31,6 +33,7 @@ case "${CCLD_USE_LINK_CACHE:-0}" in
 esac
 args=(-S "$root" -B "$directory" -G Ninja -DHAVE_PARALLEL_JOBS=OFF
   -DCMAKE_BUILD_TYPE=Release "-DGPU_TARGETS=$arch" -DCOLLTRACE=ON
+  "-DCCLD_HOST_INPUT=$host_input"
   -DFAULT_INJECTION=OFF -DCCLD_FAULT_INJECTION=OFF -DBUILD_TESTS=OFF
   -DROCM_PATH="$ROCM_PATH" -DCMAKE_CXX_COMPILER="$ROCM_PATH/bin/hipcc"
   -DCMAKE_C_COMPILER="$ROCM_PATH/bin/hipcc" -DONLY_FUNCS:STRING=

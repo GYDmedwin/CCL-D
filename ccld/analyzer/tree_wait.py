@@ -235,3 +235,192 @@ class TreeWaitAttribution:
             item['location_latency_ms'] = (item.get('location_latency_ms') or 0) + (
                 time.perf_counter_ns() - started) / 1e6
         return item
+
+
+def service_episode(last, op, states, previous, base, cfg, *, fast=None):
+    """Corroborate consecutive slow Tree calls independently of window length.
+
+    A delayed completion can move a descendant's next enqueue. Charge the
+    entire overlap before looking for service delay. The first observation
+    must have compact absolute admission. Following calls also have to pass
+    the rank-local arrival test and agree on the owner of excess edge wait.
+    """
+    if not previous or base <= 0 or states.keys() != previous.keys():
+        return None
+    bound = base * 1e6
+    try:
+        starts = [x['start_mono_ns'] for x in states.values()]
+        ends = [x['mono_ns'] for x in states.values()]
+        release = max(max(starts), max(t[1] for t in previous.values()))
+        suffix = min(ends) - release
+        # The suffix ends at the first completion. Compare its lower
+        # bound to historical minima, not to the last member's duration.
+        ref = base if fast is None else fast
+        if ref <= 0 or not suffix > ref * 1e6 * (1 + cfg.slow_threshold):
+            return None
+        if any(x.get('tree_wait_probe') is not True or x.get('event') != 'complete'
+               or x.get('op_count') != op or x.get('rank') != r or x.get('world_size') != len(states)
+               or x.get('comm_hash') != states[0].get('comm_hash')
+               or x.get('_terminal_conflict') or x.get('_phase_capacity_lost')
+               or x['duration_ns'] != x['mono_ns'] - x['start_mono_ns']
+               or not x['channels'] or len(x['channels']) != x['n_channels']
+               or any(c['send_count']+c['recv_count'] <= 0 for c in x['channels'])
+               for r, x in states.items()):
+            return None
+        gaps = [max(0, x['start_mono_ns'] - previous[r][1]) for r, x in states.items()]
+        # An early local finish can make a long local idle span entirely
+        # overlap another participant's prior work. Only its uncovered
+        # part is relevant to an ongoing, independently proven stall.
+        release_spread = release - max(min(starts), max(t[1] for t in previous.values()))
+        if max(gaps) - min(gaps) > bound and (not last or last[0] != op - 1 or release_spread > bound):
+            return None
+        owner, gap = preferred_rank(states, cfg.tree_wait_gap)
+        if owner is None or gap <= 0:
+            return None
+    except (TypeError, KeyError, ValueError, IndexError, AttributeError):
+        return None
+    if last and last[0] == op-1 and last[1] == owner:
+        return op, owner, last[2]+1, min(gap,last[3]), min(suffix,last[4])
+    if max(starts) - min(starts) <= bound:
+        return op, owner, 1, gap, suffix
+
+
+def _unaffected_upward(states, late):
+    """Independent reduction paths only. Never use a broadcast edge here."""
+    directional_scores(states)  # validates every peer and the complete tree
+    channels = {r: {c['id']: c for c in e['channels']} for r, e in states.items()}
+    if not channels[0]:
+        return
+    values, layouts = {}, {}
+    for cid in sorted(channels[0]):
+        parent = {r: v[cid]['tree_parent'] for r, v in channels.items()}
+        masked = set(late)
+        for node in late:
+            while parent[node] >= 0:
+                node = parent[node]
+                masked.add(node)
+        cells, children = {}, defaultdict(list)
+        for rank, p in parent.items():
+            if p >= 0:
+                children[p].append(rank)
+            c = channels[rank][cid]
+            layouts[cid, rank] = (p, c['send_count'], c['recv_count'])
+            for peer in c['tree_wait_peers']:
+                cells[rank,peer['rank']] = (peer['data_spins'],peer['credit_spins'])
+        # Each competing rank has to be testable on every channel. The
+        # parent observes the child's send. Remove reverse credit pressure
+        # and the largest incoming wait the child could be forwarding.
+        def pressure(r):
+            p = parent[r]
+            return max(0, cells[p,r][0] - cells[r,p][1])
+        row = {}
+        for rank, p in parent.items():
+            if rank in masked or p < 0 or p in late:
+                continue
+            row[rank] = max(0, pressure(rank) - max((pressure(c) for c in children[rank]), default=0))
+        if len(row) < 2:
+            return
+        values[cid] = row
+    return layouts, values
+
+
+def _progress_delay(event, *, reference=False):
+    start = event['start_mono_ns']
+    first = event.get('first_progress_observed_mono_ns')
+    if first is None and reference:
+        # End of a completed reference is a conservative upper bound.
+        first = event['mono_ns']
+    if type(first) is not int or not start < first <= event['mono_ns']:
+        raise ValueError('missing or invalid progress observation')
+    return first - start
+
+
+def branch_owner(states, late, previous, base, refs, cfg, *, unresolved=None):
+    """Is a different, fully admitted subtree independently blocked?"""
+    if len(refs) < 3 or base <= 0 or not previous or set(states) != set(previous):
+        return
+    try:
+        others = [r for r in states if r not in late]
+        t = [states[r]['start_mono_ns'] for r in others]
+        if not t or not late:
+            return
+        late_start = min(states[r]['start_mono_ns'] for r in late)
+        layout, now = _unaffected_upward(states, late)
+        history = []
+        for group in refs:
+            old, samples = _unaffected_upward(group, late)
+            if old != layout:
+                return
+            history.append(samples)
+        # Exclude time before the comparison cohort was admitted.
+        # Polling can censor first progress in short references. Bound it
+        # by completion, and floor each reference by first service so
+        # fully overlapped samples do not collapse the time scale to zero.
+        ready = max(max(t), max(previous[r][1] for r in others))
+        if ready >= late_start:
+            return
+
+        def progress_outlier(r, cid, *, reviewing=False):
+            x = states[r]
+            first = x['start_mono_ns'] + _progress_delay(x)
+            if first >= late_start:
+                return False
+            typical, absolute = [], []
+            for group in refs:
+                local = _progress_delay(group[r], reference=True)
+                absolute.append(local)
+                onset = group[r]['start_mono_ns'] + local
+                excess = onset - max(group[q]['start_mono_ns'] for q in others)
+                service = min(g["mono_ns"] for g in group.values()) - max(g["start_mono_ns"] for g in group.values())
+                if service <= 0:
+                    raise ValueError("reference has no common service interval")
+                typical.append(max(excess, service))
+            # A parent's delayed first progress may be inherited from
+            # its children. Charge every child up to its own first
+            # observed progress before testing a local residual. Absence
+            # of a stamp cannot certify that a child had already supplied.
+            local_ready = ready
+            for (channel, child), (parent, _, _) in layout.items():
+                if channel == cid and parent == r:
+                    e = states[child]
+                    local_ready = max(local_ready, e['start_mono_ns'] + _progress_delay(e))
+            if first - local_ready <= max(absolute):
+                # A progress observation within the accepted local envelope
+                # rules out using this edge as evidence of extra service.
+                if reviewing and unresolved is not None and agreed is None:
+                    unresolved.discard(r)
+                return False
+            return first - local_ready > factor * median(typical)
+
+        factor = 1 + cfg.slow_threshold
+        agreed = None
+        for cid, scores in now.items():
+            peak, runner = sorted(scores.values(), reverse=True)[:2]
+            owner = max(scores, key=scores.get)
+            # Compare like edges and like ranks. Noise on a different
+            # path cannot calibrate this edge. A waiting parent alone
+            # cannot exclude an ordinary skew in the child's admission.
+            def pressure_outlier(r):
+                prior = [x[cid][r] for x in history]
+                return scores[r] > max(max(prior), factor * median(prior))
+            if (peak <= 0 or not pressure_outlier(owner)
+                    or runner >= peak or (peak - runner)/peak < cfg.tree_wait_gap
+                    or (agreed is not None and owner != agreed)):
+                return
+            # Require both independently excessive directional pressure
+            # and delayed progress before the late branch enters. A
+            # progress timestamp is a polling observation, never proof alone.
+            # A strong but uncorroborated branch is not a healthy
+            # branch. Keep it separate from the independently witnessed
+            # admission and do not carry its vote across this operation.
+            if unresolved is not None:
+                unresolved.add(owner)
+            if not progress_outlier(owner, cid, reviewing=True):
+                return
+            if any(pressure_outlier(other) and progress_outlier(other, cid)
+                   for other, value in scores.items() if other != owner and value * factor >= peak):
+                return
+            agreed = owner
+        return agreed
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return

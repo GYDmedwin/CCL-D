@@ -111,6 +111,13 @@ class SnapshotTemplate:
         if not window:
             raise ValueError('invalid channel snapshot dimensions')
         event = self.prototype.copy()
+        # A cached layout never authorizes the next operation's input proof.
+        # An identical wire footer may have been replayed with a different key.
+        if '_stream_span' in event and (event['op_count'] != op or
+                event['start_mono_ns'] != start or event['mono_ns'] != stamp):
+            event.pop('_stream_span')
+            event.pop('_stream_prefix', None)
+            event.pop('_source_at_record', None)
         if 'first_progress_observed_mono_ns' in event:
             if not start <= first < stamp:
                 raise ValueError('first progress is outside the observed operation')
@@ -247,6 +254,9 @@ class WaitDecoder:
         # type, rank, world, operation signature, mode, layout and reason.
         # The first sample, every fence and every native P2P record goes
         # through the general decoder, including its extra field checks.
+        if ((e.type == 4 and raw[248:256] in (b'hipWv1\0\0', b'hipPv1\0\0', b'hipWv2R\0', b'hipWv2B\0')) or
+                (e.type == 2 and raw[232:240] == b'hipInV1\0')):
+            return decode_event(e, raw)
         header = raw[:24], raw[48:64], raw[72:80], raw[88:Event.channels.offset]
         previous = self._headers.get(e.type)
         if previous is None or previous[0] != header:

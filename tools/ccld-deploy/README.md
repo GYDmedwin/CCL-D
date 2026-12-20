@@ -4,7 +4,11 @@
 
 本目录对应海光 DTK 26.10 上的 RCCL 2.27.7 原生移植。请将同版源码、库与启动器成套使用。需要带 sqlite3 的 Python 3.10 或更新版本。
 
-[部署手册](DEPLOYMENT.md) · [验证范围](VALIDATION.md)
+[部署手册](DEPLOYMENT.md) · [PDF 含在线接入附录](CCL-D-RCCL-Deployment.pdf) · [验证范围](VALIDATION.md)
+
+### 何时需要重新编译
+
+现有启动器仍然每台节点运行一次。需要额外区分主机晚到、前序同步和设备排队时，请按[在线输入证据接入](NATIVE_INPUT.md)构建带 `CCLD_HOST_INPUT` 的 RCCL，使用同一提交的 Agent 和分析器。已有旧库或离线记录不能补出这类输入证据。Tree 分支等待采集通过 `NCCL_CCLD_TREE_WAIT_ENABLE=1` 单独开启。
 
 ### 原有 LD_PRELOAD 训练脚本
 

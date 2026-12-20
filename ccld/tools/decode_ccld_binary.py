@@ -222,6 +222,11 @@ def decode_event(e, raw, allow_fragment=False):
             result.update(start_mono_ns=e.startNs, duration_ns=e.nowNs - e.startNs)
     elif e.type == 2:
         result.update(op=text(e.op), count=e.count, bytes=e.bytes, datatype=text(e.datatype))
+        if e.reason == b'hipInV1' and result['op'].lower() == 'allreduce' and not e.nChannels:
+            begin, release, cpu, api, seq, comm, start = struct.unpack_from('<7Q', raw, 240)
+            if (api in (1, 2, 3) and (seq, comm, start) == (e.seq, e.hash, e.nowNs)
+                    and 0 < begin <= release <= start and cpu <= start - release):
+                result['_input_scope'] = (begin, release, cpu, api, start)
     elif e.type in (5, 8) and text(e.reason) == 'frame_pool_v1':
         result['frame_pool'] = dict(capacity=e.reserved, peak_active=e.count,
                                     mapped_frame_bytes=e.frameBytes, mapped_wait_bytes=e.frameChannels,
@@ -240,6 +245,17 @@ def decode_event(e, raw, allow_fragment=False):
             if not e.startNs <= first_progress < e.nowNs:
                 raise ValueError('first progress is outside the observed operation')
             result['first_progress_observed_mono_ns'] = first_progress
+        if (e.type == 4 and e.reason == b'ring_wait_v1' and e.op == b'AllReduce'
+                and e.algorithm.lower()==b'ring' and raw[248:256] in (b'hipWv1\0\0', b'hipPv1\0\0', b'hipWv2R\0', b'hipWv2B\0')):
+            link, q, h, p, r = struct.unpack_from('<5Q', raw, 256)
+            if (link == (e.seq ^ e.hash ^ e.startNs) and 0 < e.startNs <= h <= r <= e.nowNs
+                    and (not q or e.startNs <= q <= h) and (not p or h <= p <= r)):
+                prefix = raw[251] == ord('P')
+                if not prefix or (not q and h == e.startNs):
+                    result['_stream_span'] = (q,h,p,r)
+                    result['_stream_prefix'] = prefix
+                    if raw[253] == ord('2'):
+                        result['_source_at_record'] = 'ready' if raw[254] == ord('R') else 'pending'
         if result['op'] == 'P2PAllPeers':
             result.update(pattern='p2p_all_peers', duration_scope=text(e.reason))
         if e.type == 4:

@@ -1,3 +1,5 @@
+# CCL-D for RCCL 2.27.7 · DTK 26.10
+
 > 本目录为 CCL-D 的 DTK 26.10 原生移植候选。请先阅读 [CCL-D 构建与接入](CCLD-DTK2610.md) 及[实测范围](tools/ccld-deploy/VALIDATION.md)。下方保留海光原始说明。
 
 > [训练进程亲和性](tools/ccld-deploy/DEPLOYMENT.md#训练进程亲和性)可按需启用。默认保留调度器配置。升级分析器后请重建可选的快照加速模块，并查阅[混合故障的分阶段证据](tools/ccld-deploy/DEPLOYMENT.md#混合故障的分阶段证据)。
@@ -7,6 +9,16 @@
 > [在线分域分析](tools/ccld-deploy/DEPLOYMENT.md#在线多通信域的并行分析)支持在中央主机并行处理多个通信域。[封存库读取](tools/ccld-deploy/DEPLOYMENT.md#共享存储上的封存库读取)说明了本地缓存预算和禁用方式。
 
 > [批量解码快照](tools/ccld-deploy/DEPLOYMENT.md#批量解码快照)是分析主机上的可选加速。混合故障的候选、当次确认和后续追认分开记录，详见同一手册。
+
+### 在线识别主机晚到与设备排队
+
+RCCL 2.27.7 · DTK 26.10 · `rccl-dtk2610`。按[客户部署手册](tools/ccld-deploy/DEPLOYMENT.md)选择在线或滚动离线。也可下载[含接入示例的 PDF](tools/ccld-deploy/CCL-D-RCCL-Deployment.pdf)。
+
+如需区分同一操作的提交前晚到和提交后排队，请按[单库接入说明](tools/ccld-deploy/NATIVE_INPUT.md)启用构建选项 `CCLD_HOST_INPUT`（默认关闭）。训练端只预加载该 RCCL，无需修改 Megatron。训练节点、Agent 与分析器使用同一版本。在线联合判断面向满足条件的跨机 Ring AllReduce。
+
+- `global_confirmed_input_ranks` 表示已验证的输入受阻方。正式定责还要检查就绪后的通信服务。等待证据不足时保留候选。
+- 单机 Tree 另用 `NCCL_CCLD_TREE_WAIT_ENABLE=1` 采集方向等待。保留训练原有算法选择。
+- 分析器可用 `--incident-jsonl` 合并重复的待定 Hang 提示。保留 `analysis.jsonl` 供复核。参见[验证范围与已知限制](tools/ccld-deploy/VALIDATION.md)。
 
 ### 跨机 Ring 的单次慢故障确认
 

@@ -434,12 +434,15 @@ configure_file(src/nccl.h.in ${PROJECT_BINARY_DIR}/include/nccl.h)      # Used b
 # Collect list of all source files
 #==================================================================================================
 # E.g: find src -type f \( -name "*.cc" -o -name "*.h" -o -name "*.hpp" \) | sort
+option(CCLD_HOST_INPUT "Observe host synchronization and consumer-stream readiness in the preloaded RCCL library" OFF)
 option(CCLD_FAULT_INJECTION "Enable isolated CCL-D test faults" OFF)
 set(SRC_FILES
   src/misc/ccld.cc
   src/include/ccld.h
   src/include/ccld_alloc.h
   src/include/ccld_budget.h
+  src/include/ccld_async_input.hpp
+  src/include/ccld_host_input.hpp
   src/include/ccld_cadence.hpp
   src/include/ccld_frame_pool.h
   src/include/ccld_global_rank.h
@@ -1357,6 +1360,9 @@ target_link_libraries(rccl PRIVATE   hip::device)
 target_link_libraries(rccl PRIVATE   dl)
 target_link_libraries(rccl PRIVATE atomic)
 target_include_directories(rccl PRIVATE "${CMAKE_SOURCE_DIR}/src/include/ccld_pp")
+if(CCLD_HOST_INPUT)
+  target_compile_definitions(rccl PRIVATE CCLD_HOST_INPUT CCLD_HIP_EVENT_RECORD_FLAGS)
+endif()
 if(CCLD_FAULT_INJECTION)
   target_compile_definitions(rccl PRIVATE CCLD_FAULT_INJECTION)
 endif()
