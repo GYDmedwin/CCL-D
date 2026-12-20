@@ -9,6 +9,9 @@
 #include <new>
 
 struct CcldStart {
+#ifdef CCLD_HOST_INPUT
+  uint64_t asyncTicket = 0;
+#endif
   uint64_t ns = 0, count = 0, bytes = 0;
   const char* op = nullptr;
   const char* datatype = nullptr;

@@ -337,6 +337,7 @@ def main():
             "--ring-wait-phases",
             "--single-operation-proof",
             "--tree-cross-host-phases",
+            "--incident-jsonl",
             "--decode-workers",
             "--domain-workers",
         )

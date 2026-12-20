@@ -74,6 +74,40 @@ class NodeBuffer:
         self.native_seen = {}
         self.native_completed = {}
         self.native_active = 0
+        self.host_input = Counter()
+        self.stream_input = Counter()
+
+    def observe_stream(self, raw):
+        # Transport counts tags once per completed Ring AllReduce. The
+        # analyzer checks binding, readiness and exposure separately.
+        off = Event.reason.offset
+        if (raw[off:off+13] != b'ring_wait_v1\0' or
+                raw[Event.op.offset:Event.op.offset+10].lower() != b'allreduce\0'):
+            return
+        bucket = self.stream_input
+        bucket['rank_completions'] += 1
+        marker = raw[off+16:off+24]
+        if marker in (b'hipWv1\0\0', b'hipPv1\0\0', b'hipWv2R\0', b'hipWv2B\0'):
+            bucket['paired' if marker[3] == ord('W') else 'prefix'] += 1
+            if marker[5] == ord('2'):
+                bucket['source_ready' if marker[6] == ord('R') else 'source_pending'] += 1
+            if struct.unpack_from('<Q', raw, off+56)[0]:
+                bucket['ready'] += 1
+
+    def observe_input(self, raw):
+        # Count rank entries, not collective calls or successful diagnoses.
+        # The decoder additionally validates the key and the clock bounds.
+        off = Event.op.offset
+        if raw[off:off+10].lower() != b'allreduce\0':
+            return
+        self.host_input['rank_entries'] += 1
+        off = Event.reason.offset
+        if raw[off:off+8] != b'hipInV1\0':
+            return
+        api, = struct.unpack_from('<Q', raw, off+32)
+        if api in (1, 2, 3):
+            self.host_input[('device', 'stream', 'event')[api-1]] += 1
+            self.host_input['tagged'] += 1
 
     def append(self, raw):
         if self.trace is not None:
@@ -305,6 +339,10 @@ async def receive_rank(reader, writer, buffer):
                 if kind == 6:
                     from .decode_ccld_binary import decode_record
                     loss = decode_record(raw)
+                if kind == 2:
+                    buffer.observe_input(raw)
+                elif kind == 4 and (version == 1 or raw[13] == 0):
+                    buffer.observe_stream(raw)
                 buffer.append(raw)
                 if kind == 6:
                     # Text logging must not interrupt the binary stream or turn
@@ -542,6 +580,14 @@ async def serve(path, bind, port, capacity, token, compress=True):
         local.close()
         await local.wait_closed()
         path.unlink(missing_ok=True)
+        if node.host_input:
+            fields = {key: node.host_input[key] for key in
+                      ('rank_entries', 'tagged', 'device', 'stream', 'event')}
+            print('CCLD_HOST_BOUNDARIES', json.dumps(fields), flush=True)
+        if node.stream_input:
+            fields = {key: node.stream_input[key] for key in
+                      ('rank_completions', 'paired', 'prefix', 'ready', 'source_ready', 'source_pending')}
+            print('CCLD_STREAM_BOUNDARIES', json.dumps(fields), flush=True)
 
 
 def main():

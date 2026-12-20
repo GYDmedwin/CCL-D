@@ -273,7 +273,11 @@ class ProgressHistory:
         return out
 
     def matches(self, end):
-        return (not self.invalid and not self.multiple and not end.get('_terminal_conflict')
+        return not self.multiple and self.valid_completion(end)
+
+    def valid_completion(self, end):
+        """Check the full sequence independently of which interval is examined."""
+        return (not self.invalid and not end.get('_terminal_conflict')
                 and end.get('event') == 'complete' and _operation(end) == self.key
                 and self.last <= end['mono_ns'] and entry_time(end) is not None
                 and end['duration_ns'] == end['mono_ns'] - end['start_mono_ns']

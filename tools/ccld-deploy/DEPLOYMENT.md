@@ -1,5 +1,9 @@
 # CCL-D 在线与离线部署手册
-RCCL 版 · Linux / HIP · PyTorch 与 Megatron · 2026.12
+RCCL 2.22.3-1 · DTK 26.04 · `rccl` · 2026-12-20
+
+[配套 PDF](CCL-D-RCCL-Deployment.pdf) · [在线输入证据接入](NATIVE_INPUT.md) · [验证范围](VALIDATION.md)
+
+> 原有命令可继续使用。需要判断提交前晚到与设备排队时，请先按[在线输入证据接入](NATIVE_INPUT.md)构建，再按本文第 4 节配置节点。附录中使用独立构建目录，请保留对应的 `CCLD_LIB` 路径。
 
 ## 01  谁在采集，谁在拉取？
 
@@ -30,7 +34,7 @@ RCCL 版 · Linux / HIP · PyTorch 与 Megatron · 2026.12
 
 同一节点的 Rank 共用本机 Socket 路径。中央分析器只需要每个 Agent 对外公布的 IP 和端口。PyTorch 的 MASTER_ADDR 与 MASTER_PORT 单独用于训练组网。
 
-> 需要边训练边读文件，请先看第 10–11 页。TCP 在线模式见第 3–4 页，普通离线回放见第 5 页，独立 CPU 部署见第 6 页，滚动保留设置见第 9 页。
+> 需要边训练边读文件，请先看第 10–11 节。TCP 在线模式见第 3–4 节，普通离线回放见第 5 节，独立 CPU 部署见第 6 节，滚动保留设置见第 9 节。
 
 ## 02  准备同一版本的库与分析器
 
@@ -76,7 +80,7 @@ python3 -m ccld.analyzer.live --help
 
 ## 03  单机在线，一条命令接入训练
 
-在已分配的训练节点执行。先完成第 2 页的路径设置，再进入原训练工作目录。每个示例都是一次独立运行，任选一种，使用全新的输出目录。
+在已分配的训练节点执行。先完成第 2 节的路径设置，再进入原训练工作目录。每个示例都是一次独立运行，任选一种，使用全新的输出目录。
 
 ### 1   先做一次 8 卡通信自检
 
@@ -106,7 +110,7 @@ python3 "$KIT/ccld_run.py" online --save-bin -- bash train_node.sh
 ### 4   在另一终端查看进度
 
 ```bash
-# 将 CCLD_RUN 设为本次打印的目录，KIT 与第 2 页相同
+# 将 CCLD_RUN 设为本次打印的目录，KIT 与第 2 节相同
 python3 "$KIT/deploy.py" status
 tail -f "$CCLD_RUN/analysis.jsonl"
 ```
@@ -127,7 +131,7 @@ srun --nodes=2 --ntasks=2 --ntasks-per-node=1 --export=ALL \
   bash -c 'exec python3 "$KIT/ccld_run.py" online \
     --nodes 2 --index "$SLURM_NODEID" --save-bin -- bash train_node.sh'
 ```
-应把启动器放到原多机命令中每台机器实际执行的那一层。若原脚本已经负责 srun 调度，在它的 srun 内接入。每卡一个 Slurm 任务的作业请用第 6 页的分角色方式。
+应把启动器放到原多机命令中每台机器实际执行的那一层。若原脚本已经负责 srun 调度，在它的 srun 内接入。每卡一个 Slurm 任务的作业请用第 6 节的分角色方式。
 
 ### 方式 B   在两台训练机分别执行
 
@@ -147,7 +151,7 @@ python3 "$KIT/ccld_run.py" online --nodes 2 --index "$I" \
 
 ### 另选部署位置   独立分析主机也能自动发现端口
 
-若分析主机也能访问同一共享目录，设置一个全新的 CCLD_RUN。在不同终端分别执行下面的命令，双机的节点编号分别为 0 和 1。收尾顺序见第 6 页。
+若分析主机也能访问同一共享目录，设置一个全新的 CCLD_RUN。在不同终端分别执行下面的命令，双机的节点编号分别为 0 和 1。收尾顺序见第 6 节。
 ```bash
 python3 "$KIT/deploy.py" init online 2
 python3 "$KIT/deploy.py" agent "$I" "$IP"
@@ -199,7 +203,7 @@ python3 -B -c 'from ccld.tools.decode_async_wait import _scan; assert _scan; pri
 
 ## 05  离线训练，滚动保留最近的通信
 
-随附启动器默认只留最近 4096 次通信，每节点为滚动存储预留 256 MiB。默认每节点只启动一个记录进程。若需训练时自动分析滚动文件，加 --watch，见第 10–11 页。手工预加载时可按本节配置自动滚动。
+随附启动器默认只留最近 4096 次通信，每节点为滚动存储预留 256 MiB。默认每节点只启动一个记录进程。若需训练时自动分析滚动文件，加 --watch，见第 10–11 节。手工预加载时可按本节配置自动滚动。
 
 ### 保留现有 LD_PRELOAD 训练命令
 
@@ -239,7 +243,7 @@ export CCLD_OFFLINE_KEEP_SECONDS=0
 export CCLD_OFFLINE_MAX_MIB=256
 python3 "$KIT/ccld_run.py" offline -- bash train_node.sh
 ```
-双机使用第 4 页的节点参数，将 online 换成 offline 并移除 --save-bin 和 --bind。所有节点配置相同。若仅按时间保留，设置 KEEP_OPS 为 0、KEEP_SECONDS 为正数。实际变量需带完整前缀。
+双机使用第 4 节的节点参数，将 online 换成 offline 并移除 --save-bin 和 --bind。所有节点配置相同。若仅按时间保留，设置 KEEP_OPS 为 0、KEEP_SECONDS 为正数。实际变量需带完整前缀。
 
 | 控制范围 | 规则 |
 | --- | --- |
@@ -283,7 +287,7 @@ python3 "$KIT/deploy.py" replay
 
 ## 06  分角色部署，独立 CPU 主机分析
 
-需要把分析器放到独立主机，或没有共享目录时，可直接使用仓库命令。以下与自动启动二选一。各端先按第 2 页设置环境。示例为两台训练节点与一台分析主机。
+需要把分析器放到独立主机，或没有共享目录时，可直接使用仓库命令。以下与自动启动二选一。各端先按第 2 节设置环境。示例为两台训练节点与一台分析主机。
 
 ### 1   每台训练节点启动一个 Agent
 
@@ -336,7 +340,7 @@ tail -n 1 "$CCLD_RUN/analysis.jsonl"
 grep -E 'CCLD_SOURCE_DROP|CCLD_STREAM_LOST' "$CCLD_RUN"/agent-*.log
 ```
 自动模式应看到所有 training_exit_codes 为 0 且 basic_checks_ok 为 true。在线末行需核对 summary 中的 nodes 和训练节点数。events 应有 comm_init 和 complete，incomplete_communicators 与 communicators_with_gaps 均应为 0。再核对预期 Rank 是否齐全。
-全量离线只检查各节点有非空文件。滚动离线请再检查第 9 页的范围和缺口。不要只凭训练返回码或文件大小判断诊断是否完整。
+全量离线只检查各节点有非空文件。滚动离线请再检查第 9 节的范围和缺口。不要只凭训练返回码或文件大小判断诊断是否完整。
 
 ### 2   一份完整结果，三种阅读方式
 
@@ -366,6 +370,19 @@ brief 去掉中间判定，保留未决结果与覆盖缺口。groups 按通信�
 - S3 需分别核实 `global_compute_roots` 和 `global_communication_roots`。计算侧表示有额外入场延迟，不能直接推断硬件或算子故障。`confirmed_at_op` 表示在哪一次操作获得足够证据，根因仍对应原 `op_count`。`corroborates_op` 指向得到后续支持的早先操作，后续观察自身仍可能未定。若 `evidence_scope=ordered_subset`，候选仅供排查。另列的 `local_entry_outliers` 是同机观察到的额外入场间隔，不能据此认定它们在全组最迟入场。
 - 单看训练退出码不能确认诊断完整。四机任务需检查四份 `rolling/node-*/status.json`。常驻模式下应核对 `finished.json` 的 `basic_checks_ok`、`watch.state=finished`、`watch.coverage_ok` 和各节点 `watch_head` 与 `watch.cursor`。若有未读淘汰、缺口或采集器退出，先保留现场并核查受影响的通信组。已确认读过的旧记录可能按预算回收，常驻结果和事后可回放范围因此可能不同。
 - `rank_exit` 需要进程退出证据。仅有数据中断时，先查采集器状态和同机其他 Rank 的后续等待记录。进程异常终止的作业可以同时出现局部退出定位和作业覆盖不完整。
+
+### 5   区分已确认的输入、通信根因与暂定提示
+
+按作业、`comm_hash` 和 `op_count` 对齐同一操作。先核对 `rank_mapping_status=verified`，再读全局 Rank。下列字段可帮助分清结论范围。
+
+| 证据 | 可以据此判断 |
+| --- | --- |
+| `global_confirmed_input_ranks` | 在输入阶段有独立证据的成员。通信服务仍未确认时，整次操作可以没有正式根因。 |
+| `global_late_entry_ranks` 与 `global_communication_candidates` | Tree 里可能既有晚到者，又有其他分支的通信候选。保留两个集合等待核查。 |
+| `global_roots` 及正式类型 | 核实暂定标记、恢复记录与最终确认，再统计故障。输入证据和流观察不另外计票。 |
+| `state=pending` | 可选运维视图里首次出现的未定停滞。后续可能恢复。请勿据此隔离节点。 |
+
+在 `online` 的命令分隔符 `--` 前增加 `--analyzer-arg=--incident-jsonl="$CCLD_RUN/incidents.jsonl"`，可另存合并重复待定提示的运维视图。文件须尚不存在。主文件 `analysis.jsonl` 保留原始决定。两份文件的磁盘空间均单独管理。
 
 ## 08  运行参数、排查与回退
 
@@ -414,7 +431,7 @@ unset CCLD_OFFLINE_KEEP_OPS
 export CCLD_OFFLINE_KEEP_SECONDS=600
 export CCLD_OFFLINE_MAX_MIB=512
 ```
-按第 5 页启动一次新的短任务并回放。用 retention.json 的 operations 除以 rank0_span_s 估算每秒通信次数。实测某组每步 21 次通信，640 次仅覆盖约 0.76 秒。若要保留 10 分钟，应优先用时间限制，在代表性负载下复核空间是否足够。
+按第 5 节启动一次新的短任务并回放。用 retention.json 的 operations 除以 rank0_span_s 估算每秒通信次数。实测某组每步 21 次通信，640 次仅覆盖约 0.76 秒。若要保留 10 分钟，应优先用时间限制，在代表性负载下复核空间是否足够。
 
 ### 2   核对窗口是否真的覆盖了目标
 
@@ -447,7 +464,7 @@ python3 "$KIT/rolling.py" export "$CCLD_RUN/export-01" > "$CCLD_RUN/export-01.js
 ### 1   单机直接启动
 
 ```bash
-# 先按第 2 页设置 KIT、CCLD_HOME、CCLD_LIB 和 PYTHONPATH
+# 先按第 2 节设置 KIT、CCLD_HOME、CCLD_LIB 和 PYTHONPATH
 export CCLD_RUN="$PWD/ccld-watch-$(date +%Y%m%d-%H%M%S)-$$"
 unset CCLD_OFFLINE_KEEP_OPS
 export CCLD_OFFLINE_KEEP_SECONDS=600
@@ -465,7 +482,7 @@ srun --nodes=2 --ntasks=2 --ntasks-per-node=1 --export=ALL \
   bash -c 'exec python3 "$KIT/ccld_run.py" offline --watch \
     --nodes 2 --index "$SLURM_NODEID" -- bash train_node.sh'
 ```
-多机要求共享目录支持跨节点 SQLite 文件锁、独占锁、缓存一致性和原子重命名。若只有节点本地盘，或文件锁未经确认，请使用第 4 页的 TCP 在线模式。切勿关闭数据库锁。
+多机要求共享目录支持跨节点 SQLite 文件锁、独占锁、缓存一致性和原子重命名。若只有节点本地盘，或文件锁未经确认，请使用第 4 节的 TCP 在线模式。切勿关闭数据库锁。
 
 ### 3   查看结果
 
@@ -781,6 +798,8 @@ print("CCL-D worker placement", placement, flush=True)
 
 ## 单次慢故障的独立确认
 
+以下是已有通信记录的复核选项，在线和具备校时记录的滚动模式都可使用。还需区分主机与设备的等待来源时，请另按[在线接入步骤](NATIVE_INPUT.md)构建并重新采集。
+
 在多个节点使用同一版采集库和分析器，并保留 Ring 方向等待采集。此功能可选，默认关闭。它适用于跨机、超过两个成员的完整 Ring AllReduce，要求每台参与主机至少有两个成员。其他操作沿用原有诊断。此功能不修改设备代码、采集频率或数据格式。
 
 ### 开启方式
@@ -804,8 +823,14 @@ python3 "$CCLD_HOME/tools/ccld-deploy/deploy.py" replay -- \
 
 ### 如何读结果
 
-- 单次确认会标记 `method=ring_single_operation` 和 `confirmation_basis=independent_observations`。完整 JSON 中 `detections=1`，`supporting_ops` 只列当前操作，`anchor_ops` 是用于比较的历史操作。没有把多个通道算作多次异常。需要严格执行多次确认策略的作业请保持默认关闭。
+- 仅依靠同次通信证据形成的单次确认会标记 `method=ring_single_operation` 和 `confirmation_basis=independent_observations`。完整 JSON 中 `detections=1`，`supporting_ops` 只列当前操作，`anchor_ops` 是用于比较的历史操作。没有把多个通道算作多次异常。需要严格执行多次确认策略的作业请保持默认关闭。
 - 在动态基线准备好后，还要求紧邻的三次可比操作具有相同的通道拓扑和收发工作量。当前操作的最长耗时必须超过这三次最长耗时的中位数乘以配置的慢倍数，并低于 Hang 边界。默认慢倍数仍为 4。缺失、冲突、排队或校时不确定性无法排除时，可能只保留候选。
 - S1 表示有直接下游在供给方入场前等待数据，且入场后的服务时间在健康范围内。若同机成员在两轮之间都有一段未被观测的空档，其中可能发生了外部同步，单次晚到证据不足以确认计算侧根因。
 - S2 要求入场和前序排队的时间上界可控。扣除共同等待后，前驱等待额度、后继等待数据的增量都指向同一成员，且与历史和其他成员的压力有明确区分。只有共同变慢、单侧等待或全程累计值高均不足以定责。S3 还需在同次操作内证明另一个成员的直接晚到依赖。
 - `global_compute_roots` 表示该通信边界的晚到者，`global_communication_roots` 表示通信受阻的位置。读取全局编号前核对 `rank_mapping_status=verified`。这些证据不能单独判定具体的上游框架操作、物理链路或硬件故障。请分别统计正式根因、候选和待定记录。后续连续确认时按通信域和操作编号去重。
+
+### 主机输入与设备排队的联合裁决
+
+同一次 Ring AllReduce 中，晚到和设备队列可以同时存在。分析器只在同次操作、相同供给者、直接下游确实等待并且其他成员就绪时间有界时，才从通信服务阶段扣除已证明的队列等待。不会把同一段等待再次从入场时差扣除。`method=ring_input_phases` 说明主机侧证据，`method=consumer_stream_interval` 记录流状态。忙轮询也会消耗 CPU 时间，单条记录无法识别具体算子。
+
+单机 Tree 要在训练开始前设置 `export NCCL_CCLD_TREE_WAIT_ENABLE=1`。只在剔除晚到路径后有独立方向等待和进展证据的分支上判断附加通信故障。证据冲突时保留输入和通信候选。不要为了抓取证据强制指定算法。详见[接入说明与回退](NATIVE_INPUT.md)。

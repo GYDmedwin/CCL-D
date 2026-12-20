@@ -76,6 +76,8 @@ class CcldWakeGate {
 #include <vector>
 #include <strings.h>
 #include <unistd.h>
+#include "ccld_host_input.hpp"
+#include "ccld_async_input.hpp"
 
 namespace {
 
@@ -212,6 +214,9 @@ struct CcldState : public CcldCacheAligned {
     uint64_t firstDataWaitNs;  // host observation, not device start time
   };
   struct Slot {
+#ifdef CCLD_HOST_INPUT
+    ccld_async::Trace streamTrace;
+#endif
     std::atomic<int> phase{0};
     std::atomic<bool> done{false};
     std::atomic<bool> eventRecorded{false}, markerArmed{false};
@@ -325,7 +330,7 @@ struct CcldState : public CcldCacheAligned {
   bool clockedProbe = false;
   CcldWakeGate wakeGate;
   std::unique_ptr<CcldQueue<CcldLogEvent>> logQueue;
-  std::unique_ptr<CcldQueue<CcldEnteredSlim>> enteredQueue;
+  std::unique_ptr<CcldQueue<CcldQueuedEntry>> enteredQueue;
   size_t queueSlots = 0;
   FILE* output = nullptr;
   uint64_t commHash = 0;
@@ -334,6 +339,10 @@ struct CcldState : public CcldCacheAligned {
   ccld19::Cadence cadence;
   uint64_t dumpNs = 1000000000ull, treeDumpNs = 1000000000ull;
   int rank = 0, nranks = 0, device = -1;
+#ifdef CCLD_HOST_INPUT
+  bool observeInput = false;
+  std::shared_ptr<ccld_async::Pool> asyncInput;
+#endif
   bool useEvent = true;
   char host[64] = {};
 #ifdef CCLD_FAULT_INJECTION
@@ -593,14 +602,23 @@ static void ccldWrite(CcldState* state, const CcldLogEvent& event) {
   ccldWrite(state, &event, 1);
 }
 
-static void ccldWriteEntered(CcldState* state, const CcldEnteredSlim& slim) {
+static void ccldWriteEntered(CcldState* state, const CcldQueuedEntry& slim) {
   if (state->enteredQueue->push(slim)) return;
   state->lastDroppedSeq.store(slim.seq, std::memory_order_relaxed);
   state->logDrops.fetch_add(1, std::memory_order_release);
 }
 
-static void ccldExpandEntered(CcldState* state, const CcldEnteredSlim& slim, CcldLogEvent& event) {
+static void ccldExpandEntered(CcldState* state, const CcldQueuedEntry& slim, CcldLogEvent& event) {
   ccldInitRecord(event, state, CcldLogEntered, slim.seq, slim.nowNs);
+#ifdef CCLD_HOST_INPUT
+  const auto& m = slim.input;
+  if (m.kind && m.release <= slim.nowNs && m.cpu <= slim.nowNs - m.release) {
+    const uint64_t words[] = {m.begin,m.release,m.cpu,m.kind,slim.seq,state->commHash,slim.nowNs};
+    static_assert(sizeof(words)+8 == sizeof(event.reason), "input witness field");
+    memcpy(event.reason,"hipInV1",8);
+    memcpy(event.reason+8,words,sizeof(words));
+  }
+#endif
   event.count = slim.count;
   event.bytes = slim.bytes;
   ccldLogReduction(event, slim.reduction);
@@ -623,9 +641,9 @@ static size_t ccldReadBatch(CcldState* state, CcldLogEvent* batch, size_t capaci
   }
   while (count < capacity) {
     const CcldLogEvent* event = state->logQueue->peek();
-    const CcldEnteredSlim* entered = state->enteredQueue->peek();
+    const CcldQueuedEntry* entered = state->enteredQueue->peek();
     if (entered && (!event || entered->seq <= event->seq)) {
-      CcldEnteredSlim slim{};
+      CcldQueuedEntry slim{};
       if (state->enteredQueue->pop(slim)) ccldExpandEntered(state, slim, batch[count++]);
     } else {
       size_t ready = state->logQueue->popBatch(batch + count, capacity - count);
@@ -748,6 +766,9 @@ static size_t ccldEmitPart(CcldState* state, CcldState::Slot& slot, CcldLogType 
     wait->reserved = parts > 1 ? event.reserved : type;
     wait->nChannels = event.nChannels;
     ccldWireText(event.reason, tree ? "tree_wait_v1" : "ring_wait_v1");
+#ifdef CCLD_HOST_INPUT
+    if (ring && type==CcldLogComplete) slot.streamTrace.emit(event);
+#endif
   }
   for (unsigned i = 0; i < event.nChannels; ++i) {
     const unsigned channel = slot.channelLo + offset + i;
@@ -879,12 +900,21 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
         slot.eventFailed.store(true, std::memory_order_relaxed);
         ccldDropped(state, slot.seq, "completion_event_worker_device_setup_failed");
       } else {
+#ifdef CCLD_HOST_INPUT
+        if (slot.streamTrace.id) slot.streamTrace.sample(state->asyncInput.get());
+#endif
         const hipError_t query = hipEventQuery(slot.completionEvent);
         if (query == hipErrorDeinitialized) {
           state->probeRuntimeUnloaded = true;
           return;
         }
         complete = query == hipSuccess;
+#ifdef CCLD_HOST_INPUT
+        // A marker may have passed between the first poll and completion.
+        // Recheck once only, never derive a ready time from completion.
+        if (complete && slot.streamTrace.id && !slot.streamTrace.ready)
+          slot.streamTrace.sample(state->asyncInput.get());
+#endif
         if (!complete && query != hipErrorNotReady) {
           slot.eventFailed.store(true, std::memory_order_relaxed);
           ccldDropped(state, slot.seq, "completion_event_query_failed");
@@ -1518,7 +1548,7 @@ void ccldInit(struct ncclComm* comm) {
   const bool withPp=ccldEnvNumber("NCCL_CCLD_P2P_ENABLE",0,0,1)!=0;
   const uint64_t baseBytes=sizeof(CcldState)+CcldPendingTable<>::storageBytes(pending)+
       sizeof(CcldQueue<CcldLogEvent>)+CcldQueue<CcldLogEvent>::storageBytes(q)+
-      sizeof(CcldQueue<CcldEnteredSlim>)+CcldQueue<CcldEnteredSlim>::storageBytes(q)+
+      sizeof(CcldQueue<CcldQueuedEntry>)+CcldQueue<CcldQueuedEntry>::storageBytes(q)+
       MAXCHANNELS*sizeof(ncclTree)+(withPp ? sizeof(CcldPpJournal)+uint64_t(comm->nRanks)*sizeof(std::array<uint64_t,2>) : 0);
   auto& bank=ccldProcessBudget();
   CcldBudgetCharge reservation;
@@ -1666,7 +1696,7 @@ void ccldInit(struct ncclComm* comm) {
 
   state->queueSlots = q;
   state->logQueue.reset(new (std::nothrow) CcldQueue<CcldLogEvent>(state->queueSlots));
-  state->enteredQueue.reset(new (std::nothrow) CcldQueue<CcldEnteredSlim>(state->queueSlots));
+  state->enteredQueue.reset(new (std::nothrow) CcldQueue<CcldQueuedEntry>(state->queueSlots));
   if (!state->logQueue || !state->logQueue->valid() || !state->logQueue->lockFree() ||
       !state->enteredQueue || !state->enteredQueue->valid() || !state->enteredQueue->lockFree()) {
     WARN("CCL-D binary queue is unavailable");
@@ -1714,13 +1744,35 @@ void ccldInit(struct ncclComm* comm) {
     delete state;
     return;
   }
+#ifdef CCLD_HOST_INPUT
+  state->observeInput = state->ringWaitEnabled && state->output == nullptr &&
+      nodeSocket && *nodeSocket;
+  if (state->observeInput) {
+    state->asyncInput.reset(new (std::nothrow) ccld_async::Pool);
+    if (state->asyncInput && !state->asyncInput->init(ccldProcessBudget(),state->maxFrames))
+      state->asyncInput.reset();
+    ccld_input::enable();
+  }
+#endif
   comm->ccldState = state;
 }
 
 void ccldFree(struct ncclComm* comm) {
   CcldState* state = ccldState(comm);
   if (state == nullptr) return;
+#ifdef CCLD_HOST_INPUT
+  if (state->observeInput) ccld_input::disable();
+#endif
   ccldProcessWorkers().detach(state);
+#ifdef CCLD_HOST_INPUT
+  if (auto* a=state->asyncInput.get()) {
+    INFO(NCCL_INIT, "CCL-D async comm=%016" PRIx64 " rank=%d cells=%u issued=%" PRIu64
+         " superseded=%" PRIu64 " failed=%" PRIu64 " linked=%" PRIu64
+         " invalidated=%" PRIu64 " unobserved=%" PRIu64 " direct=%" PRIu64 " defaultStream=%" PRIu64,
+         state->commHash,state->rank,a->capacity,a->issued.load(),a->superseded.load(),
+         a->failed.load(),a->linked.load(),a->invalidated.load(),a->unobserved.load(),a->direct.load(),a->defaultStream.load());
+  }
+#endif
   auto& budget=ccldProcessBudget();
   if (budget.maximum!=UINT64_MAX)
     INFO(NCCL_INIT,"CCL-D budget comm=%016" PRIx64 " rank=%d cap=%" PRIu64 " charged=%" PRIu64 " peak=%" PRIu64 " denials=%" PRIu64,
@@ -1766,6 +1818,10 @@ extern "C" __attribute__((weak, visibility("default"))) void
 ccldPassiveEnter(uint64_t, uint64_t, int, int, uintptr_t, int);
 uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info) {
   CcldState* state = ccldState(comm);
+#ifdef CCLD_HOST_INPUT
+  const auto observed = ccld_input::consume(state && state->observeInput && info &&
+                                            info->coll==ncclFuncAllReduce && !ccldPassiveEnter);
+#endif
   if (state == nullptr || info == nullptr) return 0;
   bool valid = false;
   const uint64_t seq = state->sequence.next(&valid);
@@ -1780,14 +1836,23 @@ uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info) {
   if ((info->coll == ncclFuncAllReduce || info->coll == ncclFuncReduceScatter ||
        info->coll == ncclFuncReduce) && info->op >= ncclSum && info->op < ncclNumOps)
     start.builtinReduction = static_cast<uint32_t>(info->op) + 1;
+#ifdef CCLD_HOST_INPUT
+  start.asyncTicket = ccld_async::take(state->asyncInput,info->stream,
+      state->observeInput && info->coll==ncclFuncAllReduce && !ccldPassiveEnter);
+#endif
   if (!state->pending.publish(seq, start)) {
     if (ccldPassiveEnter) ccldPassiveEnter(comm->commHash, seq, comm->rank, comm->cudaDev, reinterpret_cast<uintptr_t>(info->stream), 0);
     ccldDropped(state, seq, "pending_ring_full_or_counter_wrap");
     return seq;
   }
   if (ccldPassiveEnter) ccldPassiveEnter(comm->commHash, seq, comm->rank, comm->cudaDev, reinterpret_cast<uintptr_t>(info->stream), 1);
-  ccldWriteEntered(state, CcldEnteredSlim{seq, start.ns, start.count, start.bytes,
-      static_cast<uint32_t>(info->coll), static_cast<uint32_t>(info->datatype), start.builtinReduction, start.root});
+  const CcldEnteredSlim entry{seq, start.ns, start.count, start.bytes,
+      static_cast<uint32_t>(info->coll), static_cast<uint32_t>(info->datatype), start.builtinReduction, start.root};
+#ifdef CCLD_HOST_INPUT
+  ccldWriteEntered(state, CcldQueuedEntry(entry, observed));
+#else
+  ccldWriteEntered(state, entry);
+#endif
   return seq;
 }
 
@@ -1976,6 +2041,11 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   }
   slot.seq = plan->ccldSeq;
   slot.startNs = start.ns;
+#ifdef CCLD_HOST_INPUT
+  slot.streamTrace = {};
+  if (ringCollective && plan->ccldFunc==ncclFuncAllReduce)
+    slot.streamTrace.id=start.asyncTicket;
+#endif
   slot.treeWait = state->treeTopology && treeAllReduce && plan->ccldProtocol == NCCL_PROTO_SIMPLE ?
       reinterpret_cast<const CcldTreeWaitChannel*>(waits) : nullptr;
   slot.activeGroups = ringCollective ? 1 : state->frameGroups;

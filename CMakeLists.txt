@@ -33,6 +33,7 @@ option(ROCTX                                   "Enable ROCTX"                   
 option(PROFILE                                 "Enable profiling"                              OFF)
 option(TIMETRACE                               "Enable time-trace during compilation"          OFF)
 option(TRACE                                   "Enable additional tracing"                     OFF)
+option(CCLD_HOST_INPUT "Observe host synchronization and consumer-stream readiness in the preloaded RCCL library" OFF)
 option(CCLD_FAULT_INJECTION                    "Enable isolated CCL-D H3/S2 fault simulation"  OFF)
 option(SUPPORT_XHCL_TOPO                       "Support Detect Hyswitch"                       ON)
 option(SUPPORT_PCIE_CHANNEL                    "Support PCIE CHANNEL"                          ON)
@@ -468,6 +469,8 @@ set(SRC_FILES
   src/include/ccld.h
   src/include/ccld_alloc.h
   src/include/ccld_budget.h
+  src/include/ccld_async_input.hpp
+  src/include/ccld_host_input.hpp
   src/include/ccld_cadence.hpp
   src/include/ccld_witness.hpp
   src/include/ccld_frame_pool.h
@@ -664,7 +667,7 @@ foreach(SRC_FILE ${SRC_FILES})
     string(REPLACE "\.cu" "\.cu.cpp" HIP_FILE ${HIP_FILE})
     list(APPEND HIP_SOURCES ${HIP_FILE})
 
-    if(SRC_FILE STREQUAL "src/misc/ccld.cc" OR SRC_FILE STREQUAL "src/enqueue.cc" OR SRC_FILE STREQUAL "src/include/ccld_retention.h")
+    if(SRC_FILE STREQUAL "src/include/ccld_async_input.hpp" OR SRC_FILE STREQUAL "src/include/ccld_host_input.hpp" OR SRC_FILE STREQUAL "src/misc/ccld.cc" OR SRC_FILE STREQUAL "src/enqueue.cc" OR SRC_FILE STREQUAL "src/include/ccld_retention.h")
       # Both canonical host sources already use HIP. Keep their bytes intact.
       add_custom_command(OUTPUT "${HIP_FILE}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${HIP_FILE_DIR}"
@@ -790,6 +793,9 @@ else()
 endif()
 if(TRACE)
   target_compile_definitions(rccl PRIVATE ENABLE_TRACE)
+endif()
+if(CCLD_HOST_INPUT)
+  target_compile_definitions(rccl PRIVATE CCLD_HOST_INPUT)
 endif()
 if(CCLD_FAULT_INJECTION)
   target_compile_definitions(rccl PRIVATE CCLD_FAULT_INJECTION)

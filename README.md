@@ -11,6 +11,16 @@ CPU analyzer pulls those records over the job network.
 
 [Paper](https://doi.org/10.1145/3774934.3786429) · [NCCL version](https://github.com/GYDmedwin/CCL-D/tree/main) · [Validation results](RESULTS.md)
 
+### 在线识别主机晚到与设备排队
+
+RCCL 2.22.3-1 · DTK 26.04 · `rccl`。按[客户部署手册](tools/ccld-deploy/DEPLOYMENT.md)选择在线或滚动离线。也可下载[含接入示例的 PDF](tools/ccld-deploy/CCL-D-RCCL-Deployment.pdf)。
+
+如需区分同一操作的提交前晚到和提交后排队，请按[单库接入说明](tools/ccld-deploy/NATIVE_INPUT.md)启用构建选项 `CCLD_HOST_INPUT`（默认关闭）。训练端只预加载该 RCCL，无需修改 Megatron。训练节点、Agent 与分析器使用同一版本。在线联合判断面向满足条件的跨机 Ring AllReduce。
+
+- `global_confirmed_input_ranks` 表示已验证的输入受阻方。正式定责还要检查就绪后的通信服务。等待证据不足时保留候选。
+- 单机 Tree 另用 `NCCL_CCLD_TREE_WAIT_ENABLE=1` 采集方向等待。保留训练原有算法选择。
+- 分析器可用 `--incident-jsonl` 合并重复的待定 Hang 提示。保留 `analysis.jsonl` 供复核。参见[验证范围与已知限制](tools/ccld-deploy/VALIDATION.md)。
+
 ### 跨机 Ring 的单次慢故障确认
 
 在线或滚动分析可显式开启 `--single-operation-proof`。该选项用同一次操作内不同位置的等待证据复核 S1、S2 和 S3，保留原有慢判据和连续确认逻辑。默认关闭。使用条件、参数和结果字段见[部署手册](tools/ccld-deploy/DEPLOYMENT.md#单次慢故障的独立确认)。
