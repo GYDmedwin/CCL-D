@@ -8,8 +8,8 @@ from collections import Counter
 from pathlib import Path
 
 RANK_LISTS = ('roots', 'compute_roots', 'communication_roots', 'compute_candidates',
-              'communication_candidates', 'candidate_ranks', 'missing_ranks', 'unknown_ranks', 'late_entry_ranks', 'admission_unobserved_ranks', 'local_entry_outliers',
-              'data_wait_observers')
+              'communication_candidates', 'candidate_ranks', 'missing_ranks', 'unknown_ranks', 'late_entry_ranks', 'confirmed_input_ranks', 'admission_unobserved_ranks', 'local_entry_outliers',
+              'data_wait_observers', 'progress_tie')
 HEAD = ('kind', 'global_roots', 'roots', 'comm_hash', 'op_count', 'category',
         'rank_mapping_status', 'rank_scope', 'group', 'candidate_kind', 'rank', 'global_rank')
 INTERMEDIATE = {'detected', 'group_candidate', 'skipped', 'resolved', 'overlapping_wait'}
@@ -106,14 +106,14 @@ def compact(row):
     op = (row.get('operation_profile') or {}).get('op')
     if op:
         header['op'] = op
-    for k in ('reason', 'baseline_warning', 'entry_check', 'evidence_scope', 'method', 'provisional', 'confirmation_basis',
+    for k in ('reason', 'baseline_warning', 'entry_check', 'evidence_scope', 'method', 'provisional', 'confirmation_basis', 'input_origin', 'input_boundary', 'service_status',
               'verified_condition', 'confirmed_kind', 'confirmed_at_op', 'corroborates_op', 'confirmed_prior_ops',
               'entry_scope', 'service_scope', 'service_confirmed', 'admission_status',
               'admission_proof', 'detection_scope'):
         if k in row:
             header[k] = row[k]
     for k in ('compute_candidates', 'candidate_ranks', 'missing_ranks', 'unknown_ranks',
-              'compute_roots', 'communication_roots', 'communication_candidates', 'late_entry_ranks', 'local_entry_outliers'):
+              'compute_roots', 'communication_roots', 'communication_candidates', 'late_entry_ranks', 'confirmed_input_ranks', 'local_entry_outliers'):
         if not row.get(k) or row[k] == row.get('roots'):
             continue
         if k == 'communication_candidates' and row.get('kind') == 'S1':

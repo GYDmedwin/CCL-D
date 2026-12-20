@@ -6,14 +6,38 @@ CPU observer reads compact summaries and verifies the training or
 communication boundary using targeted runtime queries. Both paths use the
 same registration, notice protocol, and scorer across NCCL and RCCL.
 
+### RCCL input and queue evidence
+
+Use the [RCCL deployment guide](https://github.com/GYDmedwin/CCL-D/blob/e3a22bb8ecf414a3bd3a295efa1e92530cbcd360/tools/ccld-deploy/DEPLOYMENT.md)
+and [online input guide](https://github.com/GYDmedwin/CCL-D/blob/e3a22bb8ecf414a3bd3a295efa1e92530cbcd360/tools/ccld-deploy/NATIVE_INPUT.md)
+from the pinned RCCL checkout. For DTK 26.10 use the separate
+[RCCL 2.27.7 kit](https://github.com/GYDmedwin/CCL-D/blob/9b24f506e582094bd2fa6531a34219f9cff5a6b0/tools/ccld-deploy/DEPLOYMENT.md)
+with its own [native build instructions](https://github.com/GYDmedwin/CCL-D/blob/9b24f506e582094bd2fa6531a34219f9cff5a6b0/tools/ccld-deploy/NATIVE_INPUT.md).
+The HPDC builder still pins RCCL 2.22.3-1. It leaves the optional
+`CCLD_HOST_INPUT` build switch off. To collect this evidence, follow the
+appropriate RCCL kit and run its library, node agents and analyzer together.
+Existing traces cannot supply missing synchronization boundaries.
+
+The online analyzer checks pre-submit execution separately from the
+consumer stream queue on the same Ring AllReduce. Verified queue time
+can only explain that part of service. An input observation alone does
+not establish a whole-operation root. For local Tree analysis, enable
+`NCCL_CCLD_TREE_WAIT_ENABLE=1` before training. A late participant and an
+unresolved branch may both remain visible without a definitive diagnosis.
+
+Pass `--incident-jsonl` with a new output path to `ccld.analyzer.live` to
+coalesce repeated pending Hang notices. Preserve the primary stream for
+per-operation evidence. Use verified global rank mappings and distinguish
+provisional notices, confirmed roots and subsequent recovery.
+
 ### Independent evidence within one cross-host Ring operation
 
 The optional RCCL analyzer setting `--single-operation-proof` requires
 `--ring-wait-phases --baseline-scope=signature`, a rolling baseline and
 bounded host clocks. It uses a direct wait before admission and bilateral
 pressure after all members could start to distinguish late entry, service
-stalls and mixed cases. This mode is off by default. It records one
-observation for the current operation, without changing the slow multiplier.
+stalls and mixed cases. This mode is off by default. It can retain multiple
+phase observations for one operation. Count a confirmed operation once.
 The resulting ranks identify the boundary of the observed collective.
 The matching RCCL deployment guide below covers capture and replay.
 
@@ -21,7 +45,7 @@ The matching RCCL deployment guide below covers capture and replay.
 
 This branch shares the decoder and decision logic of the
 [locked RCCL revision](backends/versions.json). For a fresh CPU replay of a
-sealed job, use the [deployment kit from that revision](https://github.com/GYDmedwin/CCL-D/blob/0320bd4d568434ad5a98935afed4895eeee44e65/tools/ccld-deploy/DEPLOYMENT.md#封存后并行回放)
+sealed job, use the [deployment kit from that revision](https://github.com/GYDmedwin/CCL-D/blob/e3a22bb8ecf414a3bd3a295efa1e92530cbcd360/tools/ccld-deploy/DEPLOYMENT.md#封存后并行回放)
 in its own checkout. Set `CCLD_HOME` to that RCCL checkout and `CCLD_RUN` to
 the private job directory. The kit reads the node stores in parallel,
 preserves the order of each communicator and writes a new checkpoint.

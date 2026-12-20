@@ -15,7 +15,7 @@ COMMON = tuple(
     f"ccld/{folder}/{module}.py"
     for folder, modules in (
         ("analyzer", (
-            "single_operation",
+            "single_operation", "async_input", "incidents",
             "domain_online",
             "ccld_analyze", "results", "live", "parallel", "cross_domain", "admission",
             "hang_evidence", "entry_proof", "phase_reference", "ring_roles", "service_evidence",
@@ -36,7 +36,8 @@ COMMON = tuple(
         )),
         ("tests", (
             "test_tail_and_placement",
-            "test_single_operation",
+            "test_single_operation", "test_async_input", "test_incidents",
+            "test_native_input", "test_joint_input", "test_tree_wait", "test_tree_plateau",
             "test_pull_inflate",
             "test_parallel_witnesses",
             "test_live_pairs",
@@ -127,6 +128,7 @@ COMMON += (
     "experiments/dense-online/tests/test_witness.cc",
 )
 NATIVE = (
+    "src/include/ccld_host_input.hpp", "src/include/ccld_async_input.hpp",
     "src/include/ccld_cadence.hpp", "src/include/ccld_witness.hpp",
     "CMakeLists.txt", "src/misc/ccld.cc", "src/enqueue.cc",
     "src/include/ccld_launch_fence.h", "src/include/ccld_pending.h",

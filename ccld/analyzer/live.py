@@ -17,6 +17,7 @@ from .ccld_analyze import (acknowledged_exclusion, add_decision_arguments, add_l
                            completion_checkpoint, decision_config, exclusion_report, matches_fence_entry, result_common,
                            SlowWindows, UNOBSERVED_COLLECTIVE)
 from .clock_bounds import LiveClockBounds
+from .tree_hang import tie_direction, common_prefix
 from .hang_evidence import interrupted_after_prefix, exit_witnesses, with_exit_witnesses, ProgressHistory
 from .results import RankMaps
 from .cross_domain import CrossDomainWaits, missing_at
@@ -122,6 +123,7 @@ class Communicator:
         self.last_blocked_signature = None
         self.admission_reported = None
         self.window = SlowWindow(comm, cfg, self.emit)
+        self.inputs = {}
         self.gap = False
 
     def emit(self, item):
@@ -141,6 +143,7 @@ class Communicator:
         self.completed_by_time.clear()
         self.tree_references.clear()
         self.window.profiles.clear()
+        self.inputs.clear()
         item = {'category': 'coverage_gap', 'kind': 'undetermined', 'roots': [],
                 'comm_hash': self.comm, 'op_count': op, 'reason': reason}
         self.emit(dict(item, **fields))
@@ -227,6 +230,21 @@ class Communicator:
                     self.mark_gap(op, 'launch fence completion does not match its entry')
                     return
                 event = dict(event, _entry_matched=True)
+            # Join at terminal time, including across a variable number of
+            # intermediate snapshots. Never move a marker to another call.
+            if kind == 'entered' and '_input_scope' in event and self.cfg.single_operation_proof:
+                if len(self.inputs) >= self.MAX_PENDING and op not in self.inputs:
+                    self.inputs.pop(next(iter(self.inputs)))
+                marks = self.inputs.setdefault(op, {})
+                marks[rank] = event['_input_scope'] if rank not in marks else None
+            if kind == 'complete' and op in self.inputs:
+                marks = self.inputs[op]
+                mark = marks.pop(rank, None)
+                if not marks:
+                    self.inputs.pop(op)
+                if (isinstance(mark, tuple) and len(mark) == 5
+                        and mark[-1] == event.get('start_mono_ns')):
+                    event = dict(event, _input_scope=mark)
             if kind == 'snapshot':
                 # A single timed-out snapshot can witness someone's absence.
                 # A counter plateau needs at least two observations.
@@ -291,7 +309,17 @@ class Communicator:
             series = samples[rank] = []
         if len(series) == self.MAX_PHASE_SNAPSHOTS:
             # Preserve DP2's prefix before the peer arrives and the latest tail.
-            del series[8 if self.world == 2 and event.get('wait_probe') else 0]
+            if (event.get('tree_wait_probe') and str(event.get('algorithm')).lower() == 'tree'
+                    and self.cfg.single_operation_proof
+                    and len(series) >= 6):
+                # Bound storage exactly as before. Retain the first sample
+                # and the latest tail. Thin the densest interior region,
+                # preserving actual timestamps rather than interpolating.
+                idx = min(range(1, len(series)-3),
+                          key=lambda i: series[i+1]['mono_ns'] - series[i-1]['mono_ns'])
+            else:
+                idx = 8 if self.world == 2 and event.get('wait_probe') else 0
+            del series[idx]
         elif self.phase_size >= self.PHASE_SAMPLES_PER_MEMBER * self.world:
             # Never silently reassemble a suffix as a complete history.
             self._take_phases(op)
@@ -307,6 +335,15 @@ class Communicator:
         progress = [{'comm_hash': self.comm, 'rank': rank, 'world_size': self.world,
                      'op_count': op, 'mono_ns': 0, 'event': 'comm_init',
                      'host': self.rank_hosts.get(rank)} for rank, op in self.observed.items()]
+        prefix = None
+        if (self.cfg.single_operation_proof and self.phase_samples and len(states) == self.world
+                and states[0].get('tree_wait_probe') and str(states[0].get('algorithm')).lower() == 'tree'
+                and states[0]['op_count'] not in self.phase_lost
+                and self.reported_h3 != states[0]['op_count']):
+            prefix = common_prefix(states, self.rank_hosts, samples, previous,
+                                   self.phase_samples.get(states[0]['op_count']), self.cfg.hang_s * 1e9)
+            if prefix:
+                samples = prefix
         for item in analyze_comm(self.comm, progress + list(states.values()), self.cfg,
                                  tree_references=self.tree_references, prior_complete=previous,
                                  progress_history=samples):
@@ -315,6 +352,13 @@ class Communicator:
             if (item.get('observed_after_completion') and item.get('phase') != 'admission'
                     and item['op_count'] == self.reported_h3):
                 continue
+            if (item.get('method') == 'tree_normalized_progress' and self.phase_samples
+                    and item['op_count'] not in self.phase_lost):
+                tie_direction(item, states, self.rank_hosts, samples, previous,
+                              self.phase_samples.get(item['op_count']), self.cfg.hang_s * 1e9,
+                              self.cfg.tree_wait_gap)
+            if prefix and item.get('observed_after_completion') and item.get('kind') == 'H3':
+                item['before_first_completion'] = True
             if item.get('phase') == 'admission_transition' and self.last_hang and (
                     self.last_hang[0] == item['op_count'] and self.last_hang[1] == 'H1'):
                 continue
@@ -843,6 +887,18 @@ async def refresh_clocks(endpoints, token, clocks, stop):
 
 
 async def run(args, cfg):
+    if not getattr(args, 'incident_jsonl', None):
+        return await _run(args, cfg, emit)
+    from .incidents import IncidentFeed, open_new
+    with open_new(args.incident_jsonl) as stream:
+        feed = IncidentFeed(stream)
+        def both(row):
+            emit(row)
+            feed(row)
+        return await _run(args, cfg, both)
+
+
+async def _run(args, cfg, emit):
     stop = asyncio.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(signum, stop.set)
@@ -927,6 +983,7 @@ def make_analysis(cfg, emit, workers, coalesce_completed=False, pipeline_layout=
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--incident-jsonl', type=Path, help='additional operator view in a new file, preserving the primary stream')
     p.add_argument('--node', type=address, action='append', required=True, help='one HOST:PORT per training node')
     p.add_argument('--poll-s', type=float, default=.2)
     p.add_argument('--timeout-s', type=float, default=2.)
