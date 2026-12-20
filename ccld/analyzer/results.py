@@ -106,9 +106,10 @@ def compact(row):
     op = (row.get('operation_profile') or {}).get('op')
     if op:
         header['op'] = op
-    for k in ('reason', 'baseline_warning', 'entry_check', 'evidence_scope', 'method', 'provisional',
+    for k in ('reason', 'baseline_warning', 'entry_check', 'evidence_scope', 'method', 'provisional', 'confirmation_basis',
               'verified_condition', 'confirmed_kind', 'confirmed_at_op', 'corroborates_op', 'confirmed_prior_ops',
-              'entry_scope', 'service_scope', 'service_confirmed', 'admission_status'):
+              'entry_scope', 'service_scope', 'service_confirmed', 'admission_status',
+              'admission_proof', 'detection_scope'):
         if k in row:
             header[k] = row[k]
     for k in ('compute_candidates', 'candidate_ranks', 'missing_ranks', 'unknown_ranks',

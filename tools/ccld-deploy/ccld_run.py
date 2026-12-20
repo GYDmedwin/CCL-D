@@ -335,11 +335,23 @@ def main():
             "--repeats",
             "--slow-multiplier",
             "--ring-wait-phases",
+            "--single-operation-proof",
             "--tree-cross-host-phases",
+            "--decode-workers",
+            "--domain-workers",
         )
         for v in a.analyzer_arg
     ):
         p.error("Unknown analyzer option. Use --analyzer-arg=--option=value.")
+    assigned = False
+    for option in a.analyzer_arg:
+        if option.split("=")[0] in ("--decode-workers", "--domain-workers"):
+            if assigned:
+                p.error("Select either decode workers or domain workers once")
+            assigned = True
+            count = option.partition("=")[2]
+            if not online or count not in {str(k) for k in range(1, 33)}:
+                p.error("Worker count requires online mode and an integer from 1 to 32")
     if a.watch and any(
         v.split("=")[0] in ("--tree-cross-host-phases", "--timeout-s") for v in a.analyzer_arg
     ):

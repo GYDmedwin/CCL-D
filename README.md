@@ -1,5 +1,7 @@
 # CCL-D for RCCL
 
+> [训练进程亲和性](tools/ccld-deploy/DEPLOYMENT.md#训练进程亲和性)可按需启用。默认保留调度器配置。升级分析器后请重建可选的快照加速模块，并查阅[混合故障的分阶段证据](tools/ccld-deploy/DEPLOYMENT.md#混合故障的分阶段证据)。
+
 CCL-D detects and locates slow or stalled collective operations in distributed
 training. This branch instruments RCCL **2.22.3-1**. DCU kernels write
 progress counters to mapped host memory. Communicators in one training
@@ -8,6 +10,10 @@ the node agent. Node agents buffer the records in memory, and a separate
 CPU analyzer pulls those records over the job network.
 
 [Paper](https://doi.org/10.1145/3774934.3786429) · [NCCL version](https://github.com/GYDmedwin/CCL-D/tree/main) · [Validation results](RESULTS.md)
+
+### 跨机 Ring 的单次慢故障确认
+
+在线或滚动分析可显式开启 `--single-operation-proof`。该选项用同一次操作内不同位置的等待证据复核 S1、S2 和 S3，保留原有慢判据和连续确认逻辑。默认关闭。使用条件、参数和结果字段见[部署手册](tools/ccld-deploy/DEPLOYMENT.md#单次慢故障的独立确认)。
 
 ### Bounded offline recording with a continuous analyzer
 
@@ -48,6 +54,12 @@ private job directory. Keep the manifests and all node databases together.
 out="${CCLD_RUN%/}-replay-$(date +%Y%m%d-%H%M%S)-$$"
 python3 "$CCLD_HOME/tools/ccld-deploy/follow.py" "$CCLD_RUN" --replay-to "$out"
 ```
+
+For concurrent domains, see the [online worker guide](tools/ccld-deploy/DEPLOYMENT.md#在线多通信域的并行分析).
+
+See [optional batch decoding](tools/ccld-deploy/DEPLOYMENT.md#批量解码快照) for build instructions and the distinction between a candidate, a confirmed fault and a retrospective result.
+Sealed replays may use a [private local copy](tools/ccld-deploy/DEPLOYMENT.md#共享存储上的封存库读取)
+on a network filesystem. Set `CCLD_REPLAY_SCRATCH=off` for direct reads only.
 
 The [parallel replay guide](tools/ccld-deploy/DEPLOYMENT.md#封存后并行回放)
 explains the integrity checks, worker budget and fallback counters. Each
@@ -645,3 +657,11 @@ from the root of this source tree on a supported system.
 c++ -std=c++17 -O2 -pthread -Isrc/include tools/tests/ccld_frame_reclaim_test.cpp -o /tmp/ccld-reclaim-$$
 /tmp/ccld-reclaim-$$
 ```
+
+### Interpreting multi-host Ring results
+
+A verified communication component may coexist with uncertain admission.
+A single new late arrival during established service stays visible in
+`late_entry_ranks`. Only a confirmed S2 or S3 can extend the final set of
+affected operations through `confirmed_prior_ops`. Count these separately
+from immediate alerts. See the [deployment guide](tools/ccld-deploy/DEPLOYMENT.md#分开看通信阻塞晚到和最终定责).

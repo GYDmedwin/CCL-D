@@ -9,7 +9,7 @@ import struct
 
 from .live import LiveAnalysis
 from .ccld_analyze import carry_progress_sample
-from ..tools.decode_async_wait import Event, RECORD_BYTES, WaitDecoder
+from ..tools.decode_async_wait import Event, RECORD_BYTES, WaitDecoder, indexed_events
 
 _stream_fields = struct.Struct('<Q48xI')
 _decoder = None
@@ -21,10 +21,7 @@ def _start_decoder():
 
 
 def _decode_events(records, indices):
-    for offset, index in zip(range(0, len(records), RECORD_BYTES), indices):
-        event = _decoder.consume(records[offset:offset + RECORD_BYTES])
-        if event is not None:
-            yield index, event
+    return indexed_events(_decoder, records, indices)
 
 
 def _decode(records, indices):

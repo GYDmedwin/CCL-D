@@ -65,6 +65,20 @@ class FollowClocks(unittest.TestCase):
         self.assertTrue(db.in_transaction)
         return tuple(range(start + 1, end + 1))
 
+    def test_only_admitted_payloads_are_read(self):
+        r = self.reader(0)
+        r.start()
+        reads = []
+        # SQLite expands the original bound parameters in trace callbacks.
+        r.db.set_trace_callback(lambda q: reads.append(q) if "op,body FROM parts" in q else None)
+        r.pos = r.batch(span=1)[0]
+        self.assertEqual(r.pos, 2)
+        self.assertEqual(len(reads), 1)
+        self.assertIn("part<=2 ", reads[0])
+        r.pos = r.batch(span=1)[0]
+        self.assertEqual(r.pos, 3)
+        self.assertIn("part>2 AND part<=3 ", reads[-1])
+
     def test_span_limit_pause_and_resume(self):
         r = self.reader(0)
         with patch.object(rolling_clock, "binding", return_value=("node0",)), \

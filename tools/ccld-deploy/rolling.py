@@ -143,12 +143,20 @@ def compact(raw):
 
 
 def unpack(blob):
+    yield from unpack_data(inflate(blob))
+
+
+def inflate(blob):
     stream = zlib.decompressobj()
     data = stream.decompress(blob, BATCH * (SIZE + 2) + 1)
     require(
         stream.eof and not stream.unused_data and 0 < len(data) <= BATCH * (SIZE + 2),
         "Invalid, damaged or oversized retention block",
     )
+    return data
+
+
+def unpack_data(data):
     off, limit = 0, len(data)
     length = LENGTH.unpack_from
     while off < limit:

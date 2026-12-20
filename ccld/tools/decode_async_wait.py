@@ -47,6 +47,7 @@ _SNAPSHOT_TOPOLOGY = tuple(struct.Struct('<' + 'Q48x' * n)
 _RING_TOPOLOGY = tuple(struct.Struct('<' + 'Q16xQ24x' * n)
                        for n in range(RECORD_CHANNELS + 1))
 _U64 = struct.Struct('<Q')
+_START_WINDOW = struct.Struct('<Q16xQ')
 
 
 class SnapshotTemplate:
@@ -102,13 +103,15 @@ class SnapshotTemplate:
             payload = self.payload
         elif self.topology(payload) != self.peers:
             return None
-        start = _U64.unpack_from(raw, 40)[0]
-        window = _U64.unpack_from(raw, 64)[0]
+        start, window = _START_WINDOW.unpack_from(raw, 40)
+        first = _U64.unpack_from(raw, 80)[0] if 'first_progress_observed_mono_ns' in self.prototype else None
+        return self.materialize(op, stamp, start, window, first, payload, ring, tree)
+
+    def materialize(self, op, stamp, start, window, first, payload, ring, tree):
         if not window:
             raise ValueError('invalid channel snapshot dimensions')
         event = self.prototype.copy()
         if 'first_progress_observed_mono_ns' in event:
-            first = _U64.unpack_from(raw, 80)[0]
             if not start <= first < stamp:
                 raise ValueError('first progress is outside the observed operation')
             event['first_progress_observed_mono_ns'] = first
@@ -120,6 +123,112 @@ class SnapshotTemplate:
         event['channels'] = ChannelMetrics(payload, window, ring, tree)
         self.payload, self.ring = payload, ring
         return event
+
+
+_WAIT_HEADERS = frozenset(struct.pack('<III', 1, kind, phase)
+                          for kind in (RING_WAIT, TREE_WAIT) for phase in (3, 4))
+_PHASE_HEADERS = {phase: struct.pack('<II', 1, phase) for phase in (3, 4)}
+_SEQ_STAMP = struct.Struct('<QQ')
+
+
+try:
+    from ._snapshot_batch import scan as _scan
+except ImportError:
+    _scan = None
+
+
+def batch_index(decoder, data, compact):
+    """Never speculate across a fragment, a pending pair or an ABI change."""
+    if (_scan is not None and type(decoder) is WaitDecoder and decoder.defer_channels
+            and not decoder.pending and not decoder.fragments and type(data) is bytes
+            and len(data) >= 4 * 296 and RECORD_BYTES == 2088
+            and Event.channels.offset == 296 and Event.nChannels.offset == 100
+            and Event.reason.offset == 232 and WAIT_CHANNEL_FIELDS.size == 56):
+        return _scan(data, compact)
+
+
+def batch_events(decoder, items, templates=None):
+    """Decode in arrival order. Nothing mutable is shared with another event."""
+    layouts = []
+    offset = -1
+    for row in items:
+        if type(row) is bytes:
+            offset += 1
+            yield offset, decoder.consume(row)
+            continue
+        offset += 2
+        if len(row) == 2:
+            wait, raw = row
+            key = (raw[16:24], raw[72:76], raw[8], raw[48:56], raw[99])
+            layout = templates.get(key) if templates is not None else None
+            event = layout.decode(wait, raw, *_SEQ_STAMP.unpack_from(raw, 24)) if layout else None
+            if event is None:
+                decoder.consume(wait)
+                event = decoder.consume(raw)
+                if not event or not event.get('wait_probe') or decoder.pending:
+                    raise ValueError('inconsistent batch wait record')
+                # Save the prototype before a consumer can mutate the event.
+                layout = SnapshotTemplate(wait, raw, event)
+                if templates is not None:
+                    if key not in templates and len(templates) >= 32:
+                        del templates[next(iter(templates))]
+                    templates[key] = layout
+            layouts.append(layout)
+        else:
+            slot, seq, stamp, start, window, first, payload, ring = row
+            event = layouts[slot].materialize(seq, stamp, start, window, first, payload, ring, None)
+        yield offset, event
+
+
+def indexed_events(decoder, records, indices):
+    """Decode a live batch in wire order, yielding the index of the closing record.
+
+    Adjacent V1 pairs can share the same validated layout as rolling replay.
+    Neither a pending pair nor a fragment may cross that shortcut. Validate
+    both full headers and every channel on hits. Every observation, including
+    a zero-delta plateau, retains its own counters, window and capture times.
+    """
+    if (type(indices) in (range, list, tuple) and len(indices) * RECORD_BYTES == len(records)):
+        batch = batch_index(decoder, records, False)
+        if batch:
+            for position, event in batch_events(decoder, batch[-1]):
+                yield indices[position], event
+            return
+    can_pair = type(decoder) is WaitDecoder and decoder.defer_channels and type(records) is bytes
+    templates = {}
+    wait = None
+    for offset, index in zip(range(0, len(records), RECORD_BYTES), indices):
+        raw = records[offset:offset + RECORD_BYTES]
+        if wait is not None:
+            if (len(raw) == RECORD_BYTES and raw[4:12] == _PHASE_HEADERS[wait[12]]
+                    and raw[24:40] == wait[24:40]):
+                # This tuple only selects a candidate. Equality, including the
+                # peer layout, is checked by SnapshotTemplate.decode().
+                key = (raw[16:24], raw[72:76], raw[8], raw[48:56], raw[99])
+                template = templates.get(key)
+                event = template.decode(wait, raw, *_SEQ_STAMP.unpack_from(raw, 24)) if template else None
+                if event is None:
+                    decoder.consume(wait)
+                    event = decoder.consume(raw)
+                    if event and (event.get('wait_probe') or event.get('tree_wait_probe')):
+                        if len(templates) >= 32:
+                            templates.clear()
+                        templates[key] = SnapshotTemplate(wait, raw, event)
+                wait = None
+                if event is not None:
+                    yield index, event
+                continue
+            decoder.consume(wait)
+            wait = None
+        if (can_pair and len(raw) == RECORD_BYTES and raw[4:16] in _WAIT_HEADERS
+                and not decoder.pending and not decoder.fragments):
+            wait = raw
+            continue
+        event = decoder.consume(raw)
+        if event is not None:
+            yield index, event
+    if wait is not None:
+        decoder.consume(wait)
 
 
 class WaitDecoder:
@@ -236,6 +345,10 @@ class WaitDecoder:
                     key = (*key, *part[1:])
                 wait = self.pending.pop(key, None)
                 parents = channels.parents()
+                # A dictionary alone loses duplicate progress IDs. An added
+                # duplicate could otherwise match a smaller set of wait IDs.
+                if len(parents) != len(channels):
+                    raise ValueError('duplicate directional progress channel')
                 if record['wait_probe']:
                     if wait is None or wait[0] != RING_WAIT or wait[1].keys() != parents.keys():
                         raise ValueError('missing or inconsistent Ring-wait pair')
