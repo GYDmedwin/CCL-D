@@ -24,6 +24,18 @@ _IDENTITY = ('comm_hash', 'world_size', 'rank', 'op_count', 'start_mono_ns',
              'op', 'algorithm', 'protocol', 'datatype', 'count', 'n_channels')
 
 
+_identity_fields = itemgetter(*_IDENTITY)
+
+
+def _same_operation(sample, final, expected):
+    if expected is not None and type(sample) is dict:
+        try:
+            return _identity_fields(sample) == expected
+        except KeyError:
+            pass
+    return not any(sample.get(k) != final[k] for k in _IDENTITY)
+
+
 def _offsets(states, hosts, anchors, origin):
     """Bound host clocks relative to origin, using earlier AllReduce overlaps.
 
@@ -99,12 +111,16 @@ def _series(final, samples):
         return None
     result = []
     prev = final['start_mono_ns']
+    try:
+        expected = _identity_fields(final) if type(final) is dict else None
+    except KeyError:
+        expected = None
     for sample in (*samples, final):
         when = sample['mono_ns']
         if (sample.get('event') != ('complete' if sample is final else 'snapshot')
                 or sample.get('wait_probe') is not True or type(when) is not int
                 or when <= prev or when - final['start_mono_ns'] != sample['duration_ns']
-                or any(sample.get(k) != final[k] for k in _IDENTITY)):
+                or not _same_operation(sample, final, expected)):
             return None
         binary = (_raw_series_row(sample['channels'], size, topo, result[-1][1] if result else None)
                   if sample is not final else None)

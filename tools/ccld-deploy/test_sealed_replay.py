@@ -1,4 +1,8 @@
 """A fresh offline analysis must leave all writer acknowledgments unchanged."""
+import contextlib
+import errno
+from unittest import mock
+import replay_io
 import json
 import os
 from pathlib import Path
@@ -108,3 +112,48 @@ class TestReplay(unittest.TestCase):
         self.assertFalse(state['coverage_ok'])
         self.assertLessEqual(max(state['cursor']), 6)
         self.assertNotIn('"H2"', (broken / 'watch.jsonl').read_text())
+
+    def test_private_stage_and_cleanup(self):
+        with mock.patch.dict(os.environ, CCLD_REPLAY_SCRATCH=str(self.job.parent)):
+            self.invoke(self.out, 0)
+        state = json.loads((self.out / 'watch-status.json').read_text())
+        self.assertEqual(state['replay_io']['mode'], 'local_verified')
+        self.assertEqual(state['replay_io']['staged_bytes'], (self.node/'recent.sqlite').stat().st_size)
+        self.assertTrue(state['coverage_ok'])
+        self.assertEqual(self.contents(), self.before)
+        self.assertFalse(list(self.job.parent.glob('ccld-read-*')))
+
+    def test_stage_integrity_and_seal(self):
+        with mock.patch.dict(os.environ, CCLD_REPLAY_SCRATCH=str(self.job.parent)):
+            self.test_refuse_live_source()
+        self.assertFalse(list(self.job.parent.glob('ccld-read-*')))
+
+    def test_change_after_verification(self):
+        for destination in ('off', str(self.job.parent)):
+            with mock.patch.dict(os.environ, CCLD_REPLAY_SCRATCH=destination), contextlib.ExitStack() as stack:
+                archive = replay_io.Archive(self.job, 1, stack)
+                if destination != 'off':
+                    copy = archive.base / 'rolling/node-0/recent.sqlite'
+                    self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+                    copy.write_bytes(copy.read_bytes())
+                    with self.assertRaisesRegex(ValueError, 'scratch changed'):
+                        archive.verify()
+                else:
+                    path = self.node / 'recent.sqlite'
+                    replacement = self.job.parent / 'other'
+                    replacement.write_bytes(path.read_bytes())
+                    os.replace(replacement, path)
+                    with self.assertRaisesRegex(ValueError, 'source changed'):
+                        archive.verify()
+
+    def test_no_space_fallback_keeps_validation(self):
+        with mock.patch.dict(os.environ, CCLD_REPLAY_SCRATCH=str(self.job.parent)), \
+                mock.patch.object(replay_io, 'copy_one', side_effect=OSError(errno.ENOSPC,'full')), \
+                contextlib.ExitStack() as stack:
+            archive = replay_io.Archive(self.job, 1, stack)
+            self.assertEqual(archive.base, self.job)
+            self.assertEqual(archive.stats['fallback'], 'scratch_unavailable')
+            self.assertFalse(list(self.job.parent.glob('ccld-read-*')))
+            (self.job / 'collector-failed-0').touch()
+            with self.assertRaisesRegex(ValueError, 'source changed'):
+                archive.verify()

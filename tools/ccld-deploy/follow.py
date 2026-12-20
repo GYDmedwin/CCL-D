@@ -137,25 +137,32 @@ class Reader:
             end = min(head, first + READ_PARTS - 1, target if target is not None else head)
             meta = parts = ()
             if end > self.pos:
+                # Find the atomic cut using only the covering index. A wide
+                # ordinal jump used to read and discard every following BLOB,
+                # then read it again on the next pull.
+                if span and end > first:
+                    bounds = {}
+                    rows = self.db.execute(
+                        "SELECT part,k,lo,op FROM parts "
+                        "WHERE part>? AND part<=? ORDER BY part", (self.pos, end))
+                    initial = None
+                    for part, k, lo, hi in rows:
+                        if initial is None:
+                            initial = part
+                        if k.endswith("/p2p"):
+                            continue
+                        comm = k.partition("/")[0]
+                        a, b = bounds.get(comm, (lo, hi))
+                        a, b = min(a, lo), max(b, hi)
+                        if part > initial and b - a + 1 > span:
+                            end = part - 1
+                            break
+                        bounds[comm] = a, b
+                    rows.close()
                 blocks = self.db.execute(
                     "SELECT part,k,lo,op,body FROM parts WHERE part>? AND part<=? ORDER BY part",
                     (self.pos, end),
                 ).fetchall()
-                # One part is atomic. A batch of several parts from a sparse
-                # source can otherwise exhaust the entire reorder buffer in
-                # a single pull. Leave the rest and its metadata unacknowledged.
-                if span and blocks:
-                    bounds = {}
-                    for part, k, lo, hi, _ in blocks:
-                        if k.endswith("/p2p"):
-                            continue
-                        comm = k.split("/")[0]
-                        a, b = bounds.get(comm, (lo, hi))
-                        a, b = min(a, lo), max(b, hi)
-                        if part > blocks[0][0] and b - a + 1 > span:
-                            end = part - 1
-                            break
-                        bounds[comm] = a, b
                 # At startup mixed_loss checked the unread suffix of the
                 # opening snapshot. A rank may publish an older operation
                 # *after* that check. Do not silently drop such a record
@@ -229,9 +236,9 @@ def _apply(engine, event, source, floors, anchors):
             if not engine.cfg.slow_warmup_ops and key in anchors:
                 state.window.first = anchors[key]
 
-def _decode(decoder, meta, parts, floors, excluded, emit):
+def _decode(decoder, meta, parts, floors, excluded, emit, templates=None, *, owned_add=None):
     """One decoder owns the partial wait pairs and fragments for one source."""
-    from ccld.tools.decode_async_wait import SnapshotTemplate, WaitDecoder
+    from ccld.tools.decode_async_wait import SnapshotTemplate, WaitDecoder, batch_events, batch_index
     count = 0
     can_pair = type(decoder) is WaitDecoder and decoder.defer_channels
     if excluded:
@@ -260,7 +267,8 @@ def _decode(decoder, meta, parts, floors, excluded, emit):
     # The key selects a likely match only. decode() still validates both
     # full static headers and every channel against the stored topology.
     # The cache is local to this read cut and never owns an open pair.
-    templates = {}
+    if templates is None:
+        templates = {}
     for k, top, blob in parts:
         floor = floors.get(k if k.endswith("/p2p") else k.split("/")[0], 0)
         if top <= floor:
@@ -269,7 +277,24 @@ def _decode(decoder, meta, parts, floors, excluded, emit):
         # numeric identities on every subsequent row of the block.
         wait = stream = None
         skip = k.partition("/")[0] in excluded
-        for raw in unpack(blob):
+        data = rolling.inflate(blob)
+        batch = batch_index(decoder, data, True) if can_pair and not skip else None
+        if batch:
+            comm, rank, low, high, nrows, items = batch
+            # The scanner checked identity on both sides of every pair.
+            # Discard nothing across a retention floor. The scalar path
+            # handles mixed cuts, fragments and all non-Ring records.
+            if low > floor and high <= top and k == rolling.tag_for(comm, rank):
+                # The native scanner admits entered and paired Ring
+                # snapshots/completions only. They have no init, type 9
+                # or excluded entries. Stream them to their sole owner.
+                deliver = owned_add or submit
+                for _, event in batch_events(decoder, items, templates):
+                    if event is not None:
+                        deliver(event)
+                count += nrows
+                continue
+        for raw in rolling.unpack_data(data):
             magic, version, kind, comm, seq, stamp, rank, world = HEAD.unpack_from(raw)
             if stream is None:
                 stream = comm, rank, seq >> 63
@@ -290,15 +315,15 @@ def _decode(decoder, meta, parts, floors, excluded, emit):
                 continue
             if wait is not None:
                 if kind == wait[12] and version == 1 and wait[24:40] == raw[24:40]:
-                    key = (rank, kind, raw[48:56], raw[99])
+                    key = (raw[16:24], raw[72:76], kind, raw[48:56], raw[99])
                     template = templates.get(key)
                     event = template.decode(wait, raw, seq, stamp) if template else None
                     if event is None:
                         submit(decoder.consume(wait))
                         event = decoder.consume(raw)
                         if event and (event.get("wait_probe") or event.get("tree_wait_probe")):
-                            if len(templates) >= 32:
-                                templates.clear()
+                            if key not in templates and len(templates) >= 32:
+                                del templates[next(iter(templates))]
                             templates[key] = SnapshotTemplate(wait, raw, event)
                     submit(event)
                     wait = None
@@ -322,8 +347,13 @@ def _decode(decoder, meta, parts, floors, excluded, emit):
 
 def consume(engine, decoder, meta, parts, floors, anchors, source=0, excluded=()):
     """Streaming path for small cuts and one-worker mode."""
-    return _decode(decoder, meta, parts, floors, excluded,
-                   lambda event: _apply(engine, event, source, floors, anchors))
+    add = getattr(engine, 'add_decoded', engine.add)
+    def feed(event):
+        if event['event'] == 'comm_init':
+            _apply(engine, event, source, floors, anchors)
+        else:
+            add(event)
+    return _decode(decoder, meta, parts, floors, excluded, feed, owned_add=add)
 
 
 def _decoded_blocks(blocks):
@@ -340,9 +370,9 @@ def _decoded_blocks(blocks):
             yield i, (lead + end if j + 2 >= len(parts) else lead), parts[j:j+2]
 
 
-def _expand(decoder, meta, parts, floors, excluded):
+def _expand(decoder, meta, parts, floors, excluded, templates=None):
     events = []
-    count = _decode(decoder, meta, parts, floors, excluded, events.append)
+    count = _decode(decoder, meta, parts, floors, excluded, events.append, templates)
     return count, events
 
 
@@ -361,10 +391,20 @@ def consume_ordered(engine, decoders, blocks, floors, anchors, excluded, executo
         return sum(consume(engine, decoders[i], m, p, floors, anchors, i, excluded)
                    for i, (m, p) in enumerate(blocks))
     total = 0
+    # Keep at most 32 validated layouts for the current source within
+    # this cut. There is just one future in flight. Only the producer
+    # accesses templates, and the consumer receives independent events.
+    # A new source, cut or restart must begin with a cold cache.
+    source, templates = None, None
     def submit(part):
+        nonlocal source, templates
         i, m, p = part
-        return i, executor.submit(_expand, decoders[i], m, p, floors, excluded)
-    chunks = iter(_decoded_blocks(blocks))
+        if i != source:
+            source, templates = i, {}
+        return i, executor.submit(_expand, decoders[i], m, p, floors, excluded, templates)
+    # Do not schedule empty peer placeholders on a full domain pool.
+    # An exclusion can retire an older fragment even without new payload.
+    chunks = (chunk for chunk in _decoded_blocks(blocks) if excluded or chunk[1] or chunk[2])
     current = submit(next(chunks))
     while current is not None:
         i, job = current
@@ -372,7 +412,7 @@ def consume_ordered(engine, decoders, blocks, floors, anchors, excluded, executo
         part = next(chunks, None)
         current = submit(part) if part is not None else None
         total += count
-        add = engine.add
+        add = getattr(engine, 'add_decoded', engine.add)
         for event in events:
             if event['event'] == 'comm_init':
                 _apply(engine, event, i, floors, anchors)
@@ -547,6 +587,11 @@ class Journal:
             events_since_rebuild=dict(engine.events),
             completed_since_rebuild=dict(engine.completed),
         )
+        archive = getattr(self, "archive", None)
+        if archive is not None:
+            if state == "finished":
+                archive.verify()
+            item["replay_io"] = archive.stats
         clocks = getattr(engine, "clocks", None)
         if isinstance(clocks, rolling_clock.History):
             item["clock_evidence"] = clocks.status()
@@ -1024,10 +1069,16 @@ def main():
             # Use the same sealed manifest and SQLite integrity checks as the
             # standalone replay. Release the validation readers before opening
             # analysis lanes, including on machines with low FD limits.
+            from replay_io import Archive
+            archive = Archive(source, job["nodes"], stack)
+            source = archive.base
+            started = time.monotonic()
             with contextlib.ExitStack() as validation:
                 dbs, _, _, _ = rolling.readers(source, job["nodes"], validation, workers=8)
                 seals = [db.execute("SELECT epoch, head, sealed FROM pulse").fetchone() for db in dbs]
                 require(all(seal == 1 for _, _, seal in seals), "Expected sealed stores")
+            archive.stats["validate_s"] = time.monotonic() - started
+            archive.verify()
             target.mkdir(mode=0o700)
             base = target
         lock = stack.enter_context((base / "watch.lock").open("a"))
@@ -1047,10 +1098,13 @@ def main():
             readers.append(r)
         require(readers, "No rolling sources")
         out = stack.enter_context((base / "watch.jsonl").open("a+b"))
+        log = Journal(base, out, dataclasses.asdict(cfg))
+        if args.replay_to is not None:
+            log.archive = archive
         return monitor(
             base,
             readers,
-            Journal(base, out, dataclasses.asdict(cfg)),
+            log,
             cfg,
             args.poll_s,
             lambda: stopped,

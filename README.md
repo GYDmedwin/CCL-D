@@ -1,6 +1,16 @@
 > 本目录为 CCL-D 的 DTK 26.10 原生移植候选。请先阅读 [CCL-D 构建与接入](CCLD-DTK2610.md) 及[实测范围](tools/ccld-deploy/VALIDATION.md)。下方保留海光原始说明。
 
+> [训练进程亲和性](tools/ccld-deploy/DEPLOYMENT.md#训练进程亲和性)可按需启用。默认保留调度器配置。升级分析器后请重建可选的快照加速模块，并查阅[混合故障的分阶段证据](tools/ccld-deploy/DEPLOYMENT.md#混合故障的分阶段证据)。
+
 > [滚动离线部署与并行回放](tools/ccld-deploy/DEPLOYMENT.md#封存后并行回放)支持对已经封存的作业单独复算。运行 `python3 "$CCLD_HOME/tools/ccld-deploy/follow.py" "$CCLD_RUN" --replay-to "$out"`，将 `$out` 指向作业目录外尚未创建的新目录。
+
+> [在线分域分析](tools/ccld-deploy/DEPLOYMENT.md#在线多通信域的并行分析)支持在中央主机并行处理多个通信域。[封存库读取](tools/ccld-deploy/DEPLOYMENT.md#共享存储上的封存库读取)说明了本地缓存预算和禁用方式。
+
+> [批量解码快照](tools/ccld-deploy/DEPLOYMENT.md#批量解码快照)是分析主机上的可选加速。混合故障的候选、当次确认和后续追认分开记录，详见同一手册。
+
+### 跨机 Ring 的单次慢故障确认
+
+在线或滚动分析可显式开启 `--single-operation-proof`。该选项用同一次操作内不同位置的等待证据复核 S1、S2 和 S3，保留原有慢判据和连续确认逻辑。默认关闭。使用条件、参数和结果字段见[部署手册](tools/ccld-deploy/DEPLOYMENT.md#单次慢故障的独立确认)。
 
 # RCCL
 
@@ -142,3 +152,11 @@ HCU adaptations, modifications, and original contributions by Hygon Information 
 **Modified by Hygon Information Technology Co., Ltd.** Original copyright notices and license terms from the upstream RCCL project are retained.
 
 See [LICENSE.txt](LICENSE.txt) and [NOTICES.txt](NOTICES.txt) for details.
+
+### Interpreting multi-host Ring results
+
+A verified communication component may coexist with uncertain admission.
+A single new late arrival during established service stays visible in
+`late_entry_ranks`. Only a confirmed S2 or S3 can extend the final set of
+affected operations through `confirmed_prior_ops`. Count these separately
+from immediate alerts. See the [deployment guide](tools/ccld-deploy/DEPLOYMENT.md#分开看通信阻塞晚到和最终定责).

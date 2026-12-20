@@ -16,13 +16,13 @@ from .ccld_analyze import (acknowledged_exclusion, add_decision_arguments, add_l
                            blocked_signature_mismatch, completed_mismatch, fence_completion, fence_record,
                            completion_checkpoint, decision_config, exclusion_report, matches_fence_entry, result_common,
                            SlowWindows, UNOBSERVED_COLLECTIVE)
-from .clock_bounds import ClockBounds
+from .clock_bounds import LiveClockBounds
 from .hang_evidence import interrupted_after_prefix, exit_witnesses, with_exit_witnesses, ProgressHistory
 from .results import RankMaps
 from .cross_domain import CrossDomainWaits, missing_at
 from .wait_history import WaitHistory, TRANSPARENT
 from .tree_s1_vote import CLASSIFIED, vote
-from ..tools.decode_async_wait import RECORD_BYTES, WaitDecoder
+from ..tools.decode_async_wait import RECORD_BYTES, WaitDecoder, indexed_events
 from ..tools.decode_ccld_binary import ChannelMetrics
 from ..tools.live_transport import connections, job_token, pull, sample_clock
 from ..tools.pathvector.pp_attribution import PipelineLive
@@ -67,19 +67,23 @@ class SlowWindow(SlowWindows):
 
 
 def _carry_snapshot(event, previous):
-    """Fast path for a preceding binary snapshot whose counters are all zero."""
-    channels = previous.get('channels')
-    if (type(event) is dict and type(channels) is ChannelMetrics
-            and event.get('start_mono_ns') == previous.get('start_mono_ns')
-            and previous.get('n_channels') and len(channels) == previous['n_channels']
-            and not previous.get('_progress_seen')
-            and previous.get('first_progress_observed_mono_ns') is None):
-        # Exposed or mutable channels return None and use the normal decoder.
-        summary = channels.counter_summary()
-        if summary is not None and not summary[1]:
+    """Carry either an existing progress witness or a validated zero prefix."""
+    if type(event) is dict and event.get('start_mono_ns') == previous.get('start_mono_ns'):
+        if previous.get('_progress_seen') or previous.get('first_progress_observed_mono_ns') is not None:
             out = event.copy()
-            out['_last_zero_ns'] = max(event.get('_last_zero_ns', 0), previous['mono_ns'])
+            out['_progress_seen'] = True
             return out
+        channels = previous.get('channels')
+        if type(channels) is ChannelMetrics and previous.get('n_channels') and len(channels) == previous['n_channels']:
+            # Exposed or mutable channels use the normal decoder below.
+            summary = channels.counter_summary()
+            if summary is not None:
+                out = event.copy()
+                if summary[1]:
+                    out['_progress_seen'] = True
+                else:
+                    out['_last_zero_ns'] = max(event.get('_last_zero_ns', 0), previous['mono_ns'])
+                return out
     return carry_progress_sample(event, previous)
 
 
@@ -236,6 +240,16 @@ class Communicator:
                         history = samples[rank] = ProgressHistory()
                         if prior_kind == 'snapshot':
                             history.add(previous, threshold)
+                    if (prior_kind == 'snapshot' and self.cfg.baseline_scope == 'signature'
+                            and type(event) is dict and type(previous) is dict):
+                        advanced = history.extend_snapshot(event, previous, threshold)
+                        if advanced is not None:
+                            states[rank] = advanced
+                            if (self.phase_samples is not None and
+                                    (advanced.get('wait_probe') is True or advanced.get('tree_wait_probe') is True)):
+                                self._record_phase(op, rank, advanced)
+                            # This operation already occupied a pending slot.
+                            return
                     history.add(event, threshold)
             elif kind == 'complete' and prior_kind == 'complete':
                 event = dict(event, _terminal_conflict=True)
@@ -554,7 +568,7 @@ class LiveAnalysis:
         self.cross_domain = CrossDomainWaits()
         self.history = WaitHistory()
         self.cut_time = None
-        self.clocks = ClockBounds() if (cfg.tree_cross_host_phases or cfg.ring_wait_phases) else None
+        self.clocks = LiveClockBounds() if (cfg.tree_cross_host_phases or cfg.ring_wait_phases) else None
         self.events = Counter()
         self.completed = Counter()
         self.first_complete_ns = None
@@ -585,10 +599,41 @@ class LiveAnalysis:
             self.comms[comm] = Communicator(comm, event['world_size'], self.cfg, self.emit, self.clocks)
         self.comms[comm].add(event)
 
+    def add_decoded(self, event):
+        """Consume one privately owned rolling-decoder event.
+
+        A plateau cannot change membership, an operation's pending slot or
+        its high-water mark. No coalescing across timestamps: each event
+        still updates the hang clock, phase history and sample budget.
+        Any observer, fence, loss, new counter vector or elapsed timeout
+        goes through ordinary ingestion.
+        """
+        if (event['event'] == 'snapshot' and self.pipeline is None and not self.history.tickets
+                and self.cfg.baseline_scope == 'signature' and type(event) is dict
+                and 'coverage' not in event and not event.get('native_p2p')):
+            comm = self.comms.get(event['comm_hash'])
+            op = event['op_count']
+            rank = event['rank']
+            if (comm and not comm.gap and event['world_size'] == comm.world
+                    and rank not in comm.ended and comm.next_op <= op <= comm.observed.get(rank, -1)):
+                ranks = comm.progress_history.get(op)
+                if ranks and (history := ranks.get(rank)) is not None:
+                    states = comm.pending.get(op)
+                    prior = states.get(rank) if states else None
+                    if (type(prior) is dict and prior['event'] == 'snapshot' and 'coverage' not in prior
+                            and history.extend_snapshot(event, prior, self.cfg.hang_s * 1e9,
+                                                        owned=True) is not None):
+                        self.events['snapshot'] += 1
+                        states[rank] = event
+                        if (comm.phase_samples is not None and
+                                (event.get('wait_probe') is True or event.get('tree_wait_probe') is True)):
+                            comm._record_phase(op, rank, event)
+                        return
+        self.add(event)
+
     def receive(self, endpoint, records):
-        for offset in range(0, len(records), RECORD_BYTES):
-            event = endpoint.decoder.consume(records[offset:offset + RECORD_BYTES])
-            if event is not None:
+        if records:
+            for _, event in indexed_events(endpoint.decoder, records, range(0, len(records), RECORD_BYTES)):
                 self.add(event)
 
     def evaluate(self, allow_partial_hang=True, *, observer_ns=None, resolve=True):
@@ -668,22 +713,48 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
     shutdown_deadline = None
     ready = False
     previous_unreachable = []
+    peak_pending = peak_node_pending = polls = prefetches = 0
+    fetch_s = route_s = decide_s = 0.
+    ahead = None
+    def fetch():
+        return asyncio.gather(*(pull(e.host, e.port, token, e.cursor, timeout, connection=stream)
+                                for e, stream in zip(endpoints, streams)), return_exceptions=True)
+
+    def report(pending):
+        print('CCLD_PULL_STATS', json.dumps(dict(polls=polls, peak_pending=peak_pending,
+              peak_node_pending=peak_node_pending, final_pending=pending,
+              records=sum(e.cursor for e in endpoints), overlapping_pulls=prefetches,
+              fetch_wait_s=fetch_s, dispatch_s=route_s, decision_s=decide_s,
+              shared_bytes=getattr(analysis, 'shared_bytes', 0),
+              pipe_bytes=getattr(analysis, 'pipe_bytes', 0))), file=sys.stderr, flush=True)
+
     while True:
         if stop.is_set() and shutdown_deadline is None:
             shutdown_deadline = time.monotonic() + 10
         tick_start = time.monotonic()
-        results = await asyncio.gather(*(pull(e.host, e.port, token, e.cursor, timeout, connection=stream)
-                                         for e, stream in zip(endpoints, streams)),
-                                       return_exceptions=True)
+        results = await (ahead if ahead is not None else fetch())
+        ahead = None
+        loaded = time.monotonic()
+        fetch_s += loaded - tick_start
         complete, active, unreachable = True, 0, []
+        pending = 0
+        polls += 1
         for endpoint, result in zip(endpoints, results):
             if isinstance(result, (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError)):
                 unreachable.append(f'{endpoint.host}:{endpoint.port}')
                 continue
             if isinstance(result, BaseException):
                 raise result
-            complete &= endpoint.accept(result, analysis)
+            try:
+                complete &= endpoint.accept(result, analysis)
+            except ValueError:
+                report(None)
+                raise
             active += result.active
+            left = result.end - endpoint.cursor
+            pending += left
+            peak_node_pending = max(peak_node_pending, left)
+        peak_pending = max(peak_pending, pending)
         if ready and unreachable != previous_unreachable:
             if unreachable:
                 print('CCL-D temporarily missing nodes: ' + ', '.join(unreachable), file=sys.stderr, flush=True)
@@ -693,7 +764,24 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
         caught_up = complete and not unreachable
         if getattr(analysis,'capture',None):
             analysis.capture.record(results,caught_up)
-        await analysis.process(allow_partial_hang=caught_up)
+        # A single outstanding pull is safe when all cursors are known,
+        # the current cut is incomplete and no agent has failed. Its result
+        # cannot update any cursor or influence this cut's proof.
+        dispatched = time.monotonic()
+        route_s += dispatched - loaded
+        if (pending and not unreachable and hasattr(analysis, 'shared_bytes')
+                and not stop.is_set() and shutdown_deadline is None):
+            ahead = fetch()
+            prefetches += 1
+        try:
+            await analysis.process(allow_partial_hang=caught_up)
+        except BaseException:
+            if ahead is not None:
+                ahead.cancel()
+                await asyncio.gather(ahead, return_exceptions=True)
+            report(None)
+            raise
+        decide_s += time.monotonic() - dispatched
         if getattr(analysis,'pressure',None):
             analysis.pressure.add(1000*(time.monotonic()-tick_start),caught_up)
         if not unreachable:
@@ -702,13 +790,15 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
                 ready = True
             if caught_up and stop.is_set() and not active:
                 await analysis.finish(endpoints)
+                # Agent-side unread records at the sampled heads. No extra pull.
+                report(pending)
                 return
         if (not ready and time.monotonic() > startup_deadline) or (
                 shutdown_deadline is not None and time.monotonic() > shutdown_deadline):
             pending = ', '.join(unreachable) if unreachable else 'undrained rank streams'
             raise ValueError(f'could not establish complete telemetry from {pending}')
         delay = poll_s if unreachable or complete else 0
-        if complete and not unreachable and getattr(analysis,'pressure',None):
+        if complete and not unreachable:
             delay = max(0.,poll_s-(time.monotonic()-tick_start))
         if delay and not stop.is_set():
             try:
@@ -759,7 +849,10 @@ async def run(args, cfg):
     token = job_token()
     from .capacity import PressureWatch, budget, select_profile
     auto = args.decode_workers == 'auto'
-    if auto or args.record_owner_cuts:
+    if args.domain_workers:
+        from .domain_online import DomainAnalysis
+        analysis = DomainAnalysis(cfg, emit, args.domain_workers)
+    elif auto or args.record_owner_cuts:
         layout = json.loads(args.pipeline_layout.read_text())
         if auto:
             bound = budget(args.analysis_cores)
@@ -837,6 +930,8 @@ def main():
     p.add_argument('--node', type=address, action='append', required=True, help='one HOST:PORT per training node')
     p.add_argument('--poll-s', type=float, default=.2)
     p.add_argument('--timeout-s', type=float, default=2.)
+    p.add_argument('--domain-workers', type=int, default=0,
+                   help='online domain owners (1-32), independent from decode-only workers')
     p.add_argument('--decode-workers', type=lambda s: s if s=='auto' else int(s), default=1,
                    help='auto with a layout, 1 for serial, N for communicator owners with a pipeline layout or rank decoders without one')
     p.add_argument('--owner-profile', type=Path, help='native measured replay profile for auto')
@@ -866,10 +961,13 @@ def main():
         p.error('--owner-profile requires --decode-workers auto')
     if args.decode_workers != 'auto' and args.decode_workers < 1:
         p.error('--decode-workers must be positive')
+    if not 0 <= args.domain_workers <= 32 or (args.domain_workers and (
+            args.pipeline_layout or args.decode_workers != 1 or args.coalesce_completed or args.record_owner_cuts)):
+        p.error('--domain-workers requires ordinary online analysis without decode-only workers or PP layout')
     if args.coalesce_completed and args.decode_workers == 1:
         p.error('--coalesce-completed requires multiple decode workers')
     try:
-        asyncio.run(run(args, decision_config(p, args)))
+        asyncio.run(run(args, decision_config(p, args, flush_last_window=True)))
     except (ValueError, OSError) as exc:
         emit({'category': 'coverage_gap', 'kind': 'undetermined', 'roots': [], 'reason': str(exc)})
         return 1
