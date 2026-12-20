@@ -42,8 +42,9 @@ def graph_wait_scores(states: dict[int, dict]) -> dict:
         raise ValueError('missing, duplicate, or inconsistent channel sets')
     delta: dict[int, int] = defaultdict(int)
     volume = 0
+    ordered = sorted(ranks)
     for cid in sorted(ids):
-        for r in sorted(ranks):
+        for r in ordered:
             c = maps[r][cid]
             nxt, prev = c.get('ring_next'), c.get('ring_prev')
             if (type(nxt) is not int or type(prev) is not int or nxt not in ranks or prev not in ranks or
@@ -51,7 +52,7 @@ def graph_wait_scores(states: dict[int, dict]) -> dict:
                     maps[prev][cid].get('ring_next') != r):
                 raise ValueError(f'channel {cid}: invalid Ring links')
             credit, data = c.get('wait_credit_spins'), maps[nxt][cid].get('wait_data_spins')
-            if any(type(v) is not int or v < 0 for v in (credit, data)):
+            if type(credit) is not int or credit < 0 or type(data) is not int or data < 0:
                 raise ValueError(f'channel {cid}: invalid wait values')
             delta[r] += data - credit
             delta[nxt] += credit - data
@@ -554,7 +555,7 @@ class ServiceWindows:
         self.support.reset()
 
     def consider(self, op, states, entry, dynamic, cfg, *, fast_base=0, snapshots=None,
-                 hosts=None, anchors=(), previous=None, clocks=None, learn=True):
+                 hosts=None, anchors=(), previous=None, clocks=None, learn=True, _operation_score=None):
         self.observation = None
         ds = [v['duration_ns'] / 1e6 for v in states.values()]
         lo, hi = min(ds), max(ds)
@@ -581,11 +582,11 @@ class ServiceWindows:
         # A single call is evaluated before choosing a window representative.
         # Compare the fastest member with past fastest members. This view
         # never increments, clears or replaces sustained-window support.
-        score = None
+        score = _operation_score
         if (entry and snapshots and fast_base > 0 and lo > fast_base * factor
                 and all(len(snapshots.get(r, ())) >= 2 for r in states)):
             try:
-                score = graph_wait_scores(states)
+                score = score or graph_wait_scores(states)
             except ValueError:
                 pass  # The independent window path still handles invalid rings.
             if score and len(score['forced_top_ranks']) == 1 and score['top_gap'] >= cfg.ring_wait_gap:

@@ -15,6 +15,8 @@ COMMON = tuple(
     f"ccld/{folder}/{module}.py"
     for folder, modules in (
         ("analyzer", (
+            "single_operation",
+            "domain_online",
             "ccld_analyze", "results", "live", "parallel", "cross_domain", "admission",
             "hang_evidence", "entry_proof", "phase_reference", "ring_roles", "service_evidence",
             "ring_wait", "tree_wait", "tree_hang", "tree_s1_vote", "clock_bounds",
@@ -25,12 +27,24 @@ COMMON = tuple(
             "dense_lifecycle", "pipeline_tail",
         )),
         ("tools", (
+            "build_snapshot",
+            "affinity",
             "decode_async_wait", "decode_ccld_binary", "pipeline_trace", "wait_memory",
             "wait_observation", "trace_storage", "trace_agent", "pathvector/__init__",
             "pathvector/pp_attribution", "pathvector/pp_evidence", "pathvector/evidence",
             "pathvector/passive_decision", "pathvector/protocol",
         )),
         ("tests", (
+            "test_tail_and_placement",
+            "test_single_operation",
+            "test_pull_inflate",
+            "test_parallel_witnesses",
+            "test_live_pairs",
+            "test_live_clock_history",
+            "test_independent_service",
+            "test_domain_queue",
+            "test_domain_online",
+            "test_batch_evidence",
             "test_rank_results", "test_early_recovery", "test_stream_chain", "test_wait_lifetime", "test_dense_parity", "test_broadcast_sequence", "test_dense_pipeline",
             "test_native_pipeline", "test_pipeline_evidence", "test_hierarchy", "test_adaptive",
             "test_joint", "test_joint_live", "test_pair_wait", "test_dp_phase", "test_dp_prefix", "test_dp_proof", "test_adaptive_wait", "test_frame_production", "test_slow_settings",
@@ -48,6 +62,7 @@ COMMON = tuple(
 ) + ("ccld/analyzer/dense_batch.cc", "experiments/dense-hierarchy/call_scope.py",
      "experiments/dense-hierarchy/placement.py")
 COMMON += (
+    "ccld/tools/snapshot_batch.c",
     "backends/handoff/Makefile",
     "backends/handoff/dp_page.hpp",
     "backends/handoff/dp_reader.cc",

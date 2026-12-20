@@ -554,6 +554,12 @@ class LiveProcessTests(unittest.IsolatedAsyncioTestCase):
             await analysis.close()
 
     async def test_controller_pulls_two_agents_and_reports_hang_while_rank_streams_are_open(self):
+        await self.check_controller('--decode-workers')
+
+    async def test_domain_workers_keep_live_hang_and_complete_summary(self):
+        await self.check_controller('--domain-workers')
+
+    async def check_controller(self, workers):
         with tempfile.TemporaryDirectory(prefix='ccld-pull-', dir='/tmp') as temp:
             env = dict(os.environ, CCLD_PULL_TOKEN='32' * 32)
             children, writers = [], []
@@ -576,7 +582,7 @@ class LiveProcessTests(unittest.IsolatedAsyncioTestCase):
                     endpoints.extend(['--node', ready.split()[1].decode()])
                     paths.append(path)
                 observer = await launch('ccld.analyzer.live', *endpoints, '--poll-s', '.01',
-                                        '--baseline-ms', '1', '--hang-s', '1', '--decode-workers', '2')
+                                        '--baseline-ms', '1', '--hang-s', '1', workers, '2')
                 self.assertEqual(await asyncio.wait_for(observer.stderr.readline(), 5), b'CCLD_ANALYZER_READY\n')
                 for rank, path in enumerate(paths):
                     _, writer = await asyncio.open_unix_connection(str(path))
@@ -607,6 +613,11 @@ class LiveProcessTests(unittest.IsolatedAsyncioTestCase):
                 observer.send_signal(signal.SIGTERM)
                 stdout, stderr = await asyncio.wait_for(observer.communicate(), 5)
                 self.assertEqual(observer.returncode, 0, stderr)
+                peaks = [json.loads(line.split(b' ', 1)[1]) for line in stderr.splitlines()
+                         if line.startswith(b'CCLD_PULL_STATS ')]
+                self.assertEqual(len(peaks), 1)
+                self.assertEqual(peaks[0]['final_pending'], 0)
+                self.assertGreaterEqual(peaks[0]['records'], 6)
                 summary = json.loads(stdout.splitlines()[-1])
                 self.assertEqual(summary['events']['comm_end'], 2)
                 self.assertEqual(summary['communicators_with_gaps'], 0)

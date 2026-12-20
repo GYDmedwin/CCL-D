@@ -33,6 +33,8 @@ RESPONSE = struct.Struct('!8s16sQQIIQQ')
 CLOCK_RESPONSE = struct.Struct('!8s16sQQ64s')
 RECORD_HEADER = struct.Struct('<III4xQQ40xII')
 MAX_PULL = 4096
+# Keep small replies inline. Large zlib inflations can run across endpoints.
+THREADED_INFLATE_BYTES = 256 * 1024
 
 
 def job_token():
@@ -458,6 +460,17 @@ class Pull:
         return len(self.records) // RECORD_BYTES
 
 
+def _inflate_batch(data, raw_bytes):
+    expansion = zlib.decompressobj()
+    try:
+        data = expansion.decompress(data, max_length=raw_bytes + 1)
+    except zlib.error as exc:
+        raise ValueError('invalid compressed telemetry batch') from exc
+    if len(data) != raw_bytes or not expansion.eof or expansion.unused_data:
+        raise ValueError('compressed telemetry batch size does not match its header')
+    return data
+
+
 async def pull(host, port, token, cursor, timeout, *, connection=None):
     async def exchange(reader, writer):
         writer.write(REQUEST.pack(PROTOCOL, token, cursor))
@@ -471,13 +484,12 @@ async def pull(host, port, token, cursor, timeout, *, connection=None):
             raise ValueError('invalid node-agent response')
         data = await reader.readexactly(encoded_bytes)
         if encoded_bytes < raw_bytes:
-            expansion = zlib.decompressobj()
-            try:
-                data = expansion.decompress(data, max_length=raw_bytes + 1)
-            except zlib.error as exc:
-                raise ValueError('invalid compressed telemetry batch') from exc
-            if len(data) != raw_bytes or not expansion.eof or expansion.unused_data:
-                raise ValueError('compressed telemetry batch size does not match its header')
+            # Stay inside the connection's timeout. Each worker owns only
+            # its bytes and inflater, never the endpoint cursor or stream.
+            if raw_bytes >= THREADED_INFLATE_BYTES:
+                data = await asyncio.to_thread(_inflate_batch, data, raw_bytes)
+            else:
+                data = _inflate_batch(data, raw_bytes)
         return Pull(epoch, oldest, end, failed, active, data, encoded_bytes)
     return await request_node(host, port, timeout, exchange, connection)
 

@@ -25,6 +25,7 @@ if __package__:
     from .admission import (RankAdmission, late_entry_set, release_anchor, bracket_late_entries, IdleEntry,
                            fresh_arrivals, fresh_cohort, vote_horizon_ns, AdmissionSupport, EntrySkew)
     from .entry_proof import direct_admission
+    from .single_operation import prove_once
     from .phase_reference import split_review, reconcile, paired_peak
     from .ring_roles import RoleRun, ServiceSignal, _local_residuals
     from .ring_wait import graph_wait_scores, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries
@@ -37,6 +38,7 @@ else:
     from admission import (RankAdmission, late_entry_set, release_anchor, bracket_late_entries, IdleEntry,
                            fresh_arrivals, fresh_cohort, vote_horizon_ns, AdmissionSupport, EntrySkew)
     from entry_proof import direct_admission
+    from single_operation import prove_once
     from phase_reference import split_review, reconcile, paired_peak
     from ring_roles import RoleRun, ServiceSignal, _local_residuals
     from ring_wait import graph_wait_scores, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries
@@ -67,6 +69,7 @@ class Config:
     tree_cross_host_phases: bool = False
     auto_pair_window: bool = False
     rolling_baseline: bool = True
+    single_operation_proof: bool = False
 
 
 def load_records(paths: list[Path], allow_partial: bool = False) -> tuple[list[dict], list[str]]:
@@ -709,17 +712,34 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
 PROFILE_FIELDS = ('op', 'count', 'datatype', 'algorithm', 'protocol', 'n_channels', 'reduction_op')
 
 
+@lru_cache(maxsize=256)
+def _profile_names(op, datatype, algorithm, protocol, reduction):
+    return (op.strip().lower(), datatype.strip().lower(), algorithm.strip().lower(),
+            protocol.strip().lower(), reduction.strip().lower())
+
+
 def operation_profile(event):
     count = event.get('count')
     channels = event.get('n_channels')
     if channels is None:
         channels = len(event.get('channels') or ())
-    names = tuple(event.get(field) for field in ('op', 'datatype', 'algorithm', 'protocol'))
-    if (type(count) is not int or count < 0 or type(channels) is not int or channels < 1 or
-            any(not isinstance(name, str) or not name.strip() for name in names)):
+    if type(count) is not int or count < 0 or type(channels) is not int or channels < 1:
         return None
-    op, datatype, algorithm, protocol = (name.strip().lower() for name in names)
-    reduction = str(event.get('reduction_op', '')).strip().lower()
+    op, datatype = event.get('op'), event.get('datatype')
+    algorithm, protocol = event.get('algorithm'), event.get('protocol')
+    reduction = event.get('reduction_op', '')
+    if (type(op) is str and type(datatype) is str and type(algorithm) is str and
+            type(protocol) is str and type(reduction) is str and
+            len(op) + len(datatype) + len(algorithm) + len(protocol) + len(reduction) <= 128):
+        op, datatype, algorithm, protocol, reduction = _profile_names(op, datatype, algorithm, protocol, reduction)
+        if not (op and datatype and algorithm and protocol):
+            return None
+    else:
+        names = op, datatype, algorithm, protocol
+        if any(not isinstance(name, str) or not name.strip() for name in names):
+            return None
+        op, datatype, algorithm, protocol = (name.strip().lower() for name in names)
+        reduction = str(reduction).strip().lower()
     return op, count, datatype, algorithm, protocol, channels, reduction
 
 
@@ -980,6 +1000,8 @@ class SlowWindows:
         # sample, even when the global duration gate would accept it.
         split = None
         split_pending = False
+        independent = None
+        phase_candidate = {}
         duration_bounds = None
         direct = reference and ring_probe and cross_host and world > 2 and self.cfg.rolling_baseline
         if (direct and profile.ready is not None and when > profile.ready
@@ -989,16 +1011,68 @@ class SlowWindows:
             durations = [e['duration_ns'] for e in states.values()]
             duration_bounds = min(durations), max(durations)
             normal = sorted(a[0] for a in profile.entry_refs)[1]
-            # Screen with earlier whole calls. A short fastest rank must not
-            # preempt a distinct, phase-verified transport stall. No operation
-            # can teach its own reference, even during confirmation.
-            if (clocks is not None and normal * (1 + self.cfg.slow_threshold)
-                    < duration_bounds[1] < self.cfg.hang_s * 1e9):
+            admission = None
+            fast = profile.rolling.fast
+            if fast is None:
+                fast = profile.fastest_total_ms / profile.count
+            if (duration_bounds[1] - duration_bounds[0] > normal
+                    and duration_bounds[0] <= fast * (1 + self.cfg.slow_threshold) * 1e6):
+                refs = tuple(a[1] for a in profile.entry_refs)
+                admission = direct_admission(states, prev_entry[1], rank_hosts, refs,
+                                         snapshots, clocks, self.cfg, normal)
+            # Separate the two extrema. A historically noisy maximum
+            # cannot rule out a common slowdown. The minimum clearing
+            # its own reference plus a fresh duration spread is a reason
+            # to inspect the phases, never an extra vote or a verdict.
+            # The latter screen is disjoint from direct admission above.
+            low_ns, high_ns = duration_bounds
+            high_limit = normal * (1 + self.cfg.slow_threshold)
+            common_screen = (fast is not None and fast > 0 and low_ns > fast * (1 + self.cfg.slow_threshold) * 1e6
+                             and high_ns - low_ns > normal)
+            if (self.cfg.single_operation_proof and clocks is not None
+                    and high_limit < high_ns < self.cfg.hang_s * 1e9):
+                independent = prove_once(op, states, rank_hosts, prev_entry[1],
+                                         tuple(a[1] for a in profile.entry_refs),
+                                         tuple(profile.paired_history), snapshots,
+                                         clocks, self.cfg, normal, admission)
+                if independent:
+                    if independent['kind'] == 'S1':
+                        # This call is still exactly one genuine admission
+                        # observation if an episode continues on the next op.
+                        self.emit_admission(profile, key, op, states, admission[0], admission[1],
+                                            detail=independent, independent=True)
+                        return
+                    item = result_common(self.comm, op, 'slow')
+                    item.update(independent, window=int(window), baseline='dynamic',
+                                slowdown_ratio=high_ns / normal - 1,
+                                t_min_ms=low_ns / 1e6, t_max_ms=high_ns / 1e6,
+                                operation_profile=dict(zip(PROFILE_FIELDS, key)))
+                    independent = item
+            review_note = None
+            if admission and not admission[2]['service_in_envelope']:
+                review_note = dict(incomplete_at='service_screen', clock_available=clocks is not None,
+                                   longest_ms=high_ns/1e6, screen_ms=high_limit/1e6)
+            # The two duration extrema are only a screen. Once a directed
+            # late edge is verified but its service remains unresolved,
+            # a below-screen duration cannot veto phase inspection. This
+            # requests the same full proof; it casts no vote on its own.
+            inspect_edge = (review_note is not None
+                            and admission[2].get('entry_check') == 'direct_data_wait')
+            if (clocks is not None and high_ns < self.cfg.hang_s * 1e9
+                    and (high_ns > high_limit or common_screen or inspect_edge)):
                 if profile.split_votes is None:
                     profile.split_votes = RoleRun()
                 proof = split_review(profile.split_votes, op, states, rank_hosts, prev_entry[1],
                                      tuple(a[1] for a in profile.entry_refs), snapshots,
-                                     clocks, self.cfg, tuple(profile.paired_history))
+                                     clocks, self.cfg, tuple(profile.paired_history), pending=phase_candidate,
+                                     admission=admission, review=review_note)
+                if high_ns <= high_limit and (proof is not None or phase_candidate):
+                    evidence_row = proof if proof is not None else phase_candidate
+                    evidence_row.update(phase_screen=('fastest_and_spread' if common_screen else 'direct_data_wait'),
+                                        fastest_baseline_ms=fast,
+                                        fastest_observed_ms=low_ns/1e6,
+                                        longest_observed_ms=high_ns/1e6,
+                                        longest_screen_ms=high_limit/1e6)
                 # A valid joint witness must not teach the healthy profile
                 # while awaiting confirmation in a subsequent operation.
                 vote = profile.split_votes.edge
@@ -1009,63 +1083,57 @@ class SlowWindows:
                                 t_min_ms=duration_bounds[0]/1e6, t_max_ms=duration_bounds[1]/1e6,
                                 operation_profile=dict(zip(PROFILE_FIELDS, key)))
                     split = item
-            fast = profile.rolling.fast
-            if fast is None:
-                fast = profile.fastest_total_ms / profile.count
-            if (duration_bounds[1] - duration_bounds[0] > normal
-                    and duration_bounds[0] <= fast * (1 + self.cfg.slow_threshold) * 1e6):
-                refs = tuple(a[1] for a in profile.entry_refs)
-                proof = direct_admission(states, prev_entry[1], rank_hosts, refs,
-                                         snapshots, clocks, self.cfg, normal)
-                if proof:
-                    reference_ms, evidence, detail = proof
-                    # A normal whole-call duration does not rule out a new
-                    # post-entry wait. Resolve positive phase evidence before
-                    # deciding on admission alone or selecting a window.
-                    if split_pending or not detail['service_in_envelope']:
-                        item = result_common(self.comm, op, 'slow')
-                        item.update(detail, kind='undetermined', roots=[], group='ring-entry',
-                                    compute_candidates=list(evidence[0]), window=int(window),
-                                    t_base_ms=reference_ms, baseline='dynamic',
-                                    t_min_ms=duration_bounds[0] / 1e6, t_max_ms=duration_bounds[1] / 1e6,
-                                    operation_profile=dict(zip(PROFILE_FIELDS, key)),
-                                    reason='late supplier observed but independent service not excluded')
-                        if self._before_service_window(profile, item, split, states):
-                            return
-                        if split_pending:
-                            item['reason'] = 'waiting for independent service confirmation'
-                            self.emit(item)
-                            return
-                    if not detail['service_in_envelope']:
-                        # Do not preempt the independent whole-call proof.
-                        # The profile and its last three edge references
-                        # summarize different histories. Require agreement
-                        # on the entrant AND normal local release under the
-                        # original profile. Never bypass the remote bound.
-                        prior_ms = profile.rolling.peak or profile.total_ms / profile.count
-                        if (duration_bounds[1] > prior_ms * (1 + self.cfg.slow_threshold) * 1e6
-                                and detail['local_release_ms'] <= prior_ms
-                                and detail['service_upper_ms'] <= detail['service_limit_ms']):
-                            cohort = fresh_cohort(states, rank_hosts, prev_entry[1], prior_ms, self.cfg)
-                            if cohort and cohort[0] == evidence[0]:
-                                self.emit_admission(profile, key, op, states, prior_ms, cohort)
-                                return
-                        # A separated arrival can coexist with a slow
-                        # transport. Keep the independent service-window
-                        # test, but never enroll this call as healthy.
-                        if profile.service is not None and profile.service.consider(
-                                op, states, fresh_arrivals(states, rank_hosts, prev_entry[1]),
-                                True, self.cfg, hosts=rank_hosts, previous=prev_entry[1],
-                                anchors=tuple(profile.anchors), clocks=clocks, learn=False):
-                            return
+            if admission and not independent:
+                reference_ms, evidence, detail = admission
+                # A normal whole-call duration does not rule out a new
+                # post-entry wait. Resolve positive phase evidence before
+                # deciding on admission alone or selecting a window.
+                if split_pending or not detail['service_in_envelope']:
+                    item = result_common(self.comm, op, 'slow')
+                    item.update(detail, kind='undetermined', roots=[], group='ring-entry',
+                                compute_candidates=list(evidence[0]), window=int(window),
+                                t_base_ms=reference_ms, baseline='dynamic',
+                                t_min_ms=duration_bounds[0] / 1e6, t_max_ms=duration_bounds[1] / 1e6,
+                                operation_profile=dict(zip(PROFILE_FIELDS, key)),
+                                reason='late supplier observed but independent service not excluded')
+                    if self._before_service_window(profile, item, split, states, rank_hosts, phase_candidate):
+                        return
+                    if split_pending:
+                        item['reason'] = 'waiting for independent service confirmation'
                         self.emit(item)
                         return
-                    self.emit_admission(profile, key, op, states, reference_ms, evidence, detail=detail)
+                if not detail['service_in_envelope']:
+                    # Do not preempt the independent whole-call proof.
+                    # The profile and its last three edge references
+                    # summarize different histories. Require agreement
+                    # on the entrant AND normal local release under the
+                    # original profile. Never bypass the remote bound.
+                    prior_ms = profile.rolling.peak or profile.total_ms / profile.count
+                    if (duration_bounds[1] > prior_ms * (1 + self.cfg.slow_threshold) * 1e6
+                            and detail['local_release_ms'] <= prior_ms
+                            and detail['service_upper_ms'] <= detail['service_limit_ms']):
+                        cohort = fresh_cohort(states, rank_hosts, prev_entry[1], prior_ms, self.cfg)
+                        if cohort and cohort[0] == evidence[0]:
+                            self.emit_admission(profile, key, op, states, prior_ms, cohort)
+                            return
+                    # A separated arrival can coexist with a slow
+                    # transport. Keep the independent service-window
+                    # test, but never enroll this call as healthy.
+                    if profile.service is not None and profile.service.consider(
+                            op, states, fresh_arrivals(states, rank_hosts, prev_entry[1]),
+                            True, self.cfg, hosts=rank_hosts, previous=prev_entry[1],
+                            anchors=tuple(profile.anchors), clocks=clocks, learn=False):
+                        return
+                    if review_note and not split and not phase_candidate:
+                        item['service_review'] = review_note
+                    self.emit(item)
                     return
+                self.emit_admission(profile, key, op, states, reference_ms, evidence, detail=detail)
+                return
         previous_count = profile.count
         accepted = profile.rolling.accepted
         base, source = profile.observe(when, states, self.cfg, track_admission,
-                                       duration_bounds, learn=not split_pending)
+                                       duration_bounds, learn=not (split_pending or independent))
         if direct and (profile.count > previous_count or profile.rolling.accepted > accepted):
             longest = duration_bounds[1] if duration_bounds else max(e['duration_ns'] for e in states.values())
             profile.entry_refs.append((longest, reference))
@@ -1073,7 +1141,7 @@ class SlowWindows:
                 sample = paired_peak(states)
                 last = profile.paired_history[-1][1] if profile.paired_history else None
                 if sample and last and sample[1] == last[1]:
-                    sample = sample[0], last[1]  # share immutable layout across the short history
+                    sample = sample[0], last[1], sample[2]  # share immutable layout across the short history
                 profile.paired_history.append((op, sample))
         if (ring_probe and world == 2 and not cross_host
                 and (profile.count > previous_count or profile.rolling.accepted > accepted)
@@ -1154,12 +1222,22 @@ class SlowWindows:
                              < high < self.cfg.hang_s * 1e9)
         else:
             eligible = False
+        # An independently confirmed call may still be the first observation
+        # of a sustained episode. Run the normal eligible voters against the
+        # same evidence. Never re-submit a confirmed call for later credit.
+        if independent:
+            if profile.service is not None:
+                profile.service.invalidate()
+            profile.detections['ring:service_op'] = op
+            self.emit(independent)
+            if not (eligible or paired_review):
+                return
         # Do not let an admission vote preempt an independent service review.
         waiting_entry = None
         # Local peers can witness fresh admission skew even when a slow
         # completion poll inflates the group baseline on just one host.
         # Preserve that evidence without changing the operator's S1 gate.
-        if (previous and world > 2 and self.cfg.rolling_baseline and idle is None
+        if (not independent and previous and world > 2 and self.cfg.rolling_baseline and idle is None
                 and key and key[0] == 'allreduce' and key[3] == 'ring' and key[1] > 0
                 and len(states) == world and rank_hosts
                 and (ring_consistent or all(operation_profile(e) == key for e in states.values()))):
@@ -1171,7 +1249,7 @@ class SlowWindows:
                 item = result_common(self.comm, op, 'slow')
                 item.update(note, group='ring-entry', operation_profile=dict(zip(PROFILE_FIELDS, key)))
                 self.emit(item)
-        if (source == 'dynamic' and key and key[0] == 'allreduce' and key[3] in ('ring', 'tree')
+        if (not independent and source == 'dynamic' and key and key[0] == 'allreduce' and key[3] in ('ring', 'tree')
                 and world > 2 and len(states) == world and previous and rank_hosts
                 and max(event['duration_ns'] for event in states.values()) > base * (1 + self.cfg.slow_threshold) * 1e6):
             evidence = fresh_cohort(states, rank_hosts, previous, base, self.cfg)
@@ -1197,13 +1275,15 @@ class SlowWindows:
             if profile.service_signal is None:
                 profile.service_signal = ServiceSignal()
             signal = profile.service_signal.observe(states, rank_hosts, previous, base, op, self.cfg)
-            if signal:
+            if signal and not independent:
                 note = result_common(self.comm, op, 'observation')
                 note.update(signal, operation_profile=dict(zip(PROFILE_FIELDS, key)))
                 self.emit(note)
         # Preserve bilateral per-operation evidence before reducing to one
         # window representative. Only an independently stalled service can vote.
-        roles = same_rank = None
+        # Local to this operation. Service and role evaluation consume the
+        # exact same complete graph. Never reuse a score across operations.
+        roles = same_rank = score = None
         if eligible or paired_review:
             try:
                 score = graph_wait_scores(states)
@@ -1236,15 +1316,25 @@ class SlowWindows:
                                     operation_profile=dict(zip(PROFILE_FIELDS, key)))
                         review.check_edges(item, states, rank_hosts, previous, bounds_history,
                                            snapshots, clocks, self.cfg)
+                        if independent:
+                            return
                         if item.get('kind') in ('S3', 'undetermined'):
                             if profile.service is not None:
                                 profile.service.invalidate()
                             profile.detections['ring:service_op'] = op
-                            self.emit(review.confirmed_history(reconcile(item, split), rank_hosts, self.cfg))
+                            self._emit_roles(profile, review, item, split, phase_candidate, rank_hosts, score)
                             return
                 else:
                     roles = profile.role_run.observe(states, rank_hosts, previous, bounds_history,
                                                      snapshots, clocks, base, op, self.cfg, score, same_rank)
+        if independent:
+            if roles is not None:
+                # Advance only genuine observations on the ordinary path.
+                # Do not seed a pending retrospective claim or emit twice.
+                roles.update(op_count=op, t_base_ms=base)
+                profile.role_run.check_edges(roles, states, rank_hosts, previous, bounds_history,
+                                             snapshots, clocks, self.cfg, profile.paired_history)
+            return
         if waiting_entry:
             item = result_common(self.comm, op, 'slow')
             item.update(kind='undetermined', roots=[], compute_candidates=list(waiting_entry[0]),
@@ -1252,7 +1342,7 @@ class SlowWindows:
                         matched_min_base_ms=profile.fast_reference,
                         reason='late admission with unresolved residual service')
             item['operation_profile'] = dict(zip(PROFILE_FIELDS, key))
-            if not self._before_service_window(profile, item, split, states):
+            if not self._before_service_window(profile, item, split, states, rank_hosts, phase_candidate):
                 self.emit(item)
             return
         if (key and key[0] == 'allreduce' and key[3] == 'ring' and world > 2
@@ -1266,19 +1356,26 @@ class SlowWindows:
             if not ring_consistent or same_rank is not None:
                 profile.service.invalidate()
             else:
-                if roles is None and split is not None:
+                if roles is None and (split is not None or phase_candidate):
                     candidate = result_common(self.comm, op, 'slow')
                     candidate.update(kind='undetermined', roots=[], group='ring-service',
                                      window=int(self.window),
                                      operation_profile=dict(zip(PROFILE_FIELDS, key)))
                     if admission is not None and admission.confirmed_rank is not None:
                         candidate['compute_candidates'] = [admission.confirmed_rank]
-                    if self._before_service_window(profile, candidate, split, states):
+                    elif phase_candidate:
+                        # The two independently verified roles belong to
+                        # this operation even below the whole-call gate.
+                        # Retain the pair, never a fabricated extra vote.
+                        candidate['compute_candidates'] = phase_candidate['compute_candidates']
+                    if self._before_service_window(profile, candidate, split, states, rank_hosts,
+                                                   phase_candidate):
                         return
                 selected = profile.service.consider(
                     op, states, entry, source == 'dynamic', self.cfg,
                     fast_base=profile.fast_reference, snapshots=snapshots,
-                    hosts=rank_hosts, anchors=anchors, previous=previous, clocks=clocks)
+                    hosts=rank_hosts, anchors=anchors, previous=previous, clocks=clocks,
+                    _operation_score=score)
                 if profile.service.observation is not None:
                     item = result_common(self.comm, op, 'slow')
                     item.update(profile.service.observation, window=int(self.window),
@@ -1305,7 +1402,7 @@ class SlowWindows:
                 self.emit(earlier)
             profile.role_run.check_edges(item, states, rank_hosts, previous, bounds_history,
                                          snapshots, clocks, self.cfg, profile.paired_history)
-            self.emit(profile.role_run.confirmed_history(reconcile(item, split), rank_hosts, self.cfg, earlier))
+            self._emit_roles(profile, profile.role_run, item, split, phase_candidate, rank_hosts, score, earlier)
             return
         if key and source == 'initial':
             return
@@ -1406,7 +1503,72 @@ class SlowWindows:
                                           source, bounds, admission, adjacent, vote, pair, rank_hosts,
                                           anchors, verified, predecessor)
 
-    def _before_service_window(self, profile, candidate, split, states):
+    def _emit_roles(self, profile, voter, item, split, pending, hosts, score, earlier=None):
+        """Keep the voter attached to its evidence; never combine vote counts.
+
+        The same call may have independently qualified on both paths. Record
+        the secondary proof under the same unconfirmed row only if *both*
+        sets of owners agree exactly. Each voter checks its own operation
+        sequence, signature and topology. A formal result ends both runs of
+        pending claims, so an operation cannot be confirmed a second time.
+        """
+        phase = profile.split_votes
+        result = reconcile(item, split)
+        # Finish arbitration before projecting observations to the public
+        # role lists. Never hide a corroborated second source. Unconfirmed
+        # input evidence remains traceable with its global mapping, but is
+        # not an independent candidate or a retrospectively claimed vote.
+        def emit_primary():
+            row = voter.confirmed_history(item, hosts, self.cfg, earlier)
+            if (row.get('admission_status') in ('observed_once', 'unproved_excess')
+                    and row.get('service_confirmed') and row.get('kind') in ('detected', 'undetermined')
+                    and row.get('compute_candidates')
+                    and not row.get('roots') and not row.get('confirmed_prior_ops')
+                    and not row.get('compute_roots') and not row.get('late_entry_ranks')
+                    and (row.get('phase_witness') or {}).get('edge_observations', 0) <= 1):
+                row['late_entry_ranks'] = row['compute_candidates']
+                row['compute_candidates'] = []
+                if row['admission_status'] == 'observed_once':
+                    row['reason'] = 'service established, new admission observation awaits corroboration'
+                voter.pending_roles = None
+                if phase is not None:
+                    phase.pending_roles = None
+            self.emit(row)
+        if phase is None:
+            emit_primary()
+            return
+        tops = score.get('forced_top_ranks', ()) if score else ()
+        owner = tops[0] if len(tops) == 1 and score['top_gap'] >= self.cfg.ring_wait_gap else None
+        if result is split and (owner is None or owner in split['communication_roots']):
+            voter.pending_roles = None
+            self.emit(phase.confirmed_history(split, hosts, self.cfg, earlier))
+            return
+        if (pending and pending['op_count'] == item['op_count']
+                and item['kind'] in ('undetermined', 'detected')
+                and not item.get('roots') and not item.get('provisional')
+                and (owner is None or owner in pending['communication_candidates'])
+                and all(set(item.get(k, ())) == set(pending[k])
+                        for k in ('compute_candidates', 'communication_candidates'))):
+            proof = dict(pending, comm_hash=item['comm_hash'], operation_profile=item['operation_profile'])
+            phase.confirmed_history(proof, hosts, self.cfg)
+            if phase.pending_roles:
+                # Parent already carries the identifiers and both candidate
+                # sets, including the global rank mapping applied at emit().
+                item['phase_witness'] = {k: v for k, v in pending.items() if k not in
+                                         ('roots', 'compute_candidates', 'communication_candidates',
+                                          'group', 't_base_ms')}
+        else:
+            phase.pending_roles = None
+            # Agreement on a current formal verdict closes retrospective
+            # claims but preserves genuine adjacent observations.
+            agrees = (split and item['kind'] == 'S3'
+                      and all(set(item.get(k, ())) == set(split[k])
+                              for k in ('compute_roots', 'communication_roots')))
+            if (pending or split) and not agrees:
+                phase.edge = None
+        emit_primary()
+
+    def _before_service_window(self, profile, candidate, split, states, hosts=None, pending=None):
         """Resolve this operation before a window can discard or replace it.
 
         A completed two-phase proof and the strongest round in a time
@@ -1414,6 +1576,28 @@ class SlowWindows:
         roles and unique directional owner. Never use an older winner to
         validate or veto it, or erase an unrelated pending operation.
         """
+        if not split and pending:
+            # Only enrich a pending admission. Its own proof must name the
+            # same late members. Do not overrule an independent directional
+            # veto, or use this operation in a future confirmation.
+            score = graph_wait_scores(states)
+            tops = score['forced_top_ranks']
+            owners = pending['communication_candidates']
+            voter = profile.split_votes
+            if len(tops) == 1 and score['top_gap'] >= self.cfg.ring_wait_gap and tops[0] not in owners:
+                voter.edge = voter.pending_roles = None
+                candidate.update(communication_candidates=list(tops),
+                                 reason='independent phase and operation role evidence disagree')
+                self.emit(candidate)
+                return True
+            if (candidate.get('kind') != 'undetermined' or candidate.get('roots')
+                    or candidate['op_count'] != pending['op_count']
+                    or set(candidate.get('compute_candidates', ())) != set(pending['compute_candidates'])):
+                voter.edge = voter.pending_roles = None
+                return False
+            candidate.update(pending, reason='waiting for independent service confirmation')
+            self.emit(voter.confirmed_history(candidate, hosts, self.cfg))
+            return True
         if not split or any(candidate.get(k) != split.get(k)
                             for k in ('comm_hash', 'op_count', 'operation_profile')):
             return False
@@ -1425,12 +1609,16 @@ class SlowWindows:
         result = reconcile(candidate, split)
         if result is candidate:
             candidate['reason'] = 'independent phase and operation role evidence disagree'
+            if profile.split_votes is not None:
+                profile.split_votes.edge = profile.split_votes.pending_roles = None
         else:
+            if profile.split_votes is not None:
+                profile.split_votes.confirmed_history(result, hosts, self.cfg)
             profile.detections['ring:service_op'] = result['op_count']
         self.emit(result)
         return True
 
-    def emit_admission(self, profile, key, op, states, base, evidence, *, drained=False, detail=None):
+    def emit_admission(self, profile, key, op, states, base, evidence, *, drained=False, detail=None, independent=False):
         started = time.perf_counter_ns()
         ranks, gap_ms = evidence
         # Keep one vote sequence per member of a continuous episode.
@@ -1469,7 +1657,7 @@ class SlowWindows:
             item.update(rate_metric=self.cfg.rate_metric,
                         rate_scores=comparable_rate_scores(states, sorted(states), None, self.cfg.rate_metric))
         item['location_latency_ms'] = (time.perf_counter_ns() - started) / 1e6
-        if count < self.cfg.repeats:
+        if not independent and count < self.cfg.repeats:
             item.update(kind='detected', roots=[], candidate_kind='S1',
                         compute_candidates=list(ranks), reason='waiting for independent late admission evidence')
         else:
@@ -2071,6 +2259,8 @@ def add_decision_arguments(p):
     p.add_argument('--rate-metric', choices=('paper', 'delta'), default='paper')
     p.add_argument('--ring-wait-gap', type=float, default=0.2,
                    help='minimum normalized directional wait score gap')
+    p.add_argument('--single-operation-proof', action='store_true',
+                   help='allow an independent one-call proof on cross-host Rings with phase evidence')
     p.add_argument('--ring-wait-phases', action='store_true',
                    help='require same-host post-entry wait snapshots for mixed Ring slowdown')
     p.add_argument('--tree-wait-gap', type=float, default=0.2,
@@ -2088,11 +2278,16 @@ def decision_config(p, args, flush_last_window=False):
             args.baseline_rounds < 1 or args.baseline_skip < 0 or args.slow_warmup_ops < 0 or
             not (0 <= args.alpha < args.beta <= 1)):
         p.error('durations, baseline and counts must be positive; require 0 <= alpha < beta <= 1')
+    single = getattr(args, 'single_operation_proof', False)
+    if single and (not args.ring_wait_phases or args.baseline_scope != 'signature'
+                   or getattr(args, 'freeze_baseline', False)):
+        p.error('--single-operation-proof requires --ring-wait-phases and a rolling --baseline-scope signature')
     return Config(args.hang_s, args.window_s, args.baseline_ms, threshold,
                   repeats, args.alpha, args.beta, args.baseline_rounds, args.baseline_s,
                   args.rate_metric, flush_last_window, args.baseline_skip, args.ring_wait_gap,
                   args.slow_warmup_ops, args.baseline_scope, args.ring_wait_phases, args.tree_wait_gap,
-                  getattr(args, 'tree_cross_host_phases', False), rolling_baseline=not getattr(args, 'freeze_baseline', False))
+                  getattr(args, 'tree_cross_host_phases', False), rolling_baseline=not getattr(args, 'freeze_baseline', False),
+                  single_operation_proof=single)
 
 
 def main() -> int:

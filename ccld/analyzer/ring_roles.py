@@ -304,6 +304,15 @@ def _local_frontier(states, hosts, previous, limit_ms):
     return late
 
 
+# Common channel keys without cut evidence. An extension, including any
+# unexpected or incomplete wait_cut_* field, always gets a full prefix scan.
+_NO_CUT_FIELDS = frozenset((
+    'id', 'tree_parent', 'send_count', 'recv_count', 'send_rate', 'recv_rate',
+    'send_delta_per_ms', 'recv_delta_per_ms', 'ring_prev', 'ring_next',
+    'first_data_wait_observed_mono_ns', 'wait_data_spins', 'wait_credit_spins',
+))
+
+
 def _valid_ring_marks(event, samples):
     """Contradictory observations disqualify a direct-edge vote.
 
@@ -318,7 +327,7 @@ def _valid_ring_marks(event, samples):
                 ch.get('wait_data_spins', 0) <= 0):
             return False
         if 'wait_cut_age_ns' not in ch:
-            if any(k.startswith('wait_cut_') for k in ch):
+            if not _NO_CUT_FIELDS.issuperset(ch) and any(k.startswith('wait_cut_') for k in ch):
                 return False
             continue
         tick = ch['wait_cut_age_ns']
@@ -386,6 +395,16 @@ def paired_pressure(states, threshold, samples=None, ready=None, *, validate_tai
                     if not prefix:
                         raw[r] = None
                         continue
+        # Without an anchor or prefix the exact lower counters are zero.
+        # Keep the nonnegative check even when no subtraction is needed.
+        if anchor is None and prefix is None:
+            row = raw[r] = {}
+            for c in e['channels']:
+                credit, data = c['wait_credit_spins'], c['wait_data_spins']
+                if credit < 0 or data < 0:
+                    return None
+                row[c['id']] = credit - 0, data - 0
+            continue
         prior = {x['id']: x for x in anchor['channels']} if anchor else {}
         raw[r] = {}
         for c in e['channels']:
@@ -680,6 +699,106 @@ def _separated_launch(states, hosts, previous, anchors, limit_ms):
     return False
 
 
+def _service_suffix(states, hosts, previous, anchors, snapshots, clocks, base, senders, cfg):
+    """Check the same complete directed work and post-admission increments on both paths."""
+    if not previous or previous.keys() != states.keys() or not senders or len(anchors) < 2:
+        return
+    snapshots = snapshots or {}
+    alarm = base * (1 + cfg.slow_threshold) * 1e6
+    # graph_wait_scores has already checked each channel is a cycle.
+    edges = {r: {c['id']: c for c in e['channels']} for r, e in states.items()}
+    members = defaultdict(list)
+    for r, e in states.items():
+        members[hosts[r]].append(r)
+        series = snapshots.get(r, ())
+        if (e.get('_phase_capacity_lost') or not _valid_ring_marks(e, series)
+                or any(s.get('_phase_capacity_lost') or s.get('_terminal_conflict')
+                       or s.get('reduction_op') != e.get('reduction_op') for s in series)):
+            return
+        for cid, c in edges[r].items():
+            peer = edges[c['ring_next']][cid]
+            n = c.get('send_count')
+            if (type(n) is not int or n <= 0 or peer.get('ring_prev') != r
+                    or type(peer.get('recv_count')) is not int or n != peer['recv_count']):
+                return
+    if (not admission_envelope(anchors, hosts, base, cfg)
+            or paired_pressure(states, cfg.ring_wait_gap) != senders):
+        return
+    ready = _joint_ready(states, hosts, previous, anchors, clocks)
+    if not ready:
+        return
+    local_span = 0
+    drained = True
+    for group in members.values():
+        starts = [states[r]['start_mono_ns'] for r in group]
+        local_span = max(local_span, max(starts) - min(starts))
+        # A coincident boundary is not an interval in which *all* the
+        # local participants were idle. A back-to-back call can hide
+        # a prior producer gap behind its early completion.
+        drained &= max(previous[r][1] for r in group) < min(starts)
+    tail = min(e['mono_ns'] - ready[r] for r, e in states.items())
+    if (tail <= alarm or paired_pressure(states, cfg.ring_wait_gap, snapshots, ready,
+                                         validate_tail=True) != senders):
+        return
+    return ready, local_span, drained, tail
+
+
+def _bounded_queued_readiness(states, hosts, previous, anchors, snapshots, clocks, base, senders, cfg):
+    """Can admission and queued work together explain the service asymmetry?
+
+    For each member the ready instant lies between submission and the
+    conservative common frontier, including the preceding completion.
+    Require even the longest such interval to fit within healthy service,
+    and independent bilateral pressure strictly beyond that frontier.
+    """
+    if not clocks or not snapshots or not anchors or not previous:
+        return
+    # Drained calls already have an independent admission history.
+    # This proof is limited to a real, measured queued prefix.
+    if not any(previous[r][1] > e['start_mono_ns'] for r, e in states.items()):
+        return
+    if any(b - a > base * (1 + cfg.slow_threshold) * 1e6 for a, b in previous.values()):
+        return
+    suffix = _service_suffix(states, hosts, previous, anchors, snapshots, clocks, base, senders, cfg)
+    if not suffix:
+        return
+    ready, _, _, tail = suffix
+    exposure = max(ready[r] - e['start_mono_ns'] for r, e in states.items())
+    recent = _recent_service(anchors, states, states[0]['op_count'])
+    limit = min(base, recent or base, base * cfg.slow_threshold)
+    if 0 <= exposure <= limit * 1e6:
+        return dict(readiness_upper_ms=exposure / 1e6, readiness_limit_ms=limit,
+                    min_post_admission_service_ms=tail / 1e6)
+
+
+def _drained_cut(states, hosts, previous, clocks):
+    """Find a cut after all previous completions and before every new start.
+
+    An idle interval on one worker may simply reflect its early completion.
+    Project both ends, including the predecessor, with the same clock bounds.
+    Empty, contradictory or stale time evidence cannot close an episode.
+    """
+    if not clocks or not states or previous.keys() != states.keys():
+        return False
+    ranges = {}
+    for r, event in states.items():
+        done = previous[r][1]
+        start = event['start_mono_ns']
+        if not 0 <= done < start or not hosts.get(r):
+            return False
+        h = hosts[r]
+        earliest, last, first, latest = ranges.get(h, (done, done, start, start))
+        ranges[h] = min(earliest, done), max(last, done), min(first, start), max(latest, start)
+    lower, upper = [], []
+    for host, (left, last, first, right) in ranges.items():
+        bounds = clocks.offset(host, left, right)
+        if not bounds or bounds[0] > bounds[1]:
+            return False
+        lower.append(first + bounds[0])
+        upper.append(last + bounds[1])
+    return max(upper) < min(lower)
+
+
 def _layout_key(states, hosts):
     """Identity of *completed* work only, excluding progress and wait samples.
 
@@ -739,7 +858,7 @@ class RoleRun:
         prior, self.component = self.component, None
         # A tentative mixed observation is eligible to confirm a service
         # *component*, but must never supply a vote for pure service.
-        mixed = (row.get('kind') == 'detected' and row.get('compute_candidates')
+        mixed = (row.get('kind') in ('detected', 'undetermined') and row.get('compute_candidates')
                  and row.get('evidence_scope') == 'after_admission')
         if ((row.get('kind') != 'undetermined' and not mixed) or row.get('roots')
                 or row.get('evidence_scope') == 'ordered_subset'
@@ -749,61 +868,28 @@ class RoleRun:
         senders = tuple(row.get('communication_candidates', ()))
         if not senders or set(senders).intersection(row.get('compute_candidates', ())):
             return
-        snapshots = snapshots or {}
         base = row['t_base_ms']
-        alarm = base * (1 + cfg.slow_threshold) * 1e6
-        if row['min_fresh_service_ms'] * 1e6 <= alarm:
+        if row['min_fresh_service_ms'] <= base * (1 + cfg.slow_threshold):
             return
-        # graph_wait_scores has already checked each channel is a cycle.
-        edges = {r: {c['id']: c for c in e['channels']} for r, e in states.items()}
-        members = defaultdict(list)
-        for r, e in states.items():
-            members[hosts[r]].append(r)
-            series = snapshots.get(r, ())
-            if (e.get('_phase_capacity_lost') or not _valid_ring_marks(e, series)
-                    or any(s.get('_phase_capacity_lost') or s.get('_terminal_conflict')
-                           or s.get('reduction_op') != e.get('reduction_op') for s in series)):
-                return
-            for cid, c in edges[r].items():
-                peer = edges[c['ring_next']][cid]
-                n = c.get('send_count')
-                if (type(n) is not int or n <= 0 or peer.get('ring_prev') != r
-                        or type(peer.get('recv_count')) is not int or n != peer['recv_count']):
-                    return
-        if (not admission_envelope(anchors, hosts, base, cfg)
-                or paired_pressure(states, cfg.ring_wait_gap) != senders):
+        proof = _service_suffix(states, hosts, previous, anchors, snapshots, clocks,
+                                base, senders, cfg)
+        if not proof:
             return
-        ready = _joint_ready(states, hosts, previous, anchors, clocks)
-        if not ready:
-            return
-        local_span = 0
-        drained = True
-        for group in members.values():
-            starts = [states[r]['start_mono_ns'] for r in group]
-            local_span = max(local_span, max(starts) - min(starts))
-            # A coincident boundary is not an interval in which *all* the
-            # local participants were idle. A back-to-back call can hide
-            # a prior producer gap behind its early completion.
-            drained &= max(previous[r][1] for r in group) < min(starts)
-        tail = min(e['mono_ns'] - ready[r] for r, e in states.items())
-        if (tail <= alarm or paired_pressure(states, cfg.ring_wait_gap, snapshots, ready,
-                                             validate_tail=True) != senders):
-            return
+        ready, local_span, drained, tail = proof
         key = senders, _layout_key(states, hosts)
-        if prior and len(prior) == 6 and (prior[0] == key and prior[1] == op - 1
+        if prior and len(prior) in (6, 7) and (prior[0] == key and prior[1] == op - 1
                       and 0 < stamp - prior[2] <= vote_horizon_ns(cfg)):
             n, ops, eligible = prior[3] + 1, prior[4], prior[5]
+            established = len(prior) == 7 and prior[6]
         else:
-            n, ops, eligible = 1, deque(maxlen=16), 0
+            n, ops, eligible, established = 1, deque(maxlen=16), 0, False
         ops.append(op)
         # The original service-only stream is the contiguous suffix since
         # the last tentative mixed call. Reuse the same validated samples
         # and bounded identifiers, never merge votes across that boundary.
         eligible = 0 if mixed else eligible + 1
-        self.component = key, op, stamp, n, ops, eligible
+        self.component = key, op, stamp, n, ops, eligible, established
         target = max(3, cfg.repeats)
-        if n < target:
-            return
         launch = _joint_ready(states, hosts, previous, anchors, clocks, admission_only=True) if drained else ready
         if not launch:
             self.component = None
@@ -811,6 +897,20 @@ class RoleRun:
         exposure = max(launch[r] - e['start_mono_ns'] for r, e in states.items())
         recent = _recent_service(anchors, states, op)
         local_limit = min(base, recent or base)
+        # Pending operations may be corroborated later only if they
+        # independently passed both the admission and service tests.
+        aligned = (not mixed and drained and not active and not row.get('edge_observations')
+                   and not row.get('entry_separation_observed')
+                   and local_span <= local_limit * 1e6
+                   and exposure <= base * cfg.slow_threshold * 1e6)
+        if n < target:
+            if aligned:
+                row.update(service_scope='after_admission', service_detections=n,
+                           service_supporting_ops=list(ops), admission_status='bounded',
+                           submission_spread_upper_ms=exposure / 1e6,
+                           local_submission_span_ms=local_span / 1e6,
+                           admission_bound_ms=local_limit, min_post_admission_service_ms=tail / 1e6)
+            return
         row.update(service_confirmed=True, service_scope='after_admission',
                    service_detections=n, service_supporting_ops=list(ops),
                    min_post_admission_service_ms=tail / 1e6,
@@ -820,17 +920,47 @@ class RoleRun:
         # An empty list of late nominees is NOT evidence of aligned entry.
         # Prove an upper bound for the current call. A producer waiting
         # alone after the previous call cannot be hidden behind this test.
-        if (eligible < target or not drained or active or row.get('edge_observations')
-                or row.get('entry_separation_observed')
-                or local_span > local_limit * 1e6
-                or exposure > base * cfg.slow_threshold * 1e6):
+        # The service and admission questions have different lifetimes.
+        # Retain a first new entry observation inside an already certified
+        # service run. It must not create a second cause or a pure verdict.
+        if mixed:
+            if (established and not row.get('provisional') and
+                    row.get('edge_observations', 0) <= 1):
+                if row.get('detections') == 1:
+                    row['admission_status'] = 'observed_once'
+                elif (not row.get('edge_observations') and row.get('detections') == 0
+                      and row.get('entry_gap_lower_ms') is not None
+                      and row['entry_gap_lower_ms'] <= row['admission_limit_ms']):
+                    # Even a separated cohort needs a lower bound outside
+                    # the normal envelope before it can nominate a cause.
+                    row['admission_status'] = 'unproved_excess'
             return
+        if (not drained or row.get('edge_observations') or row.get('entry_separation_observed')
+                or local_span > local_limit * 1e6 or exposure > base * cfg.slow_threshold * 1e6):
+            return
+        if eligible < target or active:
+            # No votes across a change of service owner, topology or gap.
+            # An earlier input's ambiguity can be retired only by a new
+            # globally drained and tightly aligned call. This certifies
+            # just THIS admission, never the preceding mixed operations.
+            if (not established or row.get('compute_candidates') or
+                    exposure > local_limit * 1e6 or
+                    not _drained_cut(states, hosts, previous, clocks)):
+                return
+            self.input_overlap = None
+            row.update(admission_proof='fresh_drained_cut', admission_bound_ms=local_limit,
+                       prior_service_established=True, admission_supporting_ops=[op],
+                       detection_scope='post_admission_service')
+            # 'detections' is the number of independent communication
+            # observations. This admission proof applies to this call only.
+        self.component = key, op, stamp, n, ops, eligible, True
         for name in ('reason', 'compute_candidates', 'communication_candidates',
                      'local_entry_outliers'):
             row.pop(name, None)
         row.update(kind='S2', evidence_scope='bounded_joint_admission',
                    admission_status='bounded', roots=list(senders), compute_roots=[],
-                   detections=eligible, supporting_ops=list(ops)[-eligible:])
+                   detections=n if row.get('admission_proof') else eligible,
+                   supporting_ops=list(ops) if row.get('admission_proof') else list(ops)[-eligible:])
 
     def confirmed_history(self, row, hosts, cfg, earlier=None):
         """Describe only pending calls with their own two phase proofs.
@@ -840,48 +970,93 @@ class RoleRun:
         an inferred gap or re-emit an alert. A different signature, clock
         epoch, owner or evidence path terminates the suffix.
         """
-        prior, self.pending_roles = getattr(self, 'pending_roles', None), None
-        if row.get('method') != 'paired_ring_roles' or row.get('provisional'):
+        prior, self.pending_roles = getattr(self, 'pending_roles', None), {}
+        if not isinstance(prior, dict):
+            prior = {}  # An older checkpoint cannot supply per-path history.
+        method = row.get('method')
+        split = method in ('ring_split_phases', 'ring_phase_candidate')
+        if (not split and method != 'paired_ring_roles') or row.get('provisional') or not hosts:
             return row
         op, kind = row['op_count'], row['kind']
         scope = row.get('evidence_scope')
+        # Only calls independently clear of an admission anomaly may
+        # confirm pure service. A service component alone is insufficient.
+        if (not split and not row.get('compute_roots') and not row.get('compute_candidates')
+                and not row.get('entry_separation_observed') and not row.get('edge_observations')
+                and not row.get('phase_witness') and not row.get('admission_proof')
+                and not row.get('late_entry_ranks') and row.get('operation_profile')):
+            bounded = (row.get('admission_status') == 'bounded'
+                       and row.get('service_scope') == 'after_admission')
+            if ((bounded and ((kind == 'undetermined' and not row.get('roots'))
+                              or (kind == 'S2' and scope == 'bounded_joint_admission')))
+                    or (not bounded and scope == 'whole_call'
+                        and ((kind == 'detected' and not row.get('roots')) or kind == 'S2'))):
+                path = 'bounded_joint_admission' if bounded else scope
+                send = tuple(row.get('communication_roots') or row.get('communication_candidates') or ())
+                count = row.get('service_detections' if bounded else 'detections')
+                support = row.get('service_supporting_ops' if bounded else 'supporting_ops')
+                target = max(3, cfg.repeats)
+                if (send and count and count <= target and support
+                        and support[-1] == op and len(support) == min(count, self.ops.maxlen)):
+                    key = (row['comm_hash'], row['operation_profile'], send, tuple(sorted(hosts.items())))
+                    prev = prior.get(path)
+                    if prev and prev[:3] == (key, op - 1, count - 1):
+                        ops = prev[3]
+                    else:
+                        ops = deque(maxlen=self.ops.maxlen - 1)
+                    if kind == 'S2':
+                        if (ops and count == target and set(row['roots']) == set(send)
+                                and list(ops) == support[-len(ops)-1:-1]
+                                and (not earlier or earlier['op_count'] not in ops)):
+                            row['confirmed_prior_ops'] = list(ops)
+                    elif count < target:
+                        ops.append(op)
+                        self.pending_roles[path] = key, op, count, ops
+                return row
+        # A single call can independently satisfy both tests. Keep two
+        # separate suffixes. Never add their vote counts or join paths.
+        scopes = {}
         if kind == 'S3':
-            count = row.get('detections')
             producers, senders = row['compute_roots'], row['communication_roots']
-        else:
-            if row.get('roots'):
-                return row
+            scopes[scope] = row.get('detections')
+        elif kind in ('detected', 'undetermined') and not row.get('roots'):
             producers, senders = row.get('compute_candidates'), row.get('communication_candidates')
-            if kind == 'undetermined' and row.get('entry_scope') == 'direct_ring_dependency':
-                count, scope = row.get('edge_observations'), 'direct_ring_dependency'
-            elif kind == 'detected' and scope == 'after_admission':
-                count = row.get('detections')
-                # The service voter additionally checked equal work, no
-                # terminal-only counter flush, and a fresh common suffix.
-                if not self.component or self.component[1] != op:
-                    return row
-            else:
-                return row
-        target = max(3, cfg.repeats)
-        if (scope not in ('direct_ring_dependency', 'after_admission') or not count
-                or count > target or not producers or not senders or not hosts):
+            if row.get('entry_scope') == 'direct_ring_dependency':
+                scopes['direct_ring_dependency'] = row.get('edge_observations')
+            if (kind == 'detected' and scope == 'after_admission' and self.component
+                    and self.component[1] == op):
+                scopes[scope] = row.get('detections')
+        else:
             return row
-        key = (row['comm_hash'], row.get('operation_profile'), scope,
-               tuple(producers), tuple(senders), tuple(sorted(hosts.items())))
-        if prior and (prior[0] == key and prior[1] == op - 1 and prior[2] == count - 1):
-            ops = prior[3]
-        else:
-            ops = deque(maxlen=self.ops.maxlen - 1)
-        if kind == 'S3':
-            support = row.get('supporting_ops', [])
-            if (ops and count == target and support and support[-1] == op
-                    and list(ops) == support[-len(ops)-1:-1]):
-                confirmed = [i for i in ops if not earlier or i != earlier['op_count']]
-                if confirmed:
-                    row['confirmed_prior_ops'] = confirmed
-        else:
-            ops.append(op)
-            self.pending_roles = key, op, count, ops
+        if not producers or not senders:
+            return row
+        target = max(3, cfg.repeats)
+        for path, count in scopes.items():
+            if path not in ('direct_ring_dependency', 'after_admission') or not count or count > target:
+                continue
+            if split or (kind == 'detected' and path == 'direct_ring_dependency'):
+                if (not self.edge or self.edge[1] != op or self.edge[3] != count
+                        or self.edge[0][:2] != (tuple(producers), tuple(senders))):
+                    continue
+                if split and (kind == 'S3') != (method == 'ring_split_phases'):
+                    continue
+            key = (split, row['comm_hash'], row.get('operation_profile'),
+                   tuple(producers), tuple(senders), tuple(sorted(hosts.items())))
+            prev = prior.get(path)
+            if prev and prev[:3] == (key, op - 1, count - 1):
+                ops = prev[3]
+            else:
+                ops = deque(maxlen=self.ops.maxlen - 1)
+            if kind == 'S3':
+                support = row.get('supporting_ops', [])
+                if (ops and count == target and support and support[-1] == op
+                        and list(ops) == support[-len(ops)-1:-1]):
+                    confirmed = [i for i in ops if not earlier or i != earlier['op_count']]
+                    if confirmed:
+                        row['confirmed_prior_ops'] = confirmed
+            else:
+                ops.append(op)
+                self.pending_roles[path] = key, op, count, ops
         return row
 
     def _check_edges(self, row, states, hosts, previous, anchors, snapshots, clocks, cfg, *, split=None, history=()):
@@ -901,7 +1076,8 @@ class RoleRun:
         # concurrent input dependency. Never overwrite a global S3 proof.
         if split is not None:
             producers, limit = split
-            nomination = 'calibrated_entry_spread'
+            nomination = ('direct_data_wait' if row.get('admission_reference') == 'direct_data_wait'
+                          else 'calibrated_entry_spread')
         else:
             limit = row['t_base_ms']
             if (row.get('kind') not in ('undetermined', 'detected', 'S2', 'S3')
@@ -1068,10 +1244,19 @@ class RoleRun:
         self.edge = key, op, now, count, ops
         if confirmed:
             return  # Keep the original verdict and its evidence unchanged.
+        witness = dict(edge_observations=count,
+                   data_wait_observers=sorted({w[2] for w in evidence}),
+                   data_wait_channels=len(evidence), entry_scope='direct_ring_dependency',
+                   local_entry_limit_ms=max(w[4] for w in evidence), entry_nomination=nomination,
+                   min_observed_lead_ms=min(w[3] for w in evidence) / 1e6,
+                   min_edge_excess_ms=min(w[3] / 1e6 - w[4] for w in evidence))
         if row['kind'] == 'detected' and row.get('compute_candidates'):
-            if (count < max(3, cfg.repeats) or row.get('evidence_scope') != 'after_admission'
+            if (row.get('evidence_scope') != 'after_admission'
                     or set(row['compute_candidates']) != set(producers)
                     or set(row.get('communication_candidates', ())) != set(senders)):
+                return
+            if count < max(3, cfg.repeats):
+                row.update(witness)
                 return
             # A weaker global nomination cannot erase a completed local
             # proof of those same roles. Never emit this anchor twice.
@@ -1086,12 +1271,7 @@ class RoleRun:
                        reason='waiting for repeated direct dependency evidence')
         if dominance:
             row.update(dominance)
-        row.update(compute_candidates=list(producers), edge_observations=count,
-                   data_wait_observers=sorted({w[2] for w in evidence}),
-                   data_wait_channels=len(evidence), entry_scope='direct_ring_dependency',
-                   local_entry_limit_ms=max(w[4] for w in evidence), entry_nomination=nomination,
-                   min_observed_lead_ms=min(w[3] for w in evidence) / 1e6,
-                   min_edge_excess_ms=min(w[3] / 1e6 - w[4] for w in evidence))
+        row.update(witness, compute_candidates=list(producers))
         if count < max(3, cfg.repeats):
             return
         for k in ('reason', 'compute_candidates', 'communication_candidates', 'local_entry_outliers'):
@@ -1291,13 +1471,20 @@ class RoleRun:
                 return  # leave same-rank cases to the stricter two-interval proof
             pending = 'overlapping admission and service ownership needs an independent phase proof'
         idle = ()
+        readiness = None
         if not late:
             # Local simultaneity can hide an entire lagging host. Reject
             # large unexplained duration skew rather than naming a pure S2.
             durations = [e['duration_ns'] for e in states.values()]
             if cross and max(max(durations) - min(durations),
                              max(residuals.values()) - min(residuals.values())) > skew * 1e6:
-                pending = 'host-level admission or completion skew is unresolved'
+                # Completion skew alone is ambiguous. A measured tight
+                # readiness interval can remove only that ambiguity.
+                if not pending and not self.input_overlap and not set(contenders) - set(senders):
+                    readiness = _bounded_queued_readiness(states, hosts, previous, anchors, snapshots,
+                                                   clocks, base, senders, cfg)
+                if not readiness and not pending:
+                    pending = 'host-level admission or completion skew is unresolved'
             if set(contenders) - set(senders):
                 pending = 'unpaired directional competitor'
                 senders = tuple(sorted(set(contenders).union(senders)))
@@ -1319,6 +1506,8 @@ class RoleRun:
                    entry_gap_lower_ms=gap if late else None,
                    min_fresh_service_ms=min(residuals.values()) / 1e6,
                    max_overlap_ms=max(e['duration_ns'] - residuals[r] for r, e in states.items()) / 1e6)
+        if readiness and not pending:
+            row.update(readiness)
         if idle:
             row['local_entry_outliers'] = list(idle)
         if envelope is not None:

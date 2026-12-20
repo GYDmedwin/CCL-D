@@ -1,5 +1,6 @@
 """Use admission and liveness evidence in the clock domain that produced it."""
 from collections import defaultdict
+from operator import itemgetter
 
 if __package__ and '.' in __package__:
     from ..tools.decode_ccld_binary import ChannelMetrics as _ChannelMetrics
@@ -163,11 +164,18 @@ def _continues(before, after):
     return True
 
 
+_OP_FIELDS = ('comm_hash', 'op_count', 'rank', 'world_size', 'start_mono_ns',
+              'op', 'count', 'datatype', 'algorithm', 'protocol', 'reduction_op')
+_operation_fields = itemgetter(*_OP_FIELDS)
+
+
 def _operation(event):
-    return (event.get('comm_hash'), event.get('op_count'), event.get('rank'),
-            event.get('world_size'), event.get('start_mono_ns'), event.get('op'),
-            event.get('count'), event.get('datatype'), event.get('algorithm'),
-            event.get('protocol'), event.get('reduction_op'))
+    if type(event) is dict:
+        try:
+            return _operation_fields(event)
+        except KeyError:
+            pass
+    return tuple(event.get(k) for k in _OP_FIELDS)
 
 
 class ProgressHistory:
@@ -178,12 +186,12 @@ class ProgressHistory:
     Different long plateaus cannot safely be combined after recovery. A
     live cut can still prove a new plateau from its own latest observations.
     """
-    __slots__ = ('key', 'start', 'last', 'vector', 'plateau', 'first_timeout', 'invalid', 'multiple', '_payload')
+    __slots__ = ('key', 'start', 'last', 'vector', 'plateau', 'first_timeout', 'invalid', 'multiple', '_payload', '_active')
 
     def __init__(self):
         self.key = self.last = self.vector = self.plateau = self.first_timeout = None
         self.invalid = self.multiple = False
-        self._payload = None
+        self._payload = self._active = None
 
     def add(self, sample, threshold_ns):
         if self.invalid:
@@ -228,6 +236,41 @@ class ProgressHistory:
         self.vector = vector
         # Invalid or duplicate IDs never qualify for the identity shortcut.
         self._payload = payload if vector else None
+        if self._payload is not None and not repeated:
+            self._active = channels.counter_summary()[1]
+
+    def extend_snapshot(self, sample, prior, threshold_ns, *, owned=False):
+        """Return the carried snapshot only on an exact counter plateau.
+
+        The current event still has its own timestamp, wait observations and
+        progress marker. Both views must be immutable and unexposed. Never
+        infer a zero from a missing or already decoded channel.
+        """
+        stamp = sample['mono_ns']
+        old, new = prior.get('channels'), sample.get('channels')
+        if (self.invalid or not self._payload or type(new) is not _ChannelMetrics
+                or type(old) is not _ChannelMetrics or old._decoded is not None or new._decoded is not None
+                or type(new.payload) is not bytes or type(old.payload) is not bytes
+                or new.payload != self._payload or old.payload != self._payload
+                or prior['mono_ns'] != self.last or stamp < self.last
+                or type(sample.get('start_mono_ns')) is not int
+                or _operation(sample) != self.key or prior.get('start_mono_ns') != self.key[4]
+                or sample['duration_ns'] != stamp - self.key[4]
+                or sample.get('n_channels') != len(new) or prior.get('n_channels') != len(old)):
+            return None
+        # A plateau can cross either timeout boundary even when no count
+        # changes. Let the ordinary transition handle those observations.
+        if sample['duration_ns'] >= threshold_ns:
+            return None
+        # The rolling decoder transfers ownership of the new dictionary.
+        # Public/live inputs may be shared and must not be modified.
+        out = sample if owned else sample.copy()
+        if self._active or prior.get('_progress_seen') or prior.get('first_progress_observed_mono_ns') is not None:
+            out['_progress_seen'] = True
+        else:
+            out['_last_zero_ns'] = max(sample.get('_last_zero_ns', 0), self.last)
+        self.last = stamp
+        return out
 
     def matches(self, end):
         return (not self.invalid and not self.multiple and not end.get('_terminal_conflict')
