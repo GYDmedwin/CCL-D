@@ -1,5 +1,7 @@
 # CCL-D for RCCL
 
+> [完成事件、通信域标注和中断恢复](tools/ccld-deploy/DEPLOYMENT.md#完成事件通信域标注和中断恢复)。升级并重新编译后，兼容的事件路径默认请求融合。分析器支持按本次作业的并行布局标注通信域。未正常封存时请保留整个采集目录。
+
 > [RCCL AlltoAll 和 AlltoAllv 逐对端进度与故障诊断](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
 
 > [训练进程亲和性](tools/ccld-deploy/DEPLOYMENT.md#训练进程亲和性)可按需启用。默认保留调度器配置。升级分析器后请重建可选的快照加速模块，并查阅[混合故障的分阶段证据](tools/ccld-deploy/DEPLOYMENT.md#混合故障的分阶段证据)。

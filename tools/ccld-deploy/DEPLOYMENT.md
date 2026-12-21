@@ -868,3 +868,55 @@ export NCCL_CCLD_ALLTOALL_ENABLE=1
 ```
 
 先检查 `rank_mapping_status=verified` 和 `peer_coverage=complete`。这里 Rank 45 在等 Rank 37 的数据。排查时先找 Rank 21 的入场延迟和 Rank 37 的发送路径。仅凭 Rank 45 等待时间长，无法将它列为故障源。
+
+## 完成事件、通信域标注和中断恢复
+
+### 训练端完成事件
+
+请同时更新所有节点的库和分析工具，重编 RCCL 并重启训练 Rank。使用事件完成模式时，兼容的单流、非持久计划默认请求复用启动完成事件，减少单独调用 `hipEventRecord` 的机会。用旧二进制时，仍需显式设置 `NCCL_CCLD_FUSED_END_EVENT=1` 才会请求融合。新候选版可省略，显式设置 `0` 可做对照。脚本若已有 `0`，它会覆盖默认设置。
+
+保留原有算法选择。流内存标记、MSCCL、事件资源不可用或不支持的计划可能回退，PP 事件另有开关。短时启用 `NCCL_DEBUG=INFO` 并让日志包含 INIT，检查 `CCL-D completion`。其中 `requested_fusion` 是请求值，`eligible` 表示通信组是否具备条件，具体操作还要看退出时 `CCL-D fused launch` 的 `fused` 和 `extra` 计数。卡住时可能没有退出统计，请同时保留各节点最后提交和完成的操作及所有 Rank 的线程栈。
+
+### 在分析结果中显示并行域
+
+输出保留原有的 `comm_hash`、组内 `roots` 与全局 `global_roots`。新增的 `parallel_domain` 对应这条记录中的操作。一个 Rank 可以分属多个组，告警所在组与最终上游源所在组也可能不同。请按各自操作的通信组分别解释。此标注在分析器格式化结果时完成，无需修改训练代码，不影响定责。
+
+在分析器、常驻分析进程或启动它们的脚本中设置 `CCLD_DOMAIN_MAP`。容器内要能读取该路径。每个新作业使用独立文件并在启动前生成。下面的示例只适用于 32 卡、TP8、PP1、CP1、DP4，且 Rank 排列从快到慢为 tp-cp-ep-pp-dp 的规则布局。
+
+```bash
+umask 077
+kit="$CCLD_HOME/tools/ccld-deploy"
+map_dir="$(mktemp -d)"
+python3 "$kit/group_layout.py" --world 32 --tp 8 --pp 1 --cp 1 --ep 1 \
+    --order tp-cp-ep-pp-dp > "$map_dir/groups.json" || exit 1
+export CCLD_DOMAIN_MAP="$map_dir/groups.json"
+# 再按原命令启动分析器或离线回放。分布式部署请把上述文件放在分析器可读的位置。
+```
+
+- 规则布局的 `member_layout` 仅表示已验证的全局成员集合和作业规模唯一匹配。支持 TP、PP、DP、CP、EP，以及在对应配置下的 DP_CP、ETP 和 EDP。EP 使用独立的专家并行网格。专家 TP 不同时加 `--expert-tp`。不规则分组应使用下述显式映射。
+- 本次运行已登记的轴显示为 `registered_axis`。如有准确的组表，可把本次运行中的 `comm_hash`、轴和按组内序排列的全局成员写入 JSON，匹配结果标为 `communicator_map`。下例数值仅展示格式。不要跨作业复用哈希或操作序号。
+- 在 Megatron 里，SP 常复用 TP 组。只在准确登记了序列并行操作的组和操作序号、且操作属于 AllGather 或 ReduceScatter 时，额外标注 `parallel_operation=SP`。普通 TP 操作保留 TP 标注。
+- 缺少证据显示 `unknown`，多个轴均符合时会列出 `domain_candidates`。查看 `domain_source` 区分未登记、布局冲突和映射文件错误。不要根据 Rank 编号、Ring/Tree 算法或通信操作类型推测并行域。
+
+```json
+{"world_size":8,"groups":[{"axis":"TP","comm_hash":"0123456789abcdef","ranks":[4,5,6,7],"sp_ops":[152,160]}]}
+```
+
+### 训练异常退出后保留已提交的证据
+
+正常封存的作业继续使用标准回放。若采集器意外停止或缺失封存信息，请完整保留原目录，包括 `job.json`、`rolling/`、数据库及其回滚日志、`watch.jsonl`、采集器日志和 `collector-failed-*`。后者记录采集器所在节点、阶段和退出码。不要手工补状态文件。等待所有写入者停止，使用私有副本运行下列命令。临时盘至少留出最大单节点数据库及其日志的复制空间。
+
+```bash
+umask 077
+incident="$(mktemp -d)"
+rc=0
+python3 "$CCLD_HOME/tools/ccld-deploy/recover.py" "$CCLD_RUN" \
+    > "$incident/evidence.jsonl" || rc=$?
+echo "exit=$rc  evidence=$incident/evidence.jsonl"
+```
+
+`CCLD_RUN` 指向含 `job.json` 的采集目录副本。工具只检查已提交的数据，在独立临时目录执行 SQLite 校验。返回码 **2** 表示覆盖不完整，即使部分证据可读也保持这一状态。逐节点查看 `coverage_gap`、`recovered_prefix` 和 `recovered_evidence`。未提交的数据无法恢复。`historical_watch.original` 是先前的判断，不要再次报警。`process_exit` 和 `stream_loss` 分开显示，连接中断本身不能证明进程退出。`same_host_waits` 给出同机仍在等待的操作序号和组内成员，空集合表示缺少佐证。
+
+### 如何理解 S2 和 S3
+
+跨机 Ring AllReduce 的同一批 Rank 可能带着上一轮的完成时差进入下一轮。分析器在每个 Rank 的本地单调时钟上计算“本次提交减上次完成”，再与同类健康间隔对照。入场晚需要接收方的直接等待证据，通信慢还要有所有成员可入场后的双侧方向等待证据。证据缺失、操作不连续、拓扑或责任主体改变时，独立确认重新计数。采样重复不增加独立操作票数。短突发的开头可能先报候选，请把当次确认、后续追认和待定分开统计。

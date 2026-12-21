@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 
 RANK_LISTS = ('roots', 'upstream_roots', 'overlap_ranks', 'observed_overlap_ranks', 'compute_roots', 'communication_roots', 'compute_candidates',
               'communication_candidates', 'candidate_ranks', 'single_rank_cover', 'missing_ranks', 'unknown_ranks', 'late_entry_ranks', 'confirmed_input_ranks', 'admission_unobserved_ranks', 'local_entry_outliers',
               'data_wait_observers', 'progress_tie')
 HEAD = ('kind', 'global_roots', 'roots', 'comm_hash', 'op_count', 'category',
+        'parallel_domain', 'domain_source', 'domain_candidates', 'parallel_operation',
         'rank_mapping_status', 'rank_scope', 'group', 'candidate_kind', 'rank', 'global_rank')
 INTERMEDIATE = {'detected', 'group_candidate', 'skipped', 'resolved', 'overlapping_wait'}
 
@@ -26,6 +29,78 @@ def unique_pairs(pairs):
             raise ValueError(f'duplicate mapping for {key}')
         result[key] = value
     return result
+
+
+@lru_cache(maxsize=4)
+def domain_map(path):
+    """Load a job-local group description once, never in the training hot path."""
+    data = json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=unique_pairs)
+    world = data['world_size']
+    if not valid_rank(world) or not world or not isinstance(data['groups'], list):
+        raise ValueError('invalid domain map header')
+    exact, layout = {}, {}
+    for group in data['groups']:
+        role, ranks = group['axis'], group['ranks']
+        if (role not in ('TP', 'PP', 'DP', 'CP', 'EP', 'DP_CP', 'ETP', 'EDP')
+                or not isinstance(ranks, list) or not ranks
+                or not all(valid_rank(r) and r < world for r in ranks)
+                or len(set(ranks)) != len(ranks)):
+            raise ValueError('invalid domain map membership')
+        comm = group.get('comm_hash')
+        sp = group.get('sp_ops', [])
+        if not isinstance(sp, list) or (sp and (not comm or role != 'TP'
+                or any(type(n) is not int or n <= 0 for n in sp))):
+            raise ValueError('SP requires operation ordinals on a named TP communicator')
+        if comm is not None:
+            if not isinstance(comm, str) or not comm or comm in exact:
+                raise ValueError('duplicate or invalid communicator binding')
+            exact[comm] = (role, tuple(ranks), frozenset(sp))
+        else:
+            layout.setdefault(frozenset(ranks), set()).add(role)
+    return world, exact, layout
+
+
+def parallel_domain(item, comm, mapping, world):
+    """Topology is not model semantics. Use only externally bound identities."""
+    path = os.environ.get('CCLD_DOMAIN_MAP')
+    axis = str(item.get('axis', '')).upper()
+    fields = dict(parallel_domain='unknown', domain_source='unregistered')
+    axes = ('TP', 'PP', 'DP', 'CP', 'EP', 'DP_CP', 'ETP', 'EDP')
+    if axis in axes:
+        fields.update(parallel_domain=axis, domain_source='registered_axis')
+    if item.get('rank_mapping_status') == 'conflict' and not mapping:
+        return dict(parallel_domain='unknown', domain_source='conflict')
+    if not path or not mapping:
+        return fields
+    try:
+        expected, exact, layouts = domain_map(path)
+    except (OSError, ValueError, KeyError, TypeError):
+        return dict(parallel_domain='unknown', domain_source='invalid_map')
+    conflict = dict(parallel_domain='unknown', domain_source='conflict')
+    if world is not None and expected != world:
+        return conflict
+    members = tuple(mapping[r] for r in range(len(mapping)))
+    if comm in exact:
+        role, ranks, sp = exact[comm]
+        if members != ranks or (axis in axes and axis != role):
+            return conflict
+        fields.update(parallel_domain=role, domain_source='communicator_map')
+        profile = item.get('operation_profile')
+        if not isinstance(profile, dict):
+            profile = {}
+        op = str(profile.get('op', item.get('op', ''))).lower().replace('_', '')
+        if type(item.get('op_count')) is int and item['op_count'] in sp and op in ('allgather', 'reducescatter'):
+            fields['parallel_operation'] = 'SP'
+        return fields
+    possible = layouts.get(frozenset(members), set())
+    if axis in axes:
+        return fields if not possible or axis in possible else conflict
+    if len(possible) == 1 and world == expected:
+        return dict(parallel_domain=next(iter(possible)), domain_source='member_layout')
+    if possible:
+        fields.update(domain_source='ambiguous' if len(possible) > 1 else 'world_unverified',
+                      domain_candidates=sorted(possible))
+    return fields
 
 
 class RankMaps:
@@ -76,6 +151,8 @@ class RankMaps:
         if c not in self.size and item.get('rank_scope') == 'communicator' and item.get(
                 'rank_mapping_status') in ('verified', 'conflict', 'unresolved'):
             # Formatting already enriched results must not erase the recorded identity.
+            if 'parallel_domain' not in item:
+                item = dict(item, **parallel_domain(item, c, None, None))
             return {**{k: item[k] for k in HEAD if k in item}, **item}
         status, mapping = self.resolve(c)
         fields = {k: item[k] for k in RANK_LISTS if k in item}
@@ -95,6 +172,9 @@ class RankMaps:
                     status, mapping = 'conflict', None
                     break
         row = dict(item, rank_scope='communicator', rank_mapping_status=status)
+        for name in ('domain_candidates', 'parallel_operation'):
+            row.pop(name, None)
+        row.update(parallel_domain(row, c, mapping, self.world.get(c)))
         if row.get('stalled_edges'):
             row['stalled_edges'] = [dict(edge,
                     global_src=mapping.get(edge['src']) if mapping else None,
@@ -164,7 +244,8 @@ def format_rows(rows, maps, args):
             exchange_op = row.get('op') if row.get('category') == 'exchange' else None
             key = (row.get('comm_hash'), row.get('category'), row.get('kind'), row.get('group'),
                    json.dumps(profile, sort_keys=True), row.get('rank_mapping_status'),
-                   bool(row.get('provisional')), exchange_op)
+                   bool(row.get('provisional')), exchange_op, row.get('parallel_domain'),
+                   row.get('domain_source'), row.get('parallel_operation'), tuple(row.get('domain_candidates', ())))
             header, counts = groups.setdefault(key, (
                 {k: row[k] for k in HEAD if k in row and k not in
                  ('global_roots', 'roots', 'op_count', 'rank', 'global_rank', 'candidate_kind')}, Counter()))

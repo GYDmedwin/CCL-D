@@ -1649,7 +1649,10 @@ void ccldInit(struct ncclComm* comm) {
   const bool markerRequested =
       state->useEvent && ((completion && !strcmp(completion, "stream_memop")) ||
                           ccldEnvNumber("NCCL_CCLD_STREAM_MEMOP", 0, 0, 1) == 1);
-  const bool fuseRequested = ccldEnvNumber("NCCL_CCLD_FUSED_END_EVENT", 0, 0, 1) == 1;
+  // Use the launch's end event for eligible plans. A separate record after
+  // launch can block the host before peers have submitted the matching work.
+  // The launch fence retains ownership until both RCCL and the poller are done.
+  const bool fuseRequested = ccldEnvNumber("NCCL_CCLD_FUSED_END_EVENT", 1, 0, 1) == 1;
   // MSCCL also waits on and records comm->doneEvent outside these launch paths.
   state->fuseLaunchEvent = fuseRequested && state->useEvent && !markerRequested && !mscclEnabled();
   if (state->fuseLaunchEvent) {
@@ -1662,6 +1665,8 @@ void ccldInit(struct ncclComm* comm) {
   if (state->pp)
     state->pp->fuse = state->fuseLaunchEvent &&
         ccldEnvNumber("NCCL_CCLD_PP_FUSED_END_EVENT", 0, 0, 1) == 1;
+  INFO(NCCL_INIT, "CCL-D completion rank=%d requested_fusion=%d eligible=%d",
+       state->rank, int(fuseRequested), int(state->fuseLaunchEvent));
   if (fuseRequested && !state->fuseLaunchEvent)
     INFO(NCCL_INIT, "CCL-D rank %d retains original completion mode (fusion unavailable)", state->rank);
   if (markerRequested) {
