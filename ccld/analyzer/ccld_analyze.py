@@ -846,6 +846,8 @@ class SlowProfile:
         self.paired_history = deque(maxlen=self.entry_refs.maxlen)
         self.anchors = deque(maxlen=3)
         self.service_anchors = deque(maxlen=3)
+        self.release_transitions = deque(maxlen=self.service_anchors.maxlen)
+        self.release_op = None
         self.idle = None
         self.detections = defaultdict(int)
         self.ring_wait = RingWaitAttribution(cfg.ring_wait_gap, cfg.slow_threshold, cfg.ring_wait_phases, cfg.alpha)
@@ -1002,6 +1004,15 @@ class SlowWindows:
                     self.entry_predecessor = None
                     return
         reference = release_anchor(op, states, rank_hosts) if ring_consistent and key[1] > 0 else None
+        transition = None
+        if reference and ring_probe and cross_host and self.cfg.rolling_baseline:
+            if (getattr(profile, 'release_op', None) == op - 1 and prev_entry
+                    and prev_entry[0] == op - 1 and prev_entry[1].keys() == states.keys()):
+                # Store two scalars, not a second per-rank history. The
+                # predecessor may be slow: its service ends at this boundary.
+                gaps = [t[0] - prev_entry[1][r][1] for r, t in reference[1].items()]
+                transition = op, min(gaps), max(gaps)
+            profile.release_op = op
         # An independently proven late supply is not a healthy service
         # sample, even when the global duration gate would accept it.
         split = None
@@ -1285,6 +1296,12 @@ class SlowWindows:
                     or (source == 'dynamic' and max(e['duration_ns'] for e in states.values())
                         <= base * (1 + self.cfg.slow_threshold) * 1e6)):
                 profile.service_anchors.append(reference)
+                if not hasattr(profile, 'release_transitions'):
+                    profile.release_transitions = deque(maxlen=profile.service_anchors.maxlen)
+                if transition is not None:
+                    profile.release_transitions.append(transition)
+                else:
+                    profile.release_transitions.clear()
         paired_review = False
         if (ring_probe and key[0] == 'allreduce' and key[3] == 'ring' and key[1] > 0
                 and previous and rank_hosts and world > 2 and len(states) == world
@@ -1409,6 +1426,8 @@ class SlowWindows:
                             self._emit_roles(profile, review, item, split, phase_candidate, rank_hosts, score)
                             return
                 else:
+                    profile.role_run.release_boundary = op if transition is not None else None
+                    profile.role_run.transitions = tuple(getattr(profile, 'release_transitions', ()))
                     roles = profile.role_run.observe(states, rank_hosts, previous, bounds_history,
                                                      snapshots, clocks, base, op, self.cfg, score, same_rank)
         if independent:

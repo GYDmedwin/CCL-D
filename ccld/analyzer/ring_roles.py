@@ -248,6 +248,54 @@ def independent_idle(states, previous, limit_ms):
     return tuple(sorted(r for _, r in intervals[boundary:]))
 
 
+
+def release_cohort(states, previous, hosts, anchors, base, transitions=()):
+    """Compare local release-to-next-submit gaps, never raw host timestamps.
+
+    A skew in prior releases is inherited when each member does the same
+    work after its own completion. Require a stationary, positive cadence in
+    consecutive healthy references. A queued or ambiguous call cannot vote.
+    An outlier only nominates a producer: a waiting receiver must prove it.
+    """
+    if len(anchors) < 3 or not previous or previous.keys() != states.keys() or not base > 0:
+        return
+    limit = base * 1e6
+    # Healthy service anchors need not be consecutive. Never subtract
+    # times across a missing ordinal: each stored gap was measured against
+    # the immediately preceding completion, before service filtering.
+    if transitions and tuple(x[0] for x in transitions) == tuple(x[0] for x in anchors):
+        lo = min(x[1] for x in transitions)
+        hi = max(x[2] for x in transitions)
+    else:
+        lo, hi = float('inf'), 0
+        for (seq, a), (following, b) in zip(anchors, anchors[1:]):
+            if following != seq + 1 or a.keys() != states.keys() or b.keys() != states.keys():
+                return
+            for r in states:
+                if not hosts.get(r) or a[r][2] != hosts[r] or b[r][2] != hosts[r]:
+                    return
+                delta = b[r][0] - a[r][1]
+                lo, hi = min(lo, delta), max(hi, delta)
+    if lo <= limit or hi - lo > limit:
+        return
+    gaps = {r: e['start_mono_ns'] - previous[r][1] for r, e in states.items()}
+    if min(gaps.values()) <= 0 or min(gaps.values()) < lo - limit:
+        return
+    late = tuple(sorted(r for r, gap in gaps.items() if gap > hi + limit))
+    if len(late) * 2 >= len(gaps):
+        return
+    early = [v for r, v in gaps.items() if r not in late]
+    spread = max(early) - min(early)
+    if spread > limit:
+        return
+    gap = min((gaps[r] - max(early) for r in late), default=0)
+    if late and (gap <= limit or late != independent_idle(states, previous, base)):
+        return
+    return late, dict(release_reference_ms=[lo / 1e6, hi / 1e6],
+                      release_spread_ms=spread / 1e6, release_excess_ms=gap / 1e6)
+
+
+
 def _cohort(states, hosts, previous, base):
     """Propose a minority separated from its earlier, still waiting peers.
     Multiple co-arrivals need not differ from one another at all.
@@ -822,8 +870,12 @@ class RoleRun:
         self.pending_roles = None
 
     def check_edges(self, row, states, hosts, previous, anchors, snapshots, clocks, cfg, history=()):
-        self._check_edges(row, states, hosts, previous, anchors, snapshots, clocks, cfg,
-                          history=history)
+        if row.get('admission_reference') == 'previous_completion':
+            if row.get('compute_candidates'):
+                self._check_edges(row, states, hosts, previous, anchors, snapshots, clocks, cfg,
+                                  history=history)
+            return
+        self._check_edges(row, states, hosts, previous, anchors, snapshots, clocks, cfg, history=history)
         if (row.get('kind') in ('S2', 'undetermined') and hosts and len(set(hosts.values())) > 1
                 and _separated_launch(states, hosts, previous, anchors,
                                       admission_envelope(anchors, hosts, row['t_base_ms'], cfg))):
@@ -988,10 +1040,11 @@ class RoleRun:
             bounded = (row.get('admission_status') == 'bounded'
                        and row.get('service_scope') == 'after_admission')
             if ((bounded and ((kind == 'undetermined' and not row.get('roots'))
-                              or (kind == 'S2' and scope == 'bounded_joint_admission')))
+                              or (kind == 'S2' and scope in ('bounded_joint_admission', 'release_relative'))))
                     or (not bounded and scope == 'whole_call'
                         and ((kind == 'detected' and not row.get('roots')) or kind == 'S2'))):
-                path = 'bounded_joint_admission' if bounded else scope
+                path = ('release_relative' if scope == 'release_relative' else
+                        'bounded_joint_admission' if bounded else scope)
                 send = tuple(row.get('communication_roots') or row.get('communication_candidates') or ())
                 count = row.get('service_detections' if bounded else 'detections')
                 support = row.get('service_supporting_ops' if bounded else 'supporting_ops')
@@ -1371,6 +1424,74 @@ class RoleRun:
                       evidence_scope='ordered_entry_with_repeated_local_gaps')
         return anchor
 
+    def _release_vote(self, states, hosts, previous, anchors, snapshots, clocks, base,
+                      op, cfg, senders, contenders, residuals):
+        """Separate inherited arrival order from fresh work at both boundaries.
+
+        Do not bridge a missing call, a topology change, a conflict or a
+        change of owner. No rank gets a communication vote from cadence.
+        """
+        prior, self.release = getattr(self, 'release', None), None
+        if (not snapshots or not senders or set(contenders) - set(senders)
+                or not cfg.rolling_baseline or len(set(hosts.values())) < 2):
+            return
+        fresh = release_cohort(states, previous, hosts, anchors, base,
+                               getattr(self, 'transitions', ()))
+        if not fresh:
+            return
+        producers, detail = fresh
+        if set(producers).intersection(senders):
+            return
+        cut = _service_suffix(states, hosts, previous, anchors, snapshots, clocks, base, senders, cfg)
+        if not cut:
+            return
+        ready, _, _, tail = cut
+        key = (states[0]['comm_hash'], _layout_key(states, hosts), senders, producers)
+        now = states[0]['mono_ns']
+        linked = (prior and prior[0] == key and prior[1] == op - 1
+                  and 0 < now - prior[2] <= vote_horizon_ns(cfg)
+                  and all(prior[3][r] == previous[r] for r in states))
+        # A broken observation ends this quorum, not the whole episode.
+        # A seed needs a complete immediately preceding call of the same
+        # profile. Its service need not have been healthy. Only later,
+        # consecutive proofs can confirm the new run. Nothing before a
+        # gap, topology change or ownership change contributes to it.
+        if not linked and getattr(self, 'release_boundary', None) != op:
+            return
+        count, ops = (prior[4] + 1, prior[5]) if linked else (1, deque(maxlen=self.ops.maxlen))
+        ops.append(op)
+        self.release = key, op, now, {r: (e['start_mono_ns'], e['mono_ns'])
+                                      for r, e in states.items()}, count, ops
+        # One transition cannot demonstrate inherited release skew. Use
+        # ordinary arbitration until a matching service predecessor exists.
+        if not linked:
+            return
+        # Raw launch ordering and release-relative votes have different
+        # admission semantics. Do not combine either quorum with the other.
+        self.last, self.count, self.component = None, 0, None
+        self.ops.clear()
+        row = dict(detail, group='ring-service', method='paired_ring_roles',
+                   admission_reference='previous_completion', service_scope='after_admission',
+                   min_post_admission_service_ms=tail / 1e6,
+                   min_fresh_service_ms=min(residuals.values()) / 1e6,
+                   max_overlap_ms=0., admission_limit_ms=base, entry_gap_lower_ms=None,
+                   supporting_ops=list(ops), detections=count)
+        if producers:
+            # The ordinary edge verifier must still see Data Wait before
+            # submission and bilateral pressure after all members arrived.
+            return dict(row, kind='undetermined', roots=[], compute_candidates=list(producers),
+                        communication_candidates=list(senders), evidence_scope='after_admission',
+                        reason='independent release excess requires a direct waiting peer')
+        row.update(admission_status='bounded', evidence_scope='release_relative',
+                   service_detections=count, service_supporting_ops=list(ops))
+        if count < max(3, cfg.repeats):
+            return dict(row, kind='undetermined', roots=[], compute_candidates=[],
+                        communication_candidates=list(senders),
+                        reason='waiting for independent release and service observations')
+        return dict(row, kind='S2', roots=list(senders), communication_roots=list(senders),
+                    compute_roots=[], service_confirmed=True)
+
+
     def observe(self, states, hosts, previous, anchors, snapshots, clocks, base,
                 op, cfg, score, common=None):
         if (not hosts or any(not hosts.get(r) or type(v.get('start_mono_ns')) is not int
@@ -1391,6 +1512,11 @@ class RoleRun:
         cross = len({hosts[r] for r in states}) > 1
         contenders = tuple(r for r in score['forced_top_ranks']
                            if score['scores'][str(r)] >= cfg.ring_wait_gap)
+        if cross:
+            vote = self._release_vote(states, hosts, previous, anchors, snapshots, clocks,
+                                      base, op, cfg, senders, contenders, residuals)
+            if vote is not None:
+                return vote
         if late is None:
             return
         unresolved = set()

@@ -497,6 +497,28 @@ class PairVotes:
         return item
 
 
+def service_ceiling(event, base_ms, threshold):
+    """Bound service by completion minus the last proven not-ready instant.
+
+    The first ready poll is an upper bound on readiness, never proof of
+    earlier blocking. No valid marker means no veto. A veto cannot name a
+    compute root or prove that the preceding operation itself was faulty.
+    """
+    if not event or not event.get('_stream_span') or not base_ms:
+        return None
+    if __package__:
+        from .async_input import interval
+    else:
+        from async_input import interval
+    mark = interval(event)
+    if not mark or not mark[2]:
+        return None
+    upper = (event['mono_ns'] - mark[2]) / 1e6
+    if 0 <= upper <= base_ms * (1 + threshold):
+        return upper
+    return None
+
+
 class UniformRingRun:
     """Keep a bounded summary of consecutive, independently scored slow operations."""
 
@@ -517,6 +539,8 @@ class UniformRingRun:
             if (score and score['top_gap'] is not None and score['top_gap'] >= cfg.ring_wait_gap
                     and len(score['forced_top_ranks']) == 1):
                 rank = score['forced_top_ranks'][0]
+                if service_ceiling(states.get(rank), base, cfg.slow_threshold) is not None:
+                    rank = None
         if (rank is None or rank != self.rank or op != self.last + 1
                 or window - self.window not in (0, 1)):
             self.first, self.windows = op, 1
@@ -738,6 +762,17 @@ class RingWaitAttribution:
             return dict(item, kind='undetermined', roots=[], compute_roots=comp,
                         communication_roots=[], reason=('no consistent post-entry wait attribution' if phased
                                                         else 'no consistent directional wait attribution'))
+        # A queued operation can carry the same direction for many
+        # windows. Repetition cannot overcome a measured service upper bound.
+        upper = service_ceiling(states.get(suspects[0]), item.get('t_base_ms'), self.slow_threshold)
+        if upper is not None:
+            self.rounds.clear()
+            if verify_s1:
+                return item
+            return dict(item, kind='undetermined', roots=[], communication_roots=[],
+                        compute_roots=comp, communication_candidates=suspects,
+                        service_upper_ms=upper, service_status='bounded_by_input_wait',
+                        reason='input pending until within the matched service envelope')
         elapsed_ms = (time.perf_counter_ns() - started) / 1e6
         return dict(item, kind='S3' if mixed or phased else 'S2',
                     roots=sorted(set(comp + suspects)), communication_roots=suspects,
