@@ -11,7 +11,7 @@ struct CcldExchangeScope {
   CcldExchangeScope* previous;
   uint64_t serial, start;
   bool variable;
-  CcldExchangeScope(ncclComm*, bool, size_t, const size_t*, const size_t*, int);
+  CcldExchangeScope(ncclComm*, bool, size_t, const size_t*, const size_t*, int, uintptr_t stream = 0);
   ~CcldExchangeScope();
   CcldExchangeScope(const CcldExchangeScope&) = delete;
   CcldExchangeScope& operator=(const CcldExchangeScope&) = delete;

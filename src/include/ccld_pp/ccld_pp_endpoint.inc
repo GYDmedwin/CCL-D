@@ -54,12 +54,24 @@ static void ccldPpPoll(CcldState* state, int& currentDevice, uint64_t now, bool 
       status = hipEventQuery(event);
       lock.lock();
     }
-    if (status == hipErrorNotReady && !finishing) continue;
+    if (status == hipErrorNotReady && !finishing) {
+      if (batch.used && now > batch.lastSample && now-batch.lastSample >= state->dumpNs) {
+        batch.lastSample = now;
+        for (unsigned j = 0; j < batch.count; ++j) {
+          const auto& e = batch.endpoints[j];
+          if (e.peer == -1) {
+            auto snap = ccldPeerReport(state, batch, e, false, now);
+            if (snap.frameGroups == 5) ccldWrite(state, snap);
+          }
+        }
+      }
+      continue;
+    }
     for (unsigned i = 0; i < batch.count; ++i) {
       auto& endpoint = batch.endpoints[i];
       if (status == hipSuccess) {
         if (endpoint.peer == -1) {
-          ccldWrite(state, ccldExchangeFence(state, endpoint, 2, std::max(now, ccldNow())));
+          ccldWrite(state, ccldPeerReport(state, batch, endpoint, true, std::max(now, ccldNow())));
           continue;
         }
         if (ccldPassiveComplete)
@@ -76,6 +88,7 @@ static void ccldPpPoll(CcldState* state, int& currentDevice, uint64_t now, bool 
       batch.fused = false;
     }
     if (batch.submitted) pp.inFlight.fetch_sub(1, std::memory_order_release);
+    batch.resetPeers(status != hipSuccess);
     batch.count = 0;
     batch.submitted = false;
   }

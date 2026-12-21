@@ -1024,7 +1024,7 @@ static ncclResult_t addP2pToPlan(
   work->sendAddr = sendAddr;
   work->sendBytes = sendBytes==-1 ? 0 : sendBytes;
   work->sendConnIndex = connIndex[1];
-  work->sendOpCount = sendOpCount;
+  work->sendOpCount = uint32_t(sendOpCount);
   work->nRecvChannels = nChannels[0];
   work->recvProtoLL = protoLL[0];
   work->recvRegistered = registered[0];
@@ -1033,7 +1033,16 @@ static ncclResult_t addP2pToPlan(
   work->recvAddr = recvAddr;
   work->recvBytes = recvBytes==-1 ? 0 : recvBytes;
   work->recvConnIndex = connIndex[0];
-  work->recvOpCount = recvOpCount;
+  work->recvOpCount = uint32_t(recvOpCount);
+  work->ccldPeerLo = work->ccldPeerHi = 0;
+  if (comm->ccldState && ccldPpEnabled(comm)) {
+    const auto* tx = sendP2p ? &reinterpret_cast<CcldPpTask*>(sendP2p)->endpoint : nullptr;
+    const auto* rx = recvP2p ? &reinterpret_cast<CcldPpTask*>(recvP2p)->endpoint : nullptr;
+    if (tx) ccldPpToPlan(comm, plan, *tx);
+    if (rx) ccldPpToPlan(comm, plan, *rx);
+    if ((tx && tx->peer == -1) || (rx && rx->peer == -1))
+      ccldBindPeerWork(comm, plan, work, tx, rx);
+  }
 
   struct ncclProxyOp proxyOps[2] = {};
   int nProxyOps = selfSend ? 0 : 2;
@@ -1178,10 +1187,6 @@ static ncclResult_t scheduleP2pTasksToPlan(
         }
         NCCLCHECK(addP2pToPlan(comm, plan, nChannelsMin, nChannelsMax, round, sendRank, sendBuff, sendBytes, recvRank, recvBuff, recvBytes,
           send ? send->opCount : 0, recv ? recv->opCount : 0, send ? send : nullptr, recv ? recv : nullptr));
-        if (comm->ccldState && ccldPpEnabled(comm)) {
-          if (send) ccldPpToPlan(comm, plan, reinterpret_cast<CcldPpTask*>(send)->endpoint);
-          if (recv) ccldPpToPlan(comm, plan, reinterpret_cast<CcldPpTask*>(recv)->endpoint);
-        }
         if (send != nullptr) {
           ncclIntruQueueDequeue(&peers[sendRank].sendQueue);
           comm->planner.nTasksP2p -= 1;

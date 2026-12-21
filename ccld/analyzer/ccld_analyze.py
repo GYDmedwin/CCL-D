@@ -2294,7 +2294,7 @@ def analyze(events: list[dict], cfg: Config, *, rank_maps=None, clocks=None) -> 
                 from .alltoall import replay as replay_exchanges
             else:
                 from alltoall import replay as replay_exchanges
-            replay_exchanges(records, output.append)
+            replay_exchanges(records, output.append, cfg=cfg)
             records = [r for r in records if r['event'] != 'exchange']
         if records:
             output.extend(analyze_comm(comm, records, cfg, clocks=clocks))

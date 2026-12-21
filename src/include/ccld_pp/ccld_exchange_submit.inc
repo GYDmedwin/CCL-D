@@ -1,16 +1,24 @@
 CcldExchangeScope::CcldExchangeScope(ncclComm* c, bool v, size_t count,
-    const size_t* sends, const size_t* recvs, int width) :
+    const size_t* sends, const size_t* recvs, int width, uintptr_t stream) :
     comm(c), previous(ccldExchangeActive), serial(0), start(0), variable(v) {
   auto* s = ccldState(c);
   if (!s || !s->exchangeEnabled) return;
   serial = 1 + s->exchangeSeq.fetch_add(1, std::memory_order_relaxed);
   start = ccldNow();
+  // Consecutive submissions on the same host thread, communicator and
+  // stream only. No stream pointer crosses the wire. Adjacency alone does
+  // not prove blocking: the analyzer also requires overlapping evidence.
+  struct Last { const ncclComm* c; uintptr_t stream; uint64_t seq; };
+  static thread_local Last last{};
+  const uint64_t predecessor = last.c == c && last.seq+1 == serial &&
+      last.stream == stream ? last.seq : 0;
+  last = {c, stream, serial};
   ccldExchangeActive = this;
   ccldExchangeRows(s, serial, start, v ? 2 : 1, [=](unsigned peer, bool send) {
     const auto* counts = send ? sends : recvs;
     if (v && !counts) return UINT64_MAX;
     return ccldExchangeBytes(v ? counts[peer] : count, width);
-  });
+  }, predecessor);
 }
 CcldExchangeScope::~CcldExchangeScope() {
   if (serial) ccldExchangeActive = previous;

@@ -236,7 +236,10 @@ struct alignas(16) ncclDevWorkP2p {
   void *sendAddr, *recvAddr;
   size_t sendBytes, recvBytes;
   int sendRank, recvRank;
-  uint64_t sendOpCount, recvOpCount;
+  // The two trace slots feed uint32_t p2pOpCount[2]. Keep their offsets
+  // and the work FIFO stride, with a separate pair of words for the mapped
+  // cell address. No transport serial, buffer or connector is repurposed.
+  uint32_t sendOpCount, ccldPeerLo, recvOpCount, ccldPeerHi;
   // From the part index, nP2pChannels, and channelBase the device code can
   // calculate which part of the transfer a channel is responsible for.
   uint8_t nP2pChannels; // Always equal to comm->p2pnChannels
@@ -250,6 +253,14 @@ struct alignas(16) ncclDevWorkP2p {
   uint8_t sendRegistered:1, recvRegistered:1;
 
   uint8_t sendConnIndex:2, recvConnIndex:2;
+};
+
+static_assert(sizeof(ncclDevWorkP2p) == 64, "unexpected P2P work ABI");
+
+// One writer (lane 0) per direction per partition. All measurements use
+// differences on that lane, never subtraction of clocks on different GPUs.
+struct CcldPeerCell {
+  uint64_t phase, advanced, waitTicks, elapsed;
 };
 
 // Compute the subset of the data transfer corresponding to the given part index.

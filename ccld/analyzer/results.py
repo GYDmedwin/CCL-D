@@ -7,7 +7,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
-RANK_LISTS = ('roots', 'compute_roots', 'communication_roots', 'compute_candidates',
+RANK_LISTS = ('roots', 'upstream_roots', 'overlap_ranks', 'observed_overlap_ranks', 'compute_roots', 'communication_roots', 'compute_candidates',
               'communication_candidates', 'candidate_ranks', 'single_rank_cover', 'missing_ranks', 'unknown_ranks', 'late_entry_ranks', 'confirmed_input_ranks', 'admission_unobserved_ranks', 'local_entry_outliers',
               'data_wait_observers', 'progress_tie')
 HEAD = ('kind', 'global_roots', 'roots', 'comm_hash', 'op_count', 'category',
@@ -95,6 +95,11 @@ class RankMaps:
                     status, mapping = 'conflict', None
                     break
         row = dict(item, rank_scope='communicator', rank_mapping_status=status)
+        if row.get('stalled_edges'):
+            row['stalled_edges'] = [dict(edge,
+                    global_src=mapping.get(edge['src']) if mapping else None,
+                    global_dst=mapping.get(edge['dst']) if mapping else None)
+                    for edge in row['stalled_edges']]
         if row.get('mismatch_edges'):
             row['mismatch_edges'] = [dict(edge,
                     global_src=mapping[edge['src']] if mapping else None,
@@ -112,7 +117,8 @@ def compact(row):
     if op:
         header['op'] = op
     if row.get('category') == 'exchange':
-        for k in ('exchange_status', 'op', 'plan_coverage', 'mismatch_edges', 'mismatch_count',
+        for k in ('exchange_status', 'op', 'plan_coverage', 'peer_coverage', 'stalled_edges',
+                  'upstream_op_count', 'upstream_roots', 'global_upstream_roots', 'chain', 'chain_truncated', 'mismatch_edges', 'mismatch_count',
                   'mismatch_edges_omitted', 'single_rank_cover', 'global_single_rank_cover', 'missing_records'):
             if k in row:
                 header[k] = row[k]

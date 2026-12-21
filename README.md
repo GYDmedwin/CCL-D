@@ -1,6 +1,6 @@
 # CCL-D for RCCL
 
-> [RCCL AlltoAll 和 AlltoAllv 对账](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
+> [RCCL AlltoAll 和 AlltoAllv 逐对端进度与故障诊断](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
 
 > [训练进程亲和性](tools/ccld-deploy/DEPLOYMENT.md#训练进程亲和性)可按需启用。默认保留调度器配置。升级分析器后请重建可选的快照加速模块，并查阅[混合故障的分阶段证据](tools/ccld-deploy/DEPLOYMENT.md#混合故障的分阶段证据)。
 
