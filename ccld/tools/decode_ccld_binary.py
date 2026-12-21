@@ -188,10 +188,43 @@ def decode_exchange(e, raw, result):
         if (base % 112 or size != min(112, n-base) or e.bytes
                 or e.nowNs != e.startNs):
             raise ValueError('invalid exchange row fragment')
+        if e.count:
+            if e.mode == 3 or e.count+1 != e.seq:
+                raise ValueError('invalid same-stream predecessor')
+            result['previous_exchange'] = e.count
         stop = Event.channels.offset + size * 16
         result.update(phase='declared', pairs=[
             [None if x == (1 << 64)-1 else x for x in pair]
             for pair in struct.iter_unpack('<QQ', raw[Event.channels.offset:stop])])
+    elif e.frameGroups in (5, 6):
+        if (e.mode == 3 or base % 32 or size != min(32, n-base)
+                or not e.bytes or e.bytes >> (size*2)
+                or 0 <= e.rank-base < size and e.bytes & (3 << (2*(e.rank-base)))):
+            raise ValueError('invalid peer block')
+        # Keys are 2*peer (credit / send), 2*peer+1 (data / receive).
+        samples = []
+        start = Event.channels.offset
+        block = raw[start:start + size*CHANNEL_FIELDS.size]
+        bits = e.bytes
+        final = e.frameGroups == 6
+        for i, (state, parts, tx, rx, credit, data, a, b) in enumerate(
+                CHANNEL_FIELDS.iter_unpack(block)):
+            if state >> 16 or parts >> 16:
+                raise ValueError('invalid peer measurement flags')
+            key = 2*(base+i)
+            for flag, phase, n_parts, done, wait, local in (
+                    (1, state & 255, parts & 255, tx, credit, a),
+                    (2, state >> 8, parts >> 8, rx, data, b)):
+                if bits & flag:
+                    if (not n_parts or phase > 2 or final and phase != 2
+                            or phase == 0 and (done or wait or local)):
+                        raise ValueError('inconsistent peer state')
+                    samples.append([key+flag-1, phase, n_parts, done, wait, local])
+                elif phase or n_parts or done or wait or local:
+                    raise ValueError('unclaimed peer measurement')
+            bits >>= 2
+        result.update(phase='plan_seen' if e.frameGroups == 6 else 'peer_snapshot',
+                      mask=e.bytes, peer_progress=samples)
     else:
         if (e.mode == 3 or e.frameGroups not in (2, 3) or base % 32 or size
                 or not e.bytes or e.bytes >> (2 * min(32, n-base))

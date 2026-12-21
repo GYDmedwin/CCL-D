@@ -1,6 +1,6 @@
 # CCL-D control plane for NCCL and RCCL
 
-> [RCCL AlltoAll 和 AlltoAllv 对账](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
+> [RCCL AlltoAll 和 AlltoAllv 逐对端进度与故障诊断](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
 
 Training ranks publish telemetry to node-local agents. The agents trace stalls
 to the participating ranks using their local and peer observations. The central
@@ -10,11 +10,11 @@ same registration, notice protocol, and scorer across NCCL and RCCL.
 
 ### RCCL input and queue evidence
 
-Use the [RCCL deployment guide](https://github.com/GYDmedwin/CCL-D/blob/da9b48d0c8610324150c721c44cd9f7d397b88a0/tools/ccld-deploy/DEPLOYMENT.md)
-and [online input guide](https://github.com/GYDmedwin/CCL-D/blob/da9b48d0c8610324150c721c44cd9f7d397b88a0/tools/ccld-deploy/NATIVE_INPUT.md)
+Use the [RCCL deployment guide](https://github.com/GYDmedwin/CCL-D/blob/9a6ab72270f7df0a53cfb39a3225c8574eec186a/tools/ccld-deploy/DEPLOYMENT.md)
+and [online input guide](https://github.com/GYDmedwin/CCL-D/blob/9a6ab72270f7df0a53cfb39a3225c8574eec186a/tools/ccld-deploy/NATIVE_INPUT.md)
 from the pinned RCCL checkout. For DTK 26.10 use the separate
-[RCCL 2.27.7 kit](https://github.com/GYDmedwin/CCL-D/blob/6889c33e6b93249444714a2494c02a7b7e783e76/tools/ccld-deploy/DEPLOYMENT.md)
-with its own [native build instructions](https://github.com/GYDmedwin/CCL-D/blob/6889c33e6b93249444714a2494c02a7b7e783e76/tools/ccld-deploy/NATIVE_INPUT.md).
+[RCCL 2.27.7 kit](https://github.com/GYDmedwin/CCL-D/blob/7c67634ca3e2dc4d92e959a0921f2dd823b41660/tools/ccld-deploy/DEPLOYMENT.md)
+with its own [native build instructions](https://github.com/GYDmedwin/CCL-D/blob/7c67634ca3e2dc4d92e959a0921f2dd823b41660/tools/ccld-deploy/NATIVE_INPUT.md).
 The HPDC builder still pins RCCL 2.22.3-1. It leaves the optional
 `CCLD_HOST_INPUT` build switch off. To collect this evidence, follow the
 appropriate RCCL kit and run its library, node agents and analyzer together.
@@ -47,7 +47,7 @@ The matching RCCL deployment guide below covers capture and replay.
 
 This branch shares the decoder and decision logic of the
 [locked RCCL revision](backends/versions.json). For a fresh CPU replay of a
-sealed job, use the [deployment kit from that revision](https://github.com/GYDmedwin/CCL-D/blob/da9b48d0c8610324150c721c44cd9f7d397b88a0/tools/ccld-deploy/DEPLOYMENT.md#封存后并行回放)
+sealed job, use the [deployment kit from that revision](https://github.com/GYDmedwin/CCL-D/blob/9a6ab72270f7df0a53cfb39a3225c8574eec186a/tools/ccld-deploy/DEPLOYMENT.md#封存后并行回放)
 in its own checkout. Set `CCLD_HOME` to that RCCL checkout and `CCLD_RUN` to
 the private job directory. The kit reads the node stores in parallel,
 preserves the order of each communicator and writes a new checkpoint.

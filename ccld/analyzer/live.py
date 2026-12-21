@@ -610,7 +610,7 @@ class LiveAnalysis:
                          if pipeline_layout is not None else None)
         self.cfg, self.emit = cfg, self.pipeline.annotate if self.pipeline is not None else emit
         self.comms = {}
-        self.exchanges = ExchangeBook(emit, on_complete=self._exchange_complete)
+        self.exchanges = ExchangeBook(emit, on_complete=self._exchange_complete, cfg=cfg)
         self.cross_domain = CrossDomainWaits()
         self.history = WaitHistory()
         self.cut_time = None
@@ -696,6 +696,8 @@ class LiveAnalysis:
     def evaluate(self, allow_partial_hang=True, *, observer_ns=None, resolve=True):
         self.absent = {}
         now = time.monotonic_ns() if observer_ns is None else observer_ns
+        if allow_partial_hang:
+            self.exchanges.poll()
         if allow_partial_hang and self.pipeline is not None:
             self.pipeline.observe_tp(self.comms)
             self.pipeline.evaluate(now, poll=False)
@@ -765,6 +767,38 @@ async def monitor(endpoints, token, analysis, poll_s, timeout, stop):
         await monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, streams)
 
 
+class _PullRound:
+    """Drain peers fairly inside one already fetched, validated cut.
+
+    Each source is FIFO. Do not evaluate between slices, compare clocks,
+    or pull additional records. Whole-node bursts can otherwise evict
+    earlier operations whose last peer is already in the same cut.
+    """
+    def __init__(self):
+        self.inputs = []
+
+    def receive(self, endpoint, records):
+        if records:
+            self.inputs.append((endpoint, records))
+
+    def dispatch(self, analysis):
+        block = 128 * RECORD_BYTES
+        # A type-15 record is an exchange. Keep the dense-only fast path
+        # and the original framing for short or single-agent pulls.
+        if len(self.inputs) < 2 or not any(
+                len(raw) > block and 15 in raw[8::RECORD_BYTES] for _, raw in self.inputs):
+            for ep, raw in self.inputs:
+                analysis.receive(ep, raw)
+            return
+        active = deque((ep, raw, 0) for ep, raw in self.inputs)
+        while active:
+            ep, raw, pos = active.popleft()
+            analysis.receive(ep, raw[pos:pos+block])
+            if pos+block < len(raw):
+                active.append((ep, raw, pos+block))
+
+
+
 async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, streams):
     startup_deadline = time.monotonic() + 15
     shutdown_deadline = None
@@ -796,6 +830,7 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
         complete, active, unreachable = True, 0, []
         pending = 0
         polls += 1
+        batch = _PullRound()
         for endpoint, result in zip(endpoints, results):
             if isinstance(result, (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError)):
                 unreachable.append(f'{endpoint.host}:{endpoint.port}')
@@ -803,7 +838,7 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
             if isinstance(result, BaseException):
                 raise result
             try:
-                complete &= endpoint.accept(result, analysis)
+                complete &= endpoint.accept(result, batch)
             except ValueError:
                 report(None)
                 raise
@@ -811,6 +846,11 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
             left = result.end - endpoint.cursor
             pending += left
             peak_node_pending = max(peak_node_pending, left)
+        try:
+            batch.dispatch(analysis)
+        except ValueError:
+            report(None)
+            raise
         peak_pending = max(peak_pending, pending)
         if ready and unreachable != previous_unreachable:
             if unreachable:
