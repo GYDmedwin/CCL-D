@@ -140,10 +140,37 @@ static CcldProcessBudget& ccldProcessBudget() {
 
 struct CcldPpJournal {
   explicit CcldPpJournal(int peers) : ordinals(peers) {}
+  struct Peer { uint64_t seq; unsigned peer, base, parts; };
+  CcldBudgetCharge peerCharge;
+  CcldMappedAllocation samples;
+  unsigned limit = 0;
+  void enablePeers(unsigned n) {
+    limit = 4*std::max(8u, std::min(512u, n));
+    const size_t total = batches.size()*limit;
+    if (!peerCharge.claim(ccldProcessBudget(), total*(sizeof(CcldPeerCell)+sizeof(Peer)))) return;
+    for (auto& b : batches) b.peers.reserve(limit);
+    if (ccldMappedHostAlloc(&samples, total*sizeof(CcldPeerCell)) != hipSuccess)
+      WARN("CCL-D peer mapping unavailable, retaining declarations only");
+  }
   ~CcldPpJournal() {
+    bool safe = true;
+    for (const auto& b : batches) safe &= !b.quarantine && !b.used;
+    // On a failed fence the GPU may still own a mapping. Never recycle it.
+    if (safe) (void)ccldMappedHostFree(&samples);
+    else if (!samples.empty()) peerCharge.detach();
     for (auto& batch : batches) if (batch.event) (void)hipEventDestroy(batch.event);
   }
   struct Batch {
+    std::vector<Peer> peers;
+    unsigned used = 0;
+    uint64_t lastSample = 0;
+    bool quarantine = false;
+    void resetPeers(bool unsafe=false) {
+      quarantine |= unsafe && used;
+      peers.clear();
+      used = 0;
+      lastSample = 0;
+    }
     std::array<CcldPpEndpoint, 32> endpoints{};
     hipEvent_t event = nullptr;
     unsigned count = 0;
@@ -1010,6 +1037,7 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
 }
 
 #include "ccld_exchange.inc"
+#include "ccld_peer.inc"
 #include "ccld_pp_endpoint.inc"
 
 static void ccldPoll(CcldState* state, int& currentDevice, uint64_t now, bool finishing) {
@@ -1604,6 +1632,7 @@ void ccldInit(struct ncclComm* comm) {
   if (withPp) {
     try {
       state->pp.reset(new CcldPpJournal(comm->nRanks));
+      if (exchange) state->pp->enablePeers(unsigned(comm->nRanks));
     } catch (const std::bad_alloc&) {
       WARN("CCL-D rank %d could not allocate the P2P journal", state->rank);
     }

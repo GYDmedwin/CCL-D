@@ -4,6 +4,11 @@ from array import array
 from bisect import insort
 from itertools import groupby
 
+if __package__:
+    from .exchange_progress import Observations, ExchangeTracker, validate
+else:
+    from exchange_progress import Observations, ExchangeTracker, validate
+
 UNKNOWN = (1 << 64) - 1
 
 
@@ -14,6 +19,7 @@ def _row(e):
             or e['op'] not in ('AllToAll', 'AllToAllv', 'GroupedP2P')
             or not 0 < e['start_mono_ns'] <= e['mono_ns']):
         raise ValueError('invalid exchange identity')
+    validate(e)
     if e['phase'] == 'declared':
         if off % 112 or len(e['pairs']) != min(112, n-off):
             raise ValueError('invalid exchange block')
@@ -27,7 +33,7 @@ def _row(e):
                 row.append(UNKNOWN if x is None else x)
         return row
     mask = e['mask']
-    if (e['phase'] not in ('plan_seen', 'unobserved') or off % 32 or
+    if (e['phase'] not in ('plan_seen', 'unobserved', 'peer_snapshot') or off % 32 or
             e['op'] == 'GroupedP2P' or type(mask) is not int or not 0 < mask <
             1 << (2*min(32, n-off)) or 0 <= r-off < 32 and mask & (3 << (2*(r-off)))):
         raise ValueError('invalid plan evidence')
@@ -44,6 +50,8 @@ class _Operation:
         self.involved = set()
         self.cover = None
         self.directions = 0
+        self.probe = Observations()
+        self.seq = None
 
     def _compare(self, src, dst, send, recv):
         if UNKNOWN in (send, recv):
@@ -69,6 +77,12 @@ class _Operation:
         if (self.n != e['world_size'] or self.op != e['op']
                 or self.starts.setdefault(r, stamp) != stamp):
             self.conflict = True
+            return
+        self.seq = e['op_count']
+        used = self.probe.cells
+        self.conflict |= self.probe.add(e)
+        self.cells += self.probe.cells - used
+        if e['phase'] == 'peer_snapshot':
             return
         key = r, base
         if row is None:
@@ -117,7 +131,7 @@ class _Operation:
 
 class ExchangeBook:
     """One per analysis run. Evidence loss cannot create a mismatch or a root."""
-    def __init__(self, emit, *, include_normal=False, max_ops=4096, max_cells=2**20, on_complete=None):
+    def __init__(self, emit, *, include_normal=False, max_ops=4096, max_cells=2**20, on_complete=None, cfg=None):
         self.emit, self.include_normal = emit, include_normal
         self.on_complete = on_complete
         self.max_ops, self.max_cells = max_ops, max_cells
@@ -125,6 +139,41 @@ class ExchangeBook:
         self.maps, self.ends, self.world, self.invalid = {}, {}, {}, set()
         self.cells = 0
         self.global_world = {}
+        self.cfg = cfg
+        self.trackers = {}
+        self.loss = set()
+
+    def _tracker(self, comm):
+        if comm not in self.trackers:
+            self.trackers[comm] = ExchangeTracker(self.cfg)
+        return self.trackers[comm]
+
+    def _diagnosis(self, comm, n, row):
+        mapping = self.maps.get(comm,{})
+        ok = len(mapping) == n == len(set(mapping.values())) and comm not in self.invalid
+        row.update(rank_scope='communicator', rank_mapping_status='verified' if ok else 'unresolved')
+        for field in ('roots','compute_roots','communication_roots','candidate_ranks','upstream_roots',
+                      'overlap_ranks','observed_overlap_ranks','admission_unknown_ranks'):
+            if field in row:
+                row['global_'+field] = [mapping[r] for r in row[field]] if ok else None
+        for edge in row.get('stalled_edges',()):
+            edge.update(global_src=mapping[edge['src']] if ok else None,
+                        global_dst=mapping[edge['dst']] if ok else None)
+        self.emit(row)
+
+    def poll(self):
+        # Called only after a caught-up round. No decisions from fetch latency.
+        for (comm,seq,local),x in self.pending.items():
+            if local is not None or comm in self.loss or comm in self.invalid:
+                continue
+            if not x.probe.pending or x.reported:
+                continue
+            result = self._tracker(comm).in_flight(x)
+            if result:
+                self._diagnosis(comm,x.n,dict(result,category='exchange',comm_hash=comm,
+                    op_count=seq,op=x.op,exchange_status='pending',plan_coverage='pending',
+                    evidence_scope='peer_progress'))
+
 
     def _result(self, key, x, why):
         comm, seq, local = key
@@ -149,10 +198,18 @@ class ExchangeBook:
         scope = ('unavailable' if local is not None or not verified else
                  'incomplete' if x.gaps or x.directions != target else
                  'no_remote_work' if not target else 'remote_plans_observed')
+        verdict = None
+        evidence = 'unavailable'
+        if status == 'consistent' and scope == 'remote_plans_observed':
+            evidence = x.probe.validate_final(x)
+            if evidence not in ('complete','legacy'):
+                scope = 'incomplete'
+            elif evidence == 'complete' and comm not in self.loss:
+                verdict = self._tracker(comm).finish(x)
         if (self.on_complete is not None and status == 'consistent'
                 and scope == 'remote_plans_observed'):
             self.on_complete(x.op, n)
-        if (status in ('candidate','consistent') and not self.include_normal
+        if (status in ('candidate','consistent') and not self.include_normal and not verdict
                 and scope != 'incomplete'):
             return
         mismatch = status == 'byte_mismatch'
@@ -163,6 +220,12 @@ class ExchangeBook:
                    observed_directions=x.directions, expected_directions=target if local is None else None,
                    checked_edges=x.matched+x.mismatches, unknown_edges=x.unknown,
                    mismatch_count=x.mismatches if verified else None, reason=why)
+        if evidence != 'unavailable':
+            row['peer_coverage'] = evidence
+        if verdict:
+            row.update(verdict, evidence_scope='peer_progress')
+            self._diagnosis(comm, n, row)
+            return
         if local is not None:
             row.update(rank=local, unknown_directions=sum(v == UNKNOWN for a in x.rows.values() for v in a))
         if mismatch:
@@ -223,6 +286,7 @@ class ExchangeBook:
                 self.close(comm)
         else:
             if e['phase'] == 'source_loss':
+                self.loss.add(comm)
                 self.emit(dict(comm_hash=comm, category='exchange', rank=r, kind='undetermined',
                                roots=[], exchange_status='incomplete', plan_coverage='incomplete',
                                missing_records=e['missing_records'], reason='exchange telemetry overflow'))
@@ -254,6 +318,8 @@ class ExchangeBook:
             self.maps.pop(c,None)
             self.ends.pop(c,None)
             self.world.pop(c,None)
+            self.trackers.pop(c,None)
+            self.loss.discard(c)
             self.global_world.pop(c,None)
             self.invalid.discard(c)
         for key in list(self.recent):
@@ -272,13 +338,13 @@ def _replay_key(e):
     return (e['comm_hash'], 2, e['op_count'], local)
 
 
-def _reconcile_ordered(events, emit, include_normal):
+def _reconcile_ordered(events, emit, include_normal, cfg=None):
     """Examine all fragments of a sealed operation before deciding.
 
     A file per rank naturally separates the first and last member by a
     whole training run. Only live ingestion should use arrival-order eviction.
     """
-    book = ExchangeBook(emit, include_normal=include_normal)
+    book = ExchangeBook(emit, include_normal=include_normal, cfg=cfg)
     for comm, records in groupby(events, key=lambda e: e['comm_hash']):
         for (_, kind, seq, local), batch in groupby(records, key=_replay_key):
             if kind != 2:
@@ -300,10 +366,10 @@ def _reconcile_ordered(events, emit, include_normal):
         book.close(comm)
 
 
-def replay(records, emit, *, include_normal=False):
+def replay(records, emit, *, include_normal=False, cfg=None):
     """Use the caller's in-memory archive without copying any payloads."""
     selected = (e for e in records if e['event'] in ('comm_init', 'exchange'))
-    _reconcile_ordered(sorted(selected, key=_replay_key), emit, include_normal)
+    _reconcile_ordered(sorted(selected, key=_replay_key), emit, include_normal, cfg)
 
 
 def _archive_order(events):

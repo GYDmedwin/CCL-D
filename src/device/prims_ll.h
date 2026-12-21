@@ -20,6 +20,22 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload, Metadata, Pi
   static constexpr int MaxRecv = Fan::MaxRecv > 1 ? Fan::MaxRecv : 1;
   static constexpr int MaxSend = Fan::MaxSend;
   static constexpr int Input=0, Output=1, Acc=2;
+public:
+  // Bound by SendRecv only. The sender observes credit, the receiver data.
+  CcldPeerCell* ccldPeer = nullptr;
+  uint64_t ccldWaitTotal = 0;
+  __device__ __forceinline__ void peerWaitSample(uint64_t begin, bool final) {
+    if (P2p && ccldPeer && begin) {
+      // Use a fixed-frequency monotonic device counter. Under DVFS,
+      // cycles computed from the current clock rate can move backwards.
+      const uint64_t now = wall_clock64();
+      const uint64_t total = (now < begin || (ccldWaitTotal >> 63))
+          ? ~uint64_t(0) : ccldWaitTotal + (now - begin);
+      if (final) ccldWaitTotal = total;
+      else __hip_atomic_store(&ccldPeer->waitTicks, total, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+  }
+private:
 #ifdef CCLD_FAULT_INJECTION
   uint64_t ccldFaultCycles;
   uint32_t ccldFaultKind;
@@ -117,12 +133,18 @@ private:
       int spins = 0;
       const bool track = tid == 0 && ncclShmem.ccldRingOut[group == 0 ? 0 : 1][true] != nullptr;
       uint64_t waitSpins = 0;
+      uint64_t peerBegin = 0;
       while (sendConnHeadCache + NCCL_STEPS < sendConnHead + 1) {
+        if (P2p && ccldPeer) {
+          if (!peerBegin) peerBegin = wall_clock64();
+          if ((spins & 4095) == 4095) peerWaitSample(peerBegin, false);
+        }
         __builtin_amdgcn_s_sleep(1);
         sendConnHeadCache = atomicAdd((unsigned long long *)sendConnHeadPtr, 0);
         if (track && (++waitSpins & 1023) == 0) ccldRingWaitAdd(group, true, 1024, true);
         if (checkAbort(abort, 1, spins)) break;
       }
+      peerWaitSample(peerBegin, true);
       if (track && (waitSpins & 1023)) ccldRingWaitAdd(group, true, waitSpins & 1023, false);
       if (sendConnFifo) {
         int size = ((sendConnHead & NCCL_LL_CLEAN_MASK) == NCCL_LL_CLEAN_MASK) ? stepLines*sizeof(union ncclLLFifoLine) : nbytes;
@@ -173,6 +195,7 @@ private:
 #endif
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    uint64_t peerBegin = 0;
     union ncclLLFifoLine i4;
     do {
 #ifdef __GFX11__
@@ -182,6 +205,10 @@ private:
       *((u64_gptr)i4.v) = __builtin_nontemporal_load((u64_gptr)src->v);
       *((u64_gptr)i4.v + 1) = __builtin_nontemporal_load((u64_gptr)src->v+1);
 #endif
+      if (P2p && ccldPeer && (i4.flag1 != flag || i4.flag2 != flag)) {
+        if (!peerBegin) peerBegin = wall_clock64();
+        if ((spins & 4095) == 4095) peerWaitSample(peerBegin, false);
+      }
       if (track && ((i4.flag1 != flag) || (i4.flag2 != flag)) && (++waitSpins & 1023) == 0)
         ccldRingWaitAdd(group, false, 1024, true);
 #if defined(ENABLE_NPKIT) && (defined(ENABLE_NPKIT_EVENT_PRIM_LL_DATA_PROCESS_ENTRY) && defined(ENABLE_NPKIT_EVENT_PRIM_LL_DATA_PROCESS_EXIT) || defined(ENABLE_NPKIT_PRIM_COLLECT_DATA_PROCESS_TIME))
@@ -189,6 +216,7 @@ private:
 #endif
       if (checkAbort(abort, 1, spins)) break;
     } while ((i4.flag1 != flag) || (i4.flag2 != flag));
+    peerWaitSample(peerBegin, true);
     if (track && (waitSpins & 1023)) ccldRingWaitAdd(group, false, waitSpins & 1023, false);
     uint64_t val64 = (uint64_t)(i4.data1) + (((uint64_t)i4.data2) << 32);
 #else

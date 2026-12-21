@@ -862,7 +862,7 @@ python3 "$CCLD_HOME/tools/ccld-deploy/deploy.py" replay -- \
 
 ## AlltoAll 和 AlltoAllv
 
-需要核对 MoE 专家交换的收发长度时，先更新所有节点的库、配套采集器和分析主机的代码。所有训练进程在首次创建通信域前统一设置以下两个开关。第二项默认关闭。
+需要核对 MoE 专家交换的收发长度、等待方向和异常来源时，先更新所有节点的库、配套采集器和分析主机的代码。所有训练进程在首次创建通信域前统一设置以下两个开关。第二项默认关闭。
 
 ```bash
 export NCCL_CCLD_ENABLE=1
@@ -873,4 +873,21 @@ export NCCL_CCLD_ALLTOALL_ENABLE=1
 - **滚动离线**　沿用第 5 节的预加载或启动器。封存后执行 `python3 "$KIT/deploy.py" replay`。在 `retention.json` 的对应通信域中核对 `exchange_operations` 和 `exchange_coverage_ok`。操作数只统计保留窗口内出现的原生交换。缺少计划或声明时需检查证据缺口。
 - **解读冲突**　默认不打印健康交换。发现 H2 时查看 `mismatch_count` 和 `mismatch_edges` 中的双方声明。样例最多显示 16 条，`candidate_ranks` 涵盖所有冲突端点。有可靠的全局编号时，优先查看 `global_candidate_ranks`。单个公共端点也只代表可疑成员。
 
-该功能核对原生 RCCL 交换的收发字节，并检查执行计划覆盖。自定义通信核可能绕开这两个接口。完整的审计命令、全局编号和覆盖边界见[交换通信部署说明](../../ccld/ALLTOALL.md)。
+- **判断晚到与慢发**　在原生分组 Send/Recv 路径上，先检查 `peer_coverage`。值为 `complete` 表示预期的非自身收发方向齐全、推进字节与声明一致。S1 表示入场延迟得到其他接收者等待的支持。S2 需要同一条边上慢发与接收等待相互印证。S3 同时具备两类证据，分别看 `global_compute_roots` 和 `global_communication_roots`。只凭等待无法判定硬件或网络故障。
+- **检查持续停滞**　H1 检查持续缺席和多端等数据，H3 核对同一方向上发送未推进和对端等数据。阈值沿用分析器的 `--hang-s`。在途记录含 `provisional=true`。训练仍在运行时请保留这些记录，与最终结果按通信域和序号核对，不能重复统计。
+- **区分后续影响**　`kind=propagation` 表示同一流中可能受前序阻塞影响的后续交换。通过 `upstream_op_count`、`global_upstream_roots` 和 `chain` 回看源头。这行没有新增根因。计数器不连续、记录不完整或拓扑映射冲突时，不要自行把缺失信息补成零。
+
+该功能覆盖原生接口中可跟踪的分组收发。自定义通信核可能绕开这两个接口。完整的审计命令、字段解释和覆盖边界见[交换通信部署说明](../../ccld/ALLTOALL.md)。
+
+### 读数示例
+
+以下为一次 64 卡变长交换的字段节选。两条记录来自同一个通信域。序号 73 有独立的晚到和慢发证据。序号 75 的记录保留对源操作的引用，不增加根因。
+
+```text
+{"op_count":73,"kind":"S3","global_compute_roots":[21],
+ "global_communication_roots":[37],"stalled_edges":[{"global_src":37,"global_dst":45}]}
+{"op_count":75,"kind":"propagation","upstream_op_count":73,
+ "global_upstream_roots":[21,37],"chain":[73,74,75],"roots":[],"provisional":true}
+```
+
+先检查 `rank_mapping_status=verified` 和 `peer_coverage=complete`。这里 Rank 45 在等 Rank 37 的数据。排查时先找 Rank 21 的入场延迟和 Rank 37 的发送路径。仅凭 Rank 45 等待时间长，无法将它列为故障源。

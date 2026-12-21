@@ -1,6 +1,6 @@
 # CCL-D for RCCL 2.27.7 · DTK 26.10
 
-> [RCCL AlltoAll 和 AlltoAllv 对账](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
+> [RCCL AlltoAll 和 AlltoAllv 逐对端进度与故障诊断](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
 
 > 本目录为 CCL-D 的 DTK 26.10 原生移植候选。请先阅读 [CCL-D 构建与接入](CCLD-DTK2610.md) 及[实测范围](tools/ccld-deploy/VALIDATION.md)。下方保留海光原始说明。
 

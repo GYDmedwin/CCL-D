@@ -43,7 +43,7 @@ void ccldPpToPlan(ncclComm* comm, ncclKernelPlan* plan, const CcldPpEndpoint& en
   std::lock_guard<std::mutex> lock(pp.mutex);
   if (!plan->ccldReserved) {
     for (unsigned i = 0; i < pp.batches.size(); ++i) {
-      if (!pp.batches[i].count) { plan->ccldReserved = i + 1; break; }
+      if (!pp.batches[i].count && !pp.batches[i].quarantine) { plan->ccldReserved = i + 1; break; }
     }
   }
   if (!plan->ccldReserved) {
@@ -72,6 +72,7 @@ void ccldPpCommit(ncclComm* comm, ncclKernelPlan* plan, hipStream_t stream) {
     if (status != hipSuccess) {
       for (unsigned i = 0; i < batch.count; ++i)
         ccldPpDrop(state, batch.endpoints[i], "p2p_event_record_failed");
+      batch.resetPeers(true);
       batch.count = 0;
       return;
     }
@@ -83,6 +84,7 @@ void ccldPpCommit(ncclComm* comm, ncclKernelPlan* plan, hipStream_t stream) {
     }
     if (batch.fused) ++pp.reused;
     else ++pp.recorded;
+    batch.lastSample = ccldNow();
     batch.submitted = true;
     const unsigned active = pp.inFlight.fetch_add(1, std::memory_order_release) + 1;
     if (state->drainAt && active == state->drainAt && pp.fuse && state->clockedProbe)
@@ -105,5 +107,31 @@ void ccldPpAbandon(ncclComm* comm, ncclKernelPlan* plan) {
   plan->ccldReserved = 0;
   for (unsigned i = 0; i < batch.count; ++i)
     ccldPpDrop(state, batch.endpoints[i], "p2p_plan_reclaimed_without_launch");
+  batch.resetPeers(true);
   batch.count = 0;
+}
+
+// Each batch owns a disjoint range until its HIP completion fence retires.
+// No host callbacks, allocation, or HIP API calls on the submission path.
+void ccldBindPeerWork(ncclComm* comm, ncclKernelPlan* plan, ncclDevWorkP2p* work,
+                      const CcldPpEndpoint* send, const CcldPpEndpoint* recv) {
+  if (!plan->ccldReserved || plan->persistent) return;
+  auto& pp = *ccldState(comm)->pp;
+  // Like the rest of the planner, this batch has one producer until Commit.
+  auto& batch = pp.batches[plan->ccldReserved - 1];
+  const unsigned n = 2u*std::max(work->nSendChannels, work->nRecvChannels);
+  if (!n || !pp.samples.host || batch.used + n > pp.limit) return;
+  const unsigned base = (plan->ccldReserved - 1)*pp.limit + batch.used;
+  const auto ptr = reinterpret_cast<uintptr_t>(static_cast<CcldPeerCell*>(pp.samples.device) + base);
+  work->ccldPeerLo = uint32_t(ptr);
+  work->ccldPeerHi = uint32_t(ptr >> 32);
+  std::memset(static_cast<CcldPeerCell*>(pp.samples.host) + base, 0, n*sizeof(CcldPeerCell));
+  for (unsigned dir = 0; dir < 2; ++dir) {
+    const auto* ep = dir ? recv : send;
+    const unsigned parts = dir ? work->nRecvChannels : work->nSendChannels;
+    if (!ep || ep->peer != -1 || !ep->sequence || !parts) continue;
+    const auto peer = dir ? work->recvRank : work->sendRank;
+    batch.peers.push_back({ep->sequence, unsigned(peer), base+dir, parts});
+  }
+  batch.used += n;
 }

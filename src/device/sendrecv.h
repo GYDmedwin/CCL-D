@@ -18,6 +18,16 @@ struct RunWorkBatch<ncclFuncSendRecv, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPL
 
   template<typename Proto>
   __device__ void runSend(int tid, int tn, int group, struct ncclDevWorkP2p* work) {
+    CcldPeerCell* peerCell = nullptr;
+    uint64_t peerStart = 0;
+    if (tid == 0 && (work->ccldPeerLo | work->ccldPeerHi)) {
+      auto* base = reinterpret_cast<CcldPeerCell*>((uint64_t(work->ccldPeerHi) << 32) | work->ccldPeerLo);
+      const int part = ncclP2pChannelToPart(work->nP2pChannels, work->channelBase,
+          ncclShmem.channelId, ncclShmem.comm.p2pnChannelsPerPeer, ncclShmem.comm.nNodes);
+      peerCell = base + 2*part + 0;
+      peerStart = wall_clock64();
+      __hip_atomic_store(&peerCell->phase, uint64_t(1), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
     size_t bytes = work->sendBytes;
     bool useLargeChunk = (work->sendIpcReg && ncclShmem.comm.isAllNvlink) || work->sendNetReg;
     int chunkSize = useLargeChunk ? NCCL_MAX_NET_SIZE : u32fp8Decode(work->sendChunkSize_u32fp8);
@@ -60,12 +70,23 @@ struct RunWorkBatch<ncclFuncSendRecv, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPL
       }
 #endif
 
+    prims.ccldPeer = peerCell;
     size_t cursor = 0;
     do {
       int n = min(size_t(chunkSize), bytes-cursor);
       prims.directSend(cursor, cursor, n);
       cursor += n;
+      if (peerCell && cursor < bytes)
+        __hip_atomic_store(&peerCell->advanced, uint64_t(cursor), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     } while (cursor < bytes);
+    if (peerCell) {
+      const uint64_t now = wall_clock64();
+      const uint64_t elapsed = now < peerStart ? ~uint64_t(0) : now - peerStart;
+      __hip_atomic_store(&peerCell->elapsed, elapsed, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      __hip_atomic_store(&peerCell->waitTicks, prims.ccldWaitTotal, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      __hip_atomic_store(&peerCell->advanced, uint64_t(bytes), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      __hip_atomic_store(&peerCell->phase, uint64_t(2), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
 
 #if defined(ENABLE_NPKIT) && defined(ENABLE_NPKIT_EVENT_SEND_RECV_SEND_EXIT)
       if (isNpKitThread) {
@@ -77,6 +98,16 @@ struct RunWorkBatch<ncclFuncSendRecv, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPL
 
   template<typename Proto>
   __device__ void runRecv(int tid, int tn, int group, struct ncclDevWorkP2p* work) {
+    CcldPeerCell* peerCell = nullptr;
+    uint64_t peerStart = 0;
+    if (tid == 0 && (work->ccldPeerLo | work->ccldPeerHi)) {
+      auto* base = reinterpret_cast<CcldPeerCell*>((uint64_t(work->ccldPeerHi) << 32) | work->ccldPeerLo);
+      const int part = ncclP2pChannelToPart(work->nP2pChannels, work->channelBase,
+          ncclShmem.channelId, ncclShmem.comm.p2pnChannelsPerPeer, ncclShmem.comm.nNodes);
+      peerCell = base + 2*part + 1;
+      peerStart = wall_clock64();
+      __hip_atomic_store(&peerCell->phase, uint64_t(1), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
     size_t bytes = work->recvBytes;
     bool useLargeChunk = (work->recvIpcReg && ncclShmem.comm.isAllNvlink) || work->recvNetReg;
     int chunkSize = useLargeChunk ? NCCL_MAX_NET_SIZE : u32fp8Decode(work->recvChunkSize_u32fp8);
@@ -119,12 +150,23 @@ struct RunWorkBatch<ncclFuncSendRecv, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPL
       }
 #endif
 
+    prims.ccldPeer = peerCell;
     size_t cursor = 0;
     do {
       int n = min(size_t(chunkSize), bytes-cursor);
       prims.directRecv(cursor, n);
       cursor += n;
+      if (peerCell && cursor < bytes)
+        __hip_atomic_store(&peerCell->advanced, uint64_t(cursor), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     } while (cursor < bytes);
+    if (peerCell) {
+      const uint64_t now = wall_clock64();
+      const uint64_t elapsed = now < peerStart ? ~uint64_t(0) : now - peerStart;
+      __hip_atomic_store(&peerCell->elapsed, elapsed, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      __hip_atomic_store(&peerCell->waitTicks, prims.ccldWaitTotal, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      __hip_atomic_store(&peerCell->advanced, uint64_t(bytes), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      __hip_atomic_store(&peerCell->phase, uint64_t(2), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
 
 #if defined(ENABLE_NPKIT) && defined(ENABLE_NPKIT_EVENT_SEND_RECV_RECV_EXIT)
       if (isNpKitThread) {

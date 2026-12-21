@@ -30,6 +30,22 @@ class Primitives<
   static constexpr int Input=0, Output=1;
   static constexpr bool TreeFan = (MaxRecv == NCCL_MAX_DEV_ARITY && MaxSend == 1) ||
                                   (MaxSend == NCCL_MAX_DEV_ARITY && MaxRecv == 1);
+public:
+  // Bound by SendRecv only. The sender observes credit, the receiver data.
+  CcldPeerCell* ccldPeer = nullptr;
+  uint64_t ccldWaitTotal = 0;
+  __device__ __forceinline__ void peerWaitSample(uint64_t begin, bool final) {
+    if (P2p && ccldPeer && begin) {
+      // Use a fixed-frequency monotonic device counter. Under DVFS,
+      // cycles computed from the current clock rate can move backwards.
+      const uint64_t now = wall_clock64();
+      const uint64_t total = (now < begin || (ccldWaitTotal >> 63))
+          ? ~uint64_t(0) : ccldWaitTotal + (now - begin);
+      if (final) ccldWaitTotal = total;
+      else __hip_atomic_store(&ccldPeer->waitTicks, total, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+  }
+private:
 #ifdef CCLD_FAULT_INJECTION
   uint64_t ccldFaultCycles;
   uint32_t ccldFaultKind;
@@ -164,10 +180,15 @@ private:
       const bool treeTrack = TreeFan && (flags & CcldTreeWaitRole);
       const unsigned peerSlot = unsigned(flags >> CcldTreePeerShift) & 3u;
       uint64_t waitSpins = 0;
+      uint64_t peerBegin = 0;
       repeat = 50;
       while (connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice) {
         __builtin_amdgcn_s_sleep(1);
         connStepCache = loadStepValue(connStepPtr);
+        if (P2p && ccldPeer) {
+          if (!peerBegin) peerBegin = wall_clock64();
+          if ((spins & 4095) == 4095) peerWaitSample(peerBegin, false);
+        }
         if (track && (++waitSpins & 1023) == 0) {
           if (treeTrack) ccldTreeWaitAdd(peerSlot, isSendNotRecv, 1024, true);
           else ccldRingWaitAdd(group, isSendNotRecv, 1024, true);
@@ -180,6 +201,7 @@ private:
           traceData(__LINE__, threadIdx.x, int(connStepCache + (isSendNotRecv ? NCCL_STEPS : 0)), int(step+StepPerSlice));
         }
       }
+      peerWaitSample(peerBegin, true);
       if (track && (waitSpins & 1023)) {
         if (treeTrack) ccldTreeWaitAdd(peerSlot, isSendNotRecv, waitSpins & 1023, false);
         else ccldRingWaitAdd(group, isSendNotRecv, waitSpins & 1023, false);

@@ -20,11 +20,12 @@ static uint64_t ccldExchangeBytes(size_t n, int width) {
 
 template<typename Read>
 static void ccldExchangeRows(CcldState* s, uint64_t seq, uint64_t start, unsigned source,
-                             Read read) {
+                             Read read, uint64_t previous = 0) {
   constexpr unsigned peers = sizeof(CcldLogEvent::channels)/16;
   static_assert(peers == 112, "incompatible exchange wire payload");
   for (unsigned base = 0; base < unsigned(s->nranks); base += peers) {
     auto e = ccldExchangeEvent(s, seq, start, source, 1, start);
+    e.count = previous;
     e.frameBytes = base;
     e.frameChannels = std::min(peers, unsigned(s->nranks)-base);
     auto* out = reinterpret_cast<unsigned char*>(e.channels);
