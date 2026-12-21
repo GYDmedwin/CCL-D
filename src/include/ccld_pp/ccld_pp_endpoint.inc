@@ -19,6 +19,12 @@ extern "C" __attribute__((weak, visibility("default"))) void ccldPassiveDiscard(
     uint64_t, uint64_t);
 
 static void ccldPpDrop(CcldState* state, const CcldPpEndpoint& endpoint, const char* reason) {
+  if (endpoint.peer == -1) {
+    auto missing = ccldExchangeFence(state, endpoint, 3, ccldNow());
+    ccldWireText(missing.reason, reason);
+    ccldWrite(state, missing);
+    return;
+  }
   auto event = ccldPpRecord(state, endpoint, CcldLogDropped, ccldNow());
   ccldWireText(event.reason, reason);
   ccldWrite(state, event);
@@ -52,6 +58,10 @@ static void ccldPpPoll(CcldState* state, int& currentDevice, uint64_t now, bool 
     for (unsigned i = 0; i < batch.count; ++i) {
       auto& endpoint = batch.endpoints[i];
       if (status == hipSuccess) {
+        if (endpoint.peer == -1) {
+          ccldWrite(state, ccldExchangeFence(state, endpoint, 2, std::max(now, ccldNow())));
+          continue;
+        }
         if (ccldPassiveComplete)
           ccldPassiveComplete(state->commHash, endpoint.sequence);
         ccldWrite(state, ccldPpRecord(state, endpoint, CcldLogComplete, std::max(now, ccldNow())));

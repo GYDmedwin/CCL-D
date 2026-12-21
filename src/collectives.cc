@@ -7,6 +7,7 @@
 #include "argcheck.h" // Need some checks here since we access comm
 #include "collectives.h"
 #include "enqueue.h"
+#include "ccld_alltoall.h"
 #include "graph/topo.h"
 #include "nccl.h"
 #include "api_trace.h"
@@ -157,6 +158,8 @@ NCCL_API(ncclResult_t, ncclAllToAll, const void* sendbuff, void* recvbuff, size_
 
 ncclResult_t ncclAllToAll_impl(const void* sendbuff, void* recvbuff, size_t count, ncclDataType_t datatype,
   ncclComm_t comm, hipStream_t stream) {
+  CcldExchangeScope exchange(comm && comm->ccldState && !mscclIsCaller() ? comm : nullptr,
+                             false, count, nullptr, nullptr, ncclTypeSize(datatype));
   struct NvtxParamsAllToAll {
     size_t bytes;
     ncclDataType_t datatype;
@@ -209,6 +212,8 @@ NCCL_API(ncclResult_t, ncclAllToAllv, const void *sendbuff, const size_t sendcou
 ncclResult_t ncclAllToAllv_impl(const void *sendbuff, const size_t sendcounts[], const size_t sdispls[],
     void *recvbuff, const size_t recvcounts[], const size_t rdispls[],
     ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream) {
+  CcldExchangeScope exchange(comm && comm->ccldState && !mscclIsCaller() ? comm : nullptr,
+                             true, 0, sendcounts, recvcounts, ncclTypeSize(datatype));
   struct NvtxParamsAllToAllv {
     size_t sendbytes;
     size_t recvbytes;

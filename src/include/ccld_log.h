@@ -21,7 +21,8 @@ enum CcldLogType : uint32_t {
   CcldLogDropped = 6,
   CcldLogRingWait = 7,
   CcldLogEnd = 8,
-  CcldLogTreeWait = 10
+  CcldLogTreeWait = 10,
+  CcldLogExchange = 15
 };
 
 struct CcldLogChannel {

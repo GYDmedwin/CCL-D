@@ -1980,6 +1980,8 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
     closed = set()
     losses = {}
     for e in events:
+        if e['event'] == 'exchange':
+            continue
         # Directional PP ordinals cannot advance a collective's rank frontier.
         if e.get('native_p2p'):
             continue
@@ -2285,7 +2287,18 @@ def analyze(events: list[dict], cfg: Config, *, rank_maps=None, clocks=None) -> 
         if rank_maps is not None and (event['event'] == 'comm_init' or comm not in grouped):
             rank_maps.observe(event)
         grouped[comm].append(event)
-    return [result for comm, records in sorted(grouped.items()) for result in analyze_comm(comm, records, cfg, clocks=clocks)]
+    output = []
+    for comm, records in sorted(grouped.items()):
+        if any(r['event'] == 'exchange' for r in records):
+            if __package__:
+                from .alltoall import replay as replay_exchanges
+            else:
+                from alltoall import replay as replay_exchanges
+            replay_exchanges(records, output.append)
+            records = [r for r in records if r['event'] != 'exchange']
+        if records:
+            output.extend(analyze_comm(comm, records, cfg, clocks=clocks))
+    return output
 
 
 

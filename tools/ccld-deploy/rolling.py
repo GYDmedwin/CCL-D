@@ -32,6 +32,16 @@ COMMIT_RECORDS = 4 * BATCH
 COMMIT_NS = 500_000_000
 PAGE_BYTES = 4096
 MAX_SEQ = (1 << 63) - 1
+AUX_STREAMS = ("/p2p", "/a2a", "/mesh", "/a2agap")
+
+
+def stream_suffix(kind, seq, raw):
+    if kind == 15:
+        if seq >> 63 or not seq or raw[12:16] != b"A2A1" or raw[96:100] not in (
+                b"\1\0\0\0", b"\2\0\0\0", b"\3\0\0\0", b"\4\0\0\0"):
+            raise ValueError("Invalid exchange namespace")
+        return {1:"/a2a", 2:"/a2a", 3:"/mesh", 4:"/a2agap"}[raw[96]]
+    return "/p2p" if seq >> 63 else ""
 PREFACE = b"CCLDMS01"
 
 
@@ -287,7 +297,7 @@ class Window:
             magic == 0x444C4343
             and version in (1, 2)
             and rank < world
-            and kind in (1, 2, 3, 4, 5, 6, 7, 8, 10, 11),
+            and kind in (1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 15),
             "Bad RCCL record",
         )
         k = tag_for(comm, rank)
@@ -330,7 +340,9 @@ class Window:
                 if not fence and (op != b"allreduce" or size > 4):
                     self.origin[comm] = (seq, struct.unpack_from("<Q", raw, 32)[0])
                     self.anchor_changes[f"{comm:016x}"] = self.origin[comm]
-            if seq >> 63:
+            if kind == 15:
+                k += stream_suffix(kind, seq, raw)
+            elif seq >> 63:
                 require(kind in (2, 4, 6) and raw[99] & 32, "Unknown ordinal namespace")
                 k += "/p2p"
                 seq &= MAX_SEQ
@@ -966,7 +978,7 @@ def _merge_readers(checked, excluded):
         bound = dict(db.execute("SELECT k,cut FROM cuts"))
         require(bound == rep["cuts"], "Retention boundary mismatch")
         for k, cut in bound.items():
-            if k.endswith("/p2p"):
+            if k.endswith(AUX_STREAMS):
                 cuts[k] = cut
             else:
                 comm = k.split("/")[0]
@@ -974,7 +986,7 @@ def _merge_readers(checked, excluded):
         streams, ends = stream_manifest(db)
         unfinished = streams.keys() - ends.keys()
         losses = {k for k, kind in ends.items() if kind == 11}
-        ambiguous = {k.removesuffix("/p2p") for k in rep["ambiguous_streams"]}
+        ambiguous = {k.rsplit("/",1)[0] if k.endswith(AUX_STREAMS) else k for k in rep["ambiguous_streams"]}
         head, unsafe, drops, sealed = db.execute("SELECT head,unsafe,drops,sealed FROM pulse").fetchone()
         unsafe_keys = unsafe_streams(db, unsafe)
         require(head == rep["watch_head"] and drops == rep["source_drops"]
@@ -1014,13 +1026,13 @@ def stream(db, c, cuts):
     for k, op, body in db.execute(
         "SELECT k,op,body FROM parts WHERE k>=? AND k<? ORDER BY k,part", (c + "/", c + "0")
     ):
-        if op <= cuts[c] and not k.endswith("/p2p"):
+        if op <= cuts[c] and not k.endswith(AUX_STREAMS):
             continue
         for raw in unpack(body):
-            _, _, _, comm, seq, _, rank, _ = HEAD.unpack_from(raw)
-            tag = f"{comm:016x}/{rank}" + ("/p2p" if seq >> 63 else "")
+            _, _, kind, comm, seq, _, rank, _ = HEAD.unpack_from(raw)
+            tag = f"{comm:016x}/{rank}" + stream_suffix(kind, seq, raw)
             require(k == tag and op >= (seq & MAX_SEQ), "Inconsistent operation key")
-            if seq >> 63:
+            if k.endswith(AUX_STREAMS):
                 if (seq & MAX_SEQ) <= cuts[k]:
                     continue
             elif seq <= cuts[c]:
@@ -1030,6 +1042,13 @@ def stream(db, c, cuts):
         "SELECT k,raw FROM meta WHERE k>=? AND k<? AND kind<>1 ORDER BY k,kind", (c + "/", c + "0")
     ):
         yield from unpack(blob)
+
+
+def exchange_gap(row):
+    """Coverage is distinct from an H2 decision and from Dense sequence gaps."""
+    return (row.get("category") == "exchange" and
+            (row.get("exchange_status") not in ("consistent", "byte_mismatch", "candidate")
+             or row.get("unknown_edges", 0) or row.get("plan_coverage") == "incomplete"))
 
 
 def review(base, n, extras, export=None):
@@ -1069,6 +1088,8 @@ def review(base, n, extras, export=None):
                 continue
             rows = []
             ops = set()
+            exchange_ops = set()
+            exchange_records = 0
             full = (1 << world[c]) - 1
             completed_members = {}
             entered_members = {}
@@ -1089,6 +1110,10 @@ def review(base, n, extras, export=None):
                                 "Inconsistent communicator identity")
                         if args.complete_domains and e["event"] in ("coverage_gap", "dropped"):
                             excluded[c] = "source reported missing evidence"
+                        if e["event"] == "exchange":
+                            exchange_records += 1
+                            if e.get("op") in ("AllToAll", "AllToAllv"):
+                                exchange_ops.add(e["op_count"])
                         if not e.get("native_p2p") and e["event"] in (
                             "entered",
                             "complete",
@@ -1150,7 +1175,12 @@ def review(base, n, extras, export=None):
                     "short suffix: calibration or repetition evidence may be insufficient"
                 )
             report["communicators"][c] = item
-            total += len(ops)
+            # Exchange ordinal 1 can coexist with Dense ordinal 1. Never
+            # merge those streams or require a Dense op for an exchange job.
+            if exchange_records:
+                item["exchange_records"] = exchange_records
+                item["exchange_operations"] = len(exchange_ops)
+            total += len(ops) + exchange_records
             if args.complete_domains and any(
                     entered_members.get(op) != full or completed_members.get(op) != full for op in ops):
                 excluded[c] = "incomplete collective membership in retained suffix"
@@ -1182,6 +1212,10 @@ def review(base, n, extras, export=None):
                     a.SlowWindows = stock
             else:
                 output.extend(a.analyze(rows, cfg, rank_maps=maps, clocks=clocks))
+            if exchange_records:
+                item["exchange_coverage_ok"] = not any(exchange_gap(x) for x in output[first_result:])
+                if not item["exchange_coverage_ok"]:
+                    item["incomplete"] = True
             # Valid signatures and rank-exit evidence survive an incomplete
             # tail. Their presence does not certify completion coverage.
             if item["complete"] != len(ops):
@@ -1201,7 +1235,7 @@ def review(base, n, extras, export=None):
             report["clock_evidence"] = clocks.status()
         report["coverage_ok"] = not (excluded or report["source_drops"]
             or any(r.get("rank_stream_losses") for r in reports)
-            or any(r.get("category") == "coverage_gap" for r in output))
+            or any(r.get("category") == "coverage_gap" or exchange_gap(r) for r in output))
         post(base / ("retention-complete-domains.json" if args.complete_domains else "retention.json"), report)
         for line in format_rows(output, maps, args):
             print(line, flush=True)

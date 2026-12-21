@@ -216,7 +216,7 @@ def summary_ok(run, nodes):
     with path.open() as f:
         for line in f:
             row = json.loads(line)
-            if row.get("category") == "coverage_gap":
+            if row.get("category") == "coverage_gap" or rolling.exchange_gap(row):
                 return False
             last = row
     return bool(
@@ -224,7 +224,9 @@ def summary_ok(run, nodes):
         and last.get("category") == "summary"
         and last["nodes"] == nodes
         and last["events"].get("comm_init", 0) > 0
-        and last["events"].get("complete", 0) > 0
+        and (last["events"].get("complete", 0) > 0
+             or any(last.get("completed_operations", {}).get(op, 0) > 0
+                    for op in ("AllToAll", "AllToAllv")))
         and not last["incomplete_communicators"]
         and not last["communicators_with_gaps"]
     )

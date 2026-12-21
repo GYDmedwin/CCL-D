@@ -89,7 +89,7 @@ class Reader:
             for k, lo in self.db.execute(
                 "SELECT k,min(lo) FROM parts INDEXED BY by_part WHERE part>? GROUP BY k", (prior,)
             ):
-                if lo <= floors.get(k if k.endswith("/p2p") else k.split("/")[0], 0):
+                if lo <= floors.get(k if k.endswith(rolling.AUX_STREAMS) else k.split("/")[0], 0):
                     return True
         return False
 
@@ -112,7 +112,7 @@ class Reader:
                 # rank_stream_lost. The aggregate unsafe flag alone is insufficient.
                 streams, ends = rolling.stream_manifest(self.db)
                 keys = rolling.unsafe_streams(self.db, unsafe)
-                require(keys is not None and all(k.removesuffix("/p2p") in streams for k in keys),
+                require(keys is not None and all((k.rsplit("/",1)[0] if k.endswith(rolling.AUX_STREAMS) else k) in streams for k in keys),
                         "Ambiguous source records cannot be localized")
                 for k in keys:
                     self.unfinished[k.split("/")[0]] = "ambiguous or late source records"
@@ -149,7 +149,7 @@ class Reader:
                     for part, k, lo, hi in rows:
                         if initial is None:
                             initial = part
-                        if k.endswith("/p2p"):
+                        if k.endswith(rolling.AUX_STREAMS):
                             continue
                         comm = k.partition("/")[0]
                         a, b = bounds.get(comm, (lo, hi))
@@ -171,7 +171,7 @@ class Reader:
                     for part, k, lo, _, _ in blocks:
                         if self.recovery_head < part <= end:
                             c = k.partition("/")[0]
-                            key = k if k.endswith("/p2p") else c
+                            key = k if k.endswith(rolling.AUX_STREAMS) else c
                             if lo <= self.recovery_floors.get(key, 0):
                                 if self.late is None:
                                     self.late = {}
@@ -270,7 +270,7 @@ def _decode(decoder, meta, parts, floors, excluded, emit, templates=None, *, own
     if templates is None:
         templates = {}
     for k, top, blob in parts:
-        floor = floors.get(k if k.endswith("/p2p") else k.split("/")[0], 0)
+        floor = floors.get(k if k.endswith(rolling.AUX_STREAMS) else k.split("/")[0], 0)
         if top <= floor:
             continue
         # A block has one stream key. Verify its text once, then compare
@@ -297,11 +297,11 @@ def _decode(decoder, meta, parts, floors, excluded, emit, templates=None, *, own
         for raw in rolling.unpack_data(data):
             magic, version, kind, comm, seq, stamp, rank, world = HEAD.unpack_from(raw)
             if stream is None:
-                stream = comm, rank, seq >> 63
-                tag = rolling.tag_for(comm, rank) + ("/p2p" if seq >> 63 else "")
+                stream = comm, rank, rolling.stream_suffix(kind, seq, raw)
+                tag = rolling.tag_for(comm, rank) + rolling.stream_suffix(kind, seq, raw)
                 require(k == tag, "Damaged communication key")
             op = seq & MAX_SEQ
-            if stream != (comm, rank, seq >> 63) or top < op:
+            if stream != (comm, rank, rolling.stream_suffix(kind, seq, raw)) or top < op:
                 raise ValueError("Damaged communication key")
             if op <= floor:
                 continue
@@ -311,7 +311,7 @@ def _decode(decoder, meta, parts, floors, excluded, emit, templates=None, *, own
                 # decoder state for a quarantined domain.
                 require(kind != 9, "Rolling mode does not support type 9 wait observations")
                 require(magic == 0x444C4343 and version in (1, 2) and rank < world
-                        and kind in (2, 3, 4, 6, 7, 10), "Damaged excluded stream header")
+                        and kind in (2, 3, 4, 6, 7, 10, 15), "Damaged excluded stream header")
                 continue
             if wait is not None:
                 if kind == wait[12] and version == 1 and wait[24:40] == raw[24:40]:
@@ -507,6 +507,8 @@ class Journal:
             row = json.loads(line)
             self.uncommitted.add(key(row))
             self.rows += 1
+            if rolling.exchange_gap(row):
+                self.ok = False
             if row.get("category") in ("coverage_gap", "rank_liveness"):
                 self.ok = False
                 if row.get("comm_hash"):
@@ -515,6 +517,8 @@ class Journal:
         self.durable = offset
 
     def emit(self, row):
+        if rolling.exchange_gap(row):
+            self.ok = False
         if row.get("category") in ("coverage_gap", "rank_liveness"):
             self.ok = False
             if row.get("comm_hash"):
@@ -829,7 +833,7 @@ def monitor(base, readers, log, cfg, period, stopped):
                 if retired > prior[i] and not attempts:
                     log.gap(f"node-{i}: saved cursor {prior[i]} predates evicted batch {retired}")
                 for k, v in cuts.items():
-                    c = k if k.endswith("/p2p") else k.split("/")[0]
+                    c = k if k.endswith(rolling.AUX_STREAMS) else k.split("/")[0]
                     floors[c] = max(v, floors.get(c, 0))
             for comm, op in log.old.get("replay_frontiers", {}).items():
                 if floors.get(comm, 0) >= op:
@@ -976,6 +980,7 @@ def monitor(base, readers, log, cfg, period, stopped):
                 if final:
                     for ep in endpoints:
                         ep.decoder.finish()
+                    engine.exchanges.close()
                     # All batches have been examined. A domain-level gap is a
                     # coverage failure, not a failed transaction on every node.
                     for state in engine.comms.values():

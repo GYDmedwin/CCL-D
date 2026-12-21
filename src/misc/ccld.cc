@@ -13,6 +13,7 @@
 #include "ccld_global_rank.h"
 #include "ccld_launch_fence.h"
 #include "ccld_pp_endpoint.h"
+#include "ccld_alltoall.h"
 #include "ccld_pending.h"
 #include "ccld_plan.h"
 #include "ccld_queue.h"
@@ -160,6 +161,9 @@ struct CcldPpJournal {
 };
 
 struct CcldState : public CcldCacheAligned {
+  bool exchangeEnabled = false, ppEnabled = false;
+  std::atomic<uint64_t> exchangeSeq{0}, meshSeq{0}, exchangeMissed{0};
+  uint64_t exchangeLossNotices = 0;
   // The RCCL planner invokes ccldDiscardGroupedTask once for each
   // non-head collective, then ccldPlan, on the same scheduling thread.
   // Retain the actual sequence numbers. Never infer them from tensor size.
@@ -594,6 +598,11 @@ static void ccldPoolSummary(CcldState* state, CcldLogEvent& event) {
 
 static void ccldWrite(CcldState* state, const CcldLogEvent* events, size_t count) {
   if (state->logQueue != nullptr && state->logQueue->pushBatch(events, count)) return;
+  if (events[0].type == CcldLogExchange) {
+    // Never inject an exchange ordinal into the Dense dropped-op frontier.
+    state->exchangeMissed.fetch_add(count, std::memory_order_release);
+    return;
+  }
   state->lastDroppedSeq.store(events[count - 1].seq, std::memory_order_relaxed);
   state->logDrops.fetch_add(count, std::memory_order_release);
 }
@@ -638,6 +647,17 @@ static size_t ccldReadBatch(CcldState* state, CcldLogEvent* batch, size_t capaci
     batch[count].count = drops;
     snprintf(batch[count].reason, sizeof(batch[count].reason), "%s", "binary_queue_overflow");
     ++count;
+  }
+  if (state->exchangeEnabled && count < capacity &&
+      state->exchangeMissed.load(std::memory_order_acquire)) {
+    auto& notice = batch[count++];
+    const uint64_t now = ccldNow();
+    notice = ccldLogBase(state, CcldLogExchange, ++state->exchangeLossNotices, now);
+    notice.startNs = now;
+    notice.reserved = 0x31413241u;
+    notice.mode = 4;
+    notice.frameGroups = 4;
+    notice.count = state->exchangeMissed.exchange(0, std::memory_order_acq_rel);
   }
   while (count < capacity) {
     const CcldLogEvent* event = state->logQueue->peek();
@@ -984,6 +1004,7 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
   }
 }
 
+#include "ccld_exchange.inc"
 #include "ccld_pp_endpoint.inc"
 
 static void ccldPoll(CcldState* state, int& currentDevice, uint64_t now, bool finishing) {
@@ -1545,7 +1566,9 @@ void ccldInit(struct ncclComm* comm) {
       !ncclGetEnv("NCCL_CCLD_FRAME_BLOCKS") && !ncclGetEnv("NCCL_CCLD_MAX_FRAMES") &&
       !ncclGetEnv("NCCL_CCLD_PROCESS_BUDGET_BYTES");
   const size_t q=ccldEnvNumber("NCCL_CCLD_QUEUE_SLOTS",automatic ? 512 : 128,128,4096);
-  const bool withPp=ccldEnvNumber("NCCL_CCLD_P2P_ENABLE",0,0,1)!=0;
+  const bool recordPp=ccldEnvNumber("NCCL_CCLD_P2P_ENABLE",0,0,1)!=0;
+  const bool exchange=ccldEnvNumber("NCCL_CCLD_ALLTOALL_ENABLE",0,0,1)!=0;
+  const bool withPp=recordPp || exchange;
   const uint64_t baseBytes=sizeof(CcldState)+CcldPendingTable<>::storageBytes(pending)+
       sizeof(CcldQueue<CcldLogEvent>)+CcldQueue<CcldLogEvent>::storageBytes(q)+
       sizeof(CcldQueue<CcldQueuedEntry>)+CcldQueue<CcldQueuedEntry>::storageBytes(q)+
@@ -1564,6 +1587,8 @@ void ccldInit(struct ncclComm* comm) {
     return;
   }
   state->mode = mode;
+  state->exchangeEnabled = exchange;
+  state->ppEnabled = recordPp;
   state->countMode = static_cast<uint8_t>(ccldEnvNumber(
       "NCCL_CCLD_COUNT_MODE", CcldCountBuffered, CcldCountLegacy, CcldCountSilent));
   state->commHash = comm->commHash;
@@ -1811,6 +1836,9 @@ void ccldFree(struct ncclComm* comm) {
 }
 
 
+#define CCLD_EXCHANGE_ENDPOINT(t) (reinterpret_cast<CcldPpTask*>(t)->endpoint)
+#include "ccld_exchange_submit.inc"
+#undef CCLD_EXCHANGE_ENDPOINT
 #include "ccld_pp_submit.inc"
 
 // Optional passive observer, provided only by the explicitly preloaded training sidecar.

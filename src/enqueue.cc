@@ -9,6 +9,7 @@
 #include "enqueue.h"
 #include "ccld.h"
 #include "ccld_pp_endpoint.h"
+#include "ccld_alltoall.h"
 #include "argcheck.h"
 #include "coll_net.h"
 #include "graph/topo.h"
@@ -1413,6 +1414,7 @@ void ccldCommitKernelEndEvent(struct ncclComm*, struct ncclKernelPlan*, hipEvent
 hipError_t ccldWaitPreviousKernelEnd(struct ncclComm*, hipStream_t);
 
 ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
+  if (comm->ccldState && comm->planner.nTasksP2p) ccldInspectMesh(comm);
   ncclResult_t result = ncclSuccess;
   struct ncclKernelPlanner* planner = &comm->planner;
   bool persistent = ncclCudaGraphValid(planner->capturingGraph);

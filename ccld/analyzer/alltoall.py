@@ -1,0 +1,340 @@
+"""Reconcile native exchange declarations, independent of Dense operation order."""
+from collections import OrderedDict
+from array import array
+from bisect import insort
+from itertools import groupby
+
+UNKNOWN = (1 << 64) - 1
+
+
+def _row(e):
+    n, r, off = e['world_size'], e['rank'], e['peer_base']
+    if (type(n) is not int or type(r) is not int or type(off) is not int or
+            not 0 <= r < n or not 0 <= off < n or not 0 < e['op_count'] < 1 << 63
+            or e['op'] not in ('AllToAll', 'AllToAllv', 'GroupedP2P')
+            or not 0 < e['start_mono_ns'] <= e['mono_ns']):
+        raise ValueError('invalid exchange identity')
+    if e['phase'] == 'declared':
+        if off % 112 or len(e['pairs']) != min(112, n-off):
+            raise ValueError('invalid exchange block')
+        row = array('Q')
+        for pair in e['pairs']:
+            if len(pair) != 2:
+                raise ValueError('missing exchange direction')
+            for x in pair:
+                if x is not None and not (type(x) is int and 0 <= x < UNKNOWN):
+                    raise ValueError('invalid declared byte count')
+                row.append(UNKNOWN if x is None else x)
+        return row
+    mask = e['mask']
+    if (e['phase'] not in ('plan_seen', 'unobserved') or off % 32 or
+            e['op'] == 'GroupedP2P' or type(mask) is not int or not 0 < mask <
+            1 << (2*min(32, n-off)) or 0 <= r-off < 32 and mask & (3 << (2*(r-off)))):
+        raise ValueError('invalid plan evidence')
+
+
+class _Operation:
+    def __init__(self, n, op):
+        self.n, self.op = n, op
+        self.starts, self.rows, self.seen = {}, {}, {}
+        self.gaps, self.conflict, self.reported = False, False, False
+        self.cells = 0
+        self.matched = self.unknown = self.mismatches = 0
+        self.examples = []
+        self.involved = set()
+        self.cover = None
+        self.directions = 0
+
+    def _compare(self, src, dst, send, recv):
+        if UNKNOWN in (send, recv):
+            self.unknown += 1
+        elif send != recv:
+            self.mismatches += 1
+            # Both sets refer to all conflicts, independent of display sampling.
+            self.involved.update((src, dst))
+            if self.cover is None:
+                self.cover = {src, dst}
+            elif self.cover:
+                self.cover.intersection_update((src, dst))
+            item = (src, dst, send, recv)
+            if len(self.examples) < 16 or item < self.examples[-1]:
+                insort(self.examples, item)
+                if len(self.examples) > 16:
+                    self.examples.pop()
+        else:
+            self.matched += 1
+
+    def add(self, e, row):
+        r, base, stamp = e['rank'], e['peer_base'], e['start_mono_ns']
+        if (self.n != e['world_size'] or self.op != e['op']
+                or self.starts.setdefault(r, stamp) != stamp):
+            self.conflict = True
+            return
+        key = r, base
+        if row is None:
+            if e['phase'] == 'unobserved':
+                self.gaps = True
+                return
+            prior = self.seen.get(key, 0)
+            self.directions += bin(e['mask'] & ~prior).count('1')
+            if not prior:
+                self.cells += 1
+            self.seen[key] = prior | e['mask']
+            return
+        if key in self.rows:
+            self.conflict |= self.rows[key] != row
+            return
+        self.rows[key] = row
+        self.cells += len(row)//2
+        if self.op == 'GroupedP2P':
+            return
+        # A pair is checked exactly once, as the second matching fragment
+        # arrives. Row totals alone cannot detect compensating permutations.
+        owner, idx = divmod(r, 112)
+        for j in range(len(row)//2):
+            peer = base+j
+            other = self.rows.get((peer, owner*112))
+            if other is None:
+                continue
+            self._compare(r, peer, row[2*j], other[2*idx+1])
+            if peer != r:
+                self._compare(peer, r, other[2*idx], row[2*j+1])
+
+    def complete_rows(self):
+        rows = 1 if self.op == 'GroupedP2P' else self.n
+        return len(self.rows) == rows*((self.n+111)//112)
+
+    def finished(self):
+        if self.conflict:
+            return True
+        if not self.complete_rows():
+            return False
+        if self.op == 'GroupedP2P':
+            return True
+        return (self.gaps or self.directions == 2*self.n*(self.n-1)
+                or (self.op == 'AllToAll' and all(not any(row) for row in self.rows.values())))
+
+
+class ExchangeBook:
+    """One per analysis run. Evidence loss cannot create a mismatch or a root."""
+    def __init__(self, emit, *, include_normal=False, max_ops=4096, max_cells=2**20, on_complete=None):
+        self.emit, self.include_normal = emit, include_normal
+        self.on_complete = on_complete
+        self.max_ops, self.max_cells = max_ops, max_cells
+        self.pending, self.recent = OrderedDict(), OrderedDict()
+        self.maps, self.ends, self.world, self.invalid = {}, {}, {}, set()
+        self.cells = 0
+        self.global_world = {}
+
+    def _result(self, key, x, why):
+        comm, seq, local = key
+        complete = x.complete_rows()
+        verified = not x.conflict and comm not in self.invalid
+        n = x.n
+        if not verified:
+            status = 'conflicting_identity'
+        elif local is not None:
+            status = 'candidate' if complete else 'incomplete'
+        elif not complete:
+            status = 'incomplete'
+        elif x.mismatches:
+            status = 'byte_mismatch'
+        elif x.unknown:
+            status = 'unknown_bytes'
+        else:
+            status = 'consistent'
+        no_work = (complete and x.op == 'AllToAll' and
+                   all(not any(row) for row in x.rows.values()))
+        target = 0 if no_work else 2*n*(n-1)
+        scope = ('unavailable' if local is not None or not verified else
+                 'incomplete' if x.gaps or x.directions != target else
+                 'no_remote_work' if not target else 'remote_plans_observed')
+        if (self.on_complete is not None and status == 'consistent'
+                and scope == 'remote_plans_observed'):
+            self.on_complete(x.op, n)
+        if (status in ('candidate','consistent') and not self.include_normal
+                and scope != 'incomplete'):
+            return
+        mismatch = status == 'byte_mismatch'
+        row = dict(category='exchange', comm_hash=comm, op_count=seq, op=x.op,
+                   kind='H2' if mismatch else 'undetermined', roots=[],
+                   evidence_scope='native_declaration' if local is None else 'local_mesh',
+                   exchange_status=status, plan_coverage=scope,
+                   observed_directions=x.directions, expected_directions=target if local is None else None,
+                   checked_edges=x.matched+x.mismatches, unknown_edges=x.unknown,
+                   mismatch_count=x.mismatches if verified else None, reason=why)
+        if local is not None:
+            row.update(rank=local, unknown_directions=sum(v == UNKNOWN for a in x.rows.values() for v in a))
+        if mismatch:
+            mapping = self.maps.get(comm, {})
+            unique = len(set(mapping.values())) == len(mapping)
+            valid = unique and len(mapping) == n
+            row.update(rank_scope='communicator',
+                       rank_mapping_status='verified' if valid else 'unresolved' if unique else 'conflict',
+                       global_roots=[] if valid else None,
+                       mismatch_edges_omitted=x.mismatches-len(x.examples))
+            row['mismatch_edges'] = [dict(src=i, dst=j, send_bytes=a, recv_bytes=b,
+                                           global_src=mapping[i] if valid else None,
+                                           global_dst=mapping[j] if valid else None)
+                                     for i,j,a,b in x.examples]
+            row['candidate_ranks'] = sorted(x.involved)
+            row['global_candidate_ranks'] = ([mapping[r] for r in row['candidate_ranks']]
+                                              if valid else None)
+            # A vertex covering all contradictions is a conditional explanation.
+            # Incomplete evidence cannot justify this reduction.
+            if not x.unknown:
+                row['single_rank_cover'] = sorted(x.cover)
+                row['global_single_rank_cover'] = ([mapping[r] for r in row['single_rank_cover']]
+                                                    if valid else None)
+            row['reason'] = 'sender and receiver declared different byte counts'
+        self.emit(row)
+
+    def _finish(self, key, why):
+        x = self.pending.pop(key)
+        self.cells -= x.cells
+        if not x.reported:
+            self._result(key, x, why)
+        self.recent[key] = None
+        if len(self.recent) > self.max_ops:
+            self.recent.popitem(last=False)
+
+    def add(self, e):
+        event = e['event']
+        if event not in ('comm_init','comm_end','exchange','rank_stream_lost'):
+            return
+        comm, r, n = e['comm_hash'], e['rank'], e['world_size']
+        if self.world.setdefault(comm,n) != n:
+            self.invalid.add(comm)
+        if event == 'comm_init':
+            g = e.get('global_rank')
+            if type(r) is not int or not 0 <= r < n:
+                self.invalid.add(comm)
+                return
+            if g is not None:
+                mp = self.maps.setdefault(comm, {})
+                gw = e.get('global_world_size')
+                if (type(g) is not int or type(gw) is not int or not 0 <= g < gw or n > gw
+                        or self.global_world.setdefault(comm,gw) != gw or mp.setdefault(r,g) != g):
+                    self.invalid.add(comm)
+        elif event in ('comm_end','rank_stream_lost'):
+            closed = self.ends.setdefault(comm, set())
+            closed.add(r)
+            if len(closed) == n:
+                self.close(comm)
+        else:
+            if e['phase'] == 'source_loss':
+                self.emit(dict(comm_hash=comm, category='exchange', rank=r, kind='undetermined',
+                               roots=[], exchange_status='incomplete', plan_coverage='incomplete',
+                               missing_records=e['missing_records'], reason='exchange telemetry overflow'))
+                return
+            row = _row(e)
+            key = comm, e['op_count'], r if e['op']=='GroupedP2P' else None
+            if key in self.recent:
+                return
+            x = self.pending.get(key)
+            if x is None:
+                x = self.pending[key] = _Operation(n,e['op'])
+            before = x.cells
+            x.add(e, row)
+            self.cells += x.cells-before
+            if x.finished():
+                self._finish(key,'exchange evidence reconciled')
+            elif x.complete_rows() and x.mismatches and not x.reported:
+                # The very mismatch can block completion. Do not wait for it.
+                self._result(key,x,'declarations available before completion')
+                x.reported = True
+            while self.cells > self.max_cells or len(self.pending) > self.max_ops:
+                self._finish(next(iter(self.pending)), 'exchange evidence capacity exceeded')
+
+    def close(self, comm=None):
+        for key in list(self.pending):
+            if comm is None or key[0] == comm:
+                self._finish(key, 'end of available evidence')
+        for c in list(self.world) if comm is None else [comm]:
+            self.maps.pop(c,None)
+            self.ends.pop(c,None)
+            self.world.pop(c,None)
+            self.global_world.pop(c,None)
+            self.invalid.discard(c)
+        for key in list(self.recent):
+            if comm is None or key[0] == comm:
+                del self.recent[key]
+
+
+
+def _replay_key(e):
+    # The native serial, grouped-local serial and loss counter never alias.
+    if e['event'] == 'comm_init':
+        return (e['comm_hash'], 0, 0, -1)
+    if e.get('phase') == 'source_loss':
+        return (e['comm_hash'], 1, e['op_count'], e['rank'])
+    local = e['rank'] if e['op'] == 'GroupedP2P' else -1
+    return (e['comm_hash'], 2, e['op_count'], local)
+
+
+def _reconcile_ordered(events, emit, include_normal):
+    """Examine all fragments of a sealed operation before deciding.
+
+    A file per rank naturally separates the first and last member by a
+    whole training run. Only live ingestion should use arrival-order eviction.
+    """
+    book = ExchangeBook(emit, include_normal=include_normal)
+    for comm, records in groupby(events, key=lambda e: e['comm_hash']):
+        for (_, kind, seq, local), batch in groupby(records, key=_replay_key):
+            if kind != 2:
+                for e in batch:
+                    book.add(e)
+                continue
+            operation = None
+            for e in batch:
+                row = _row(e)
+                if operation is None:
+                    operation = _Operation(e['world_size'], e['op'])
+                if book.world.setdefault(comm, e['world_size']) != e['world_size']:
+                    book.invalid.add(comm)
+                operation.add(e, row)
+            key = comm, seq, None if local < 0 else local
+            reason = ('exchange evidence reconciled' if operation.finished()
+                      else 'end of available evidence')
+            book._result(key, operation, reason)
+        book.close(comm)
+
+
+def replay(records, emit, *, include_normal=False):
+    """Use the caller's in-memory archive without copying any payloads."""
+    selected = (e for e in records if e['event'] in ('comm_init', 'exchange'))
+    _reconcile_ordered(sorted(selected, key=_replay_key), emit, include_normal)
+
+
+def _archive_order(events):
+    """External sort for the streaming audit CLI. Never modify the trace."""
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    # SQLite's private temporary database is removed on close. Sort only
+    # registrations and exchanges, not the much larger Dense stream.
+    with closing(sqlite3.connect('')) as db:
+        db.execute('CREATE TABLE audit(c TEXT, k INTEGER, seq INTEGER, r INTEGER, data TEXT)')
+        db.executemany('INSERT INTO audit VALUES (?,?,?,?,?)',
+                       ((*_replay_key(e), json.dumps(e, separators=(',', ':')))
+                        for e in events if e['event'] in ('comm_init', 'exchange')))
+        for (data,) in db.execute('SELECT data FROM audit ORDER BY c, k, seq, r'):
+            yield json.loads(data)
+
+
+def main():
+    import argparse
+    import json
+    from pathlib import Path
+    from ..tools.trace_storage import events, sources
+
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('path',type=Path)
+    args=parser.parse_args()
+    ordered = _archive_order(events(sources(args.path)))
+    _reconcile_ordered(ordered, lambda row: print(json.dumps(row), flush=True), True)
+
+
+if __name__ == '__main__':
+    main()

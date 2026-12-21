@@ -1,5 +1,7 @@
 # CCL-D 在线诊断与滚动离线分析
 
+> [RCCL AlltoAll 和 AlltoAllv 对账](../../ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
+
 [训练结束后并行回放](DEPLOYMENT.md#封存后并行回放)可在独立目录重新分析所有仍保留的记录。使用 `python3 "$CCLD_HOME/tools/ccld-deploy/follow.py" "$CCLD_RUN" --replay-to "$out"`，要求作业已正常封存，`$out` 为作业目录以外的新路径。不会更新原作业的读取进度。
 
 适用于 Linux 上的 RCCL 训练。使用个人仓库 `rccl` 分支中的 `tools/ccld-deploy` 和同版分析器。分析器和脚本请用本次交付的同一版本，需要带 sqlite3 的 Python 3.10 或更新版本。包内提供启动脚本、部署说明和 CPU 测试，配套源码与 librccl 另备。构建与环境配置见 [部署手册](DEPLOYMENT.md) 第 2 节。
