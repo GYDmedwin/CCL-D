@@ -324,7 +324,7 @@ async def receive_rank(reader, writer, buffer):
                 raw = data[offset:offset + RECORD_BYTES]
                 magic, version, kind, comm, op_count, rank, world = RECORD_HEADER.unpack_from(raw)
                 rank_identity = (comm, rank, world)
-                if (magic != 0x444c4343 or not (1 <= kind <= 8 or kind == TREE_WAIT) or
+                if (magic != 0x444c4343 or not (1 <= kind <= 8 or kind in (TREE_WAIT, 15)) or
                         (version != 1 and not (version == FRAGMENT_VERSION and kind in FRAGMENT_KINDS)) or
                         rank >= world):
                     raise ValueError('invalid rank telemetry stream')
@@ -337,7 +337,7 @@ async def receive_rank(reader, writer, buffer):
                         buffer.bind_rank(process, rank_identity)
                 elif rank_identity not in ranks:
                     raise ValueError('event belongs to an unregistered rank')
-                if not (kind in (2, 4, 6) and op_count >> 63 and raw[99] & 0x20):
+                if kind != 15 and not (kind in (2, 4, 6) and op_count >> 63 and raw[99] & 0x20):
                     ranks[rank_identity] = max(ranks[rank_identity], op_count)
                 if kind == 6:
                     from .decode_ccld_binary import decode_record

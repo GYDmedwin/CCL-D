@@ -150,6 +150,7 @@ class ParallelAnalysis(LiveAnalysis):
         await asyncio.gather(*(loop.run_in_executor(pool, _finish_decoder) for pool in self.pools.values()))
 
     async def close(self):
+        self.exchanges.close()
         if self.inflight is not None:
             tasks, _ = self.inflight
             await asyncio.gather(*tasks, return_exceptions=True)

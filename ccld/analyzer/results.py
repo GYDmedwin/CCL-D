@@ -8,7 +8,7 @@ from collections import Counter
 from pathlib import Path
 
 RANK_LISTS = ('roots', 'compute_roots', 'communication_roots', 'compute_candidates',
-              'communication_candidates', 'candidate_ranks', 'missing_ranks', 'unknown_ranks', 'late_entry_ranks', 'confirmed_input_ranks', 'admission_unobserved_ranks', 'local_entry_outliers',
+              'communication_candidates', 'candidate_ranks', 'single_rank_cover', 'missing_ranks', 'unknown_ranks', 'late_entry_ranks', 'confirmed_input_ranks', 'admission_unobserved_ranks', 'local_entry_outliers',
               'data_wait_observers', 'progress_tie')
 HEAD = ('kind', 'global_roots', 'roots', 'comm_hash', 'op_count', 'category',
         'rank_mapping_status', 'rank_scope', 'group', 'candidate_kind', 'rank', 'global_rank')
@@ -95,6 +95,11 @@ class RankMaps:
                     status, mapping = 'conflict', None
                     break
         row = dict(item, rank_scope='communicator', rank_mapping_status=status)
+        if row.get('mismatch_edges'):
+            row['mismatch_edges'] = [dict(edge,
+                    global_src=mapping[edge['src']] if mapping else None,
+                    global_dst=mapping[edge['dst']] if mapping else None)
+                    for edge in row['mismatch_edges']]
         for key, ranks in fields.items():
             value = [mapping[r] for r in ranks] if mapping else None
             row['global_' + key] = value[0] if key == 'rank' and value else value
@@ -106,6 +111,11 @@ def compact(row):
     op = (row.get('operation_profile') or {}).get('op')
     if op:
         header['op'] = op
+    if row.get('category') == 'exchange':
+        for k in ('exchange_status', 'op', 'plan_coverage', 'mismatch_edges', 'mismatch_count',
+                  'mismatch_edges_omitted', 'single_rank_cover', 'global_single_rank_cover', 'missing_records'):
+            if k in row:
+                header[k] = row[k]
     for k in ('reason', 'baseline_warning', 'entry_check', 'evidence_scope', 'method', 'provisional', 'confirmation_basis', 'input_origin', 'input_boundary', 'service_status',
               'verified_condition', 'confirmed_kind', 'confirmed_at_op', 'corroborates_op', 'confirmed_prior_ops',
               'entry_scope', 'service_scope', 'service_confirmed', 'admission_status',
@@ -145,14 +155,17 @@ def format_rows(rows, maps, args):
         row = maps.enrich(original)
         if args.group_summary:
             profile = row.get('operation_profile')
+            exchange_op = row.get('op') if row.get('category') == 'exchange' else None
             key = (row.get('comm_hash'), row.get('category'), row.get('kind'), row.get('group'),
                    json.dumps(profile, sort_keys=True), row.get('rank_mapping_status'),
-                   bool(row.get('provisional')))
+                   bool(row.get('provisional')), exchange_op)
             header, counts = groups.setdefault(key, (
                 {k: row[k] for k in HEAD if k in row and k not in
                  ('global_roots', 'roots', 'op_count', 'rank', 'global_rank', 'candidate_kind')}, Counter()))
             if row.get('provisional'):
                 header['provisional'] = True
+            if exchange_op:
+                header['op'] = exchange_op
             if profile:
                 header['operation_profile'] = profile
             counts[tuple(row.get('roots', ())), tuple(row.get('global_roots') or ())] += 1
@@ -162,7 +175,7 @@ def format_rows(rows, maps, args):
                               'rank_mapping_status', 'candidate_kind', 'category', 'provisional',
                               'confirmed_at_op', 'confirmed_kind', 'verified_condition')}
             detail = {k: v for k, v in row.items() if k not in first}
-            if 'op' in first:
+            if 'op' in first and row.get('operation_profile'):
                 detail['operation_profile'] = {k: v for k, v in row['operation_profile'].items() if k != 'op'}
             for k in ('compute_roots', 'communication_roots', 'missing_ranks'):
                 if not row.get(k) or row[k] == row.get('roots'):

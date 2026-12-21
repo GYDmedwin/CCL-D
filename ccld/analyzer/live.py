@@ -17,6 +17,7 @@ from .ccld_analyze import (acknowledged_exclusion, add_decision_arguments, add_l
                            completion_checkpoint, decision_config, exclusion_report, matches_fence_entry, result_common,
                            SlowWindows, UNOBSERVED_COLLECTIVE)
 from .clock_bounds import LiveClockBounds
+from .alltoall import ExchangeBook
 from .tree_hang import tie_direction, common_prefix
 from .hang_evidence import interrupted_after_prefix, exit_witnesses, with_exit_witnesses, ProgressHistory
 from .results import RankMaps
@@ -609,6 +610,7 @@ class LiveAnalysis:
                          if pipeline_layout is not None else None)
         self.cfg, self.emit = cfg, self.pipeline.annotate if self.pipeline is not None else emit
         self.comms = {}
+        self.exchanges = ExchangeBook(emit, on_complete=self._exchange_complete)
         self.cross_domain = CrossDomainWaits()
         self.history = WaitHistory()
         self.cut_time = None
@@ -618,9 +620,20 @@ class LiveAnalysis:
         self.first_complete_ns = None
         self.gaps = 0
 
+    def _exchange_complete(self, op, members):
+        # Match the rank-level units of completed_operations. Declarations
+        # alone, partial masks and duplicate bits never count as completion.
+        self.completed[op] += members
+        if self.first_complete_ns is None:
+            self.first_complete_ns = time.monotonic_ns()
+
     def add(self, event):
         kind = event['event']
         self.events[kind] += 1
+        if kind in ('exchange','comm_init','comm_end','rank_stream_lost'):
+            self.exchanges.add(event)
+            if kind == 'exchange':
+                return
         if self.pipeline is not None:
             self.pipeline.add(event)
         if event.get('native_p2p'):
@@ -722,7 +735,7 @@ class LiveAnalysis:
             endpoint.decoder.finish()
 
     async def close(self):
-        pass
+        self.exchanges.close()
 
 
 @dataclass
