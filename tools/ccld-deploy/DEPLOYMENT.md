@@ -1,9 +1,11 @@
 # CCL-D 在线与离线部署手册
-RCCL 2.27.7 · DTK 26.10 · `rccl-dtk2610` · 2026-12-20
+RCCL 2.27.7 · DTK 26.10 · `rccl-dtk2610` · 2026-12-21
 
 [配套 PDF](CCL-D-RCCL-Deployment.pdf) · [在线输入证据接入](NATIVE_INPUT.md) · [验证范围](VALIDATION.md)
 
 > 原有命令可继续使用。需要判断提交前晚到与设备排队时，请先按[在线输入证据接入](NATIVE_INPUT.md)构建，再按本文第 4 节配置节点。附录中使用独立构建目录，请保留对应的 `CCLD_LIB` 路径。
+
+使用 MoE 专家交换时，请同时阅读[AlltoAll 和 AlltoAllv 的配置与核对方法](../../ccld/ALLTOALL.md)。
 
 ## 01  谁在采集，谁在拉取？
 
@@ -857,3 +859,18 @@ python3 "$CCLD_HOME/tools/ccld-deploy/deploy.py" replay -- \
 同一次 Ring AllReduce 中，晚到和设备队列可以同时存在。分析器只在同次操作、相同供给者、直接下游确实等待并且其他成员就绪时间有界时，才从通信服务阶段扣除已证明的队列等待。不会把同一段等待再次从入场时差扣除。`method=ring_input_phases` 说明主机侧证据，`method=consumer_stream_interval` 记录流状态。忙轮询也会消耗 CPU 时间，单条记录无法识别具体算子。
 
 单机 Tree 要在训练开始前设置 `export NCCL_CCLD_TREE_WAIT_ENABLE=1`。只在剔除晚到路径后有独立方向等待和进展证据的分支上判断附加通信故障。证据冲突时保留输入和通信候选。不要为了抓取证据强制指定算法。详见[接入说明与回退](NATIVE_INPUT.md)。
+
+## AlltoAll 和 AlltoAllv
+
+需要核对 MoE 专家交换的收发长度时，先更新所有节点的库、配套采集器和分析主机的代码。所有训练进程在首次创建通信域前统一设置以下两个开关。第二项默认关闭。
+
+```bash
+export NCCL_CCLD_ENABLE=1
+export NCCL_CCLD_ALLTOALL_ENABLE=1
+```
+
+- **在线**　沿用第 4 节的启动命令和全记录传输。查看 `analysis.jsonl` 末行的 `completed_operations`。在 64 个成员的通信域内完成一次原生 AlltoAllv，`AllToAllv` 应增加 64。`events.exchange` 按记录片计数，不能当作调用次数。
+- **滚动离线**　沿用第 5 节的预加载或启动器。封存后执行 `python3 "$KIT/deploy.py" replay`。在 `retention.json` 的对应通信域中核对 `exchange_operations` 和 `exchange_coverage_ok`。操作数只统计保留窗口内出现的原生交换。缺少计划或声明时需检查证据缺口。
+- **解读冲突**　默认不打印健康交换。发现 H2 时查看 `mismatch_count` 和 `mismatch_edges` 中的双方声明。样例最多显示 16 条，`candidate_ranks` 涵盖所有冲突端点。有可靠的全局编号时，优先查看 `global_candidate_ranks`。单个公共端点也只代表可疑成员。
+
+该功能核对原生 RCCL 交换的收发字节，并检查执行计划覆盖。自定义通信核可能绕开这两个接口。完整的审计命令、全局编号和覆盖边界见[交换通信部署说明](../../ccld/ALLTOALL.md)。

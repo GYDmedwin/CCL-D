@@ -92,6 +92,7 @@ def _owner(pipe, cfg, nodes, floors, anchors, bindings=(), lanes=(), send=None):
             if finish:
                 for decoder in decoders:
                     decoder.finish()
+                engine.exchanges.close()
                 for state in engine.comms.values():
                     state.mark_gap(state.next_op, "unclosed or partially registered communicator")
             pressure = reader_pressure(engine, nodes, exhausted)

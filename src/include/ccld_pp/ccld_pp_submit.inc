@@ -11,7 +11,14 @@ void ccldPpEnter(ncclComm* comm, const ncclInfo* info, CcldPpEndpoint* endpoint)
   auto& pp = *state->pp;
   const int peer = info->root;
   const bool send = info->coll == ncclFuncSend;
-  if (peer < 0 || peer >= comm->nRanks || peer == comm->rank ||
+  if (state->exchangeEnabled && currentParentP2p() != P2pInvalid) {
+    endpoint->peer = -2;  // filter Gather/Scatter and self from mesh inference
+    if (!ncclCudaGraphValid(comm->planner.capturingGraph) &&
+        (currentParentP2p() == P2pAllToAll || currentParentP2p() == P2pAllToAllv))
+      ccldExchangeChild(comm, peer, send, *endpoint);
+    return;
+  }
+  if (!state->ppEnabled || peer < 0 || peer >= comm->nRanks || peer == comm->rank ||
       currentParentP2p() != P2pInvalid || ncclCudaGraphValid(comm->planner.capturingGraph)) return;
   {
     std::lock_guard<std::mutex> lock(pp.mutex);
@@ -44,6 +51,7 @@ void ccldPpToPlan(ncclComm* comm, ncclKernelPlan* plan, const CcldPpEndpoint& en
     return;
   }
   auto& batch = pp.batches[plan->ccldReserved - 1];
+  if (ccldMergeExchange(batch.endpoints.data(), batch.count, endpoint)) return;
   if (batch.count == batch.endpoints.size()) {
     ccldPpDrop(state, endpoint, "p2p_endpoint_capacity");
     return;
@@ -69,8 +77,9 @@ void ccldPpCommit(ncclComm* comm, ncclKernelPlan* plan, hipStream_t stream) {
     }
     if (ccldPassivePpLaunched) {
       for (unsigned i = 0; i < batch.count; ++i)
-        ccldPassivePpLaunched(state->commHash, batch.endpoints[i].sequence,
-                             state->rank, state->device, batch.event);
+        if (batch.endpoints[i].peer >= 0)
+          ccldPassivePpLaunched(state->commHash, batch.endpoints[i].sequence,
+                                state->rank, state->device, batch.event);
     }
     if (batch.fused) ++pp.reused;
     else ++pp.recorded;

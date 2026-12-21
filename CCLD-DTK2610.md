@@ -1,5 +1,7 @@
 # CCL-D 与海光 RCCL 2.27.7
 
+> [RCCL AlltoAll 和 AlltoAllv 对账](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
+
 ## 基座与使用范围
 
 本目录基于海光 [rccl-dtk 的 dtk-26.10 源码](https://github.com/HYGON-AI/rccl-dtk/tree/26e138bea1664b9bdae80e3d5b87a857ff675ea0)，在 DTK 26.10、Python 3.12 的 Megatron Core 0.19.2 训练容器内完成验证。CCL-D 采集与启动脚本最初移植自 `rccl` 的 `d75b461`。当前分支包含滚动读取、Tree 分支证据和同一次 Ring 操作的主机与设备联合裁决。请从本分支运行分析器和部署工具。实际验证范围见[验证记录](tools/ccld-deploy/VALIDATION.md)。

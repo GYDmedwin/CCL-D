@@ -49,7 +49,7 @@ WAIT_BEGIN_V1 = 0x57425431
 RANK_STREAM_LOST = 11
 RECORD_BYTES = 2088
 assert ctypes.sizeof(Channel) == 56 and ctypes.sizeof(Event) == RECORD_BYTES
-KINDS = {1: 'comm_init', 2: 'entered', 3: 'snapshot', 4: 'complete', 5: 'heartbeat',
+KINDS = {15: 'exchange', 1: 'comm_init', 2: 'entered', 3: 'snapshot', 4: 'complete', 5: 'heartbeat',
          6: 'dropped', 7: 'coverage_gap', 8: 'comm_end', 9: 'wait_observation', RANK_STREAM_LOST: 'rank_stream_lost'}
 CHANNEL_FIELDS = struct.Struct('<ii6Q')
 CHANNEL_PARENTS = struct.Struct('<ii48x')
@@ -169,6 +169,42 @@ def parse_event(raw):
     return Event.from_buffer_copy(raw)
 
 
+def decode_exchange(e, raw, result):
+    """A2A1 is orthogonal to the Dense sequence and PP ordinal namespaces."""
+    n, base, size = e.nranks, e.frameBytes, e.frameChannels
+    if e.mode == 4:
+        if (e.reserved != 0x31413241 or e.frameGroups != 4 or not e.count
+                or not 0 < e.seq < 1 << 63 or e.startNs != e.nowNs or e.nChannels):
+            raise ValueError('invalid exchange loss notification')
+        result.update(phase='source_loss', missing_records=e.count)
+        return result
+    if (e.reserved != 0x31413241 or e.mode not in (1, 2, 3)
+            or not 0 < e.seq < 1 << 63 or not 0 < e.startNs <= e.nowNs
+            or base >= n or e.nChannels or e.version != 1):
+        raise ValueError('invalid exchange header')
+    result.update(op=('AllToAll', 'AllToAllv', 'GroupedP2P')[e.mode-1],
+                  start_mono_ns=e.startNs, peer_base=base)
+    if e.frameGroups == 1:
+        if (base % 112 or size != min(112, n-base) or e.bytes
+                or e.nowNs != e.startNs):
+            raise ValueError('invalid exchange row fragment')
+        stop = Event.channels.offset + size * 16
+        result.update(phase='declared', pairs=[
+            [None if x == (1 << 64)-1 else x for x in pair]
+            for pair in struct.iter_unpack('<QQ', raw[Event.channels.offset:stop])])
+    else:
+        if (e.mode == 3 or e.frameGroups not in (2, 3) or base % 32 or size
+                or not e.bytes or e.bytes >> (2 * min(32, n-base))
+                or (0 <= e.rank-base < 32 and e.bytes & (3 << (2*(e.rank-base))))):
+            raise ValueError('invalid exchange plan mask')
+        result.update(phase='plan_seen' if e.frameGroups == 2 else 'unobserved',
+                      mask=e.bytes)
+        if e.frameGroups == 3:
+            result['reason'] = text(e.reason)
+    return result
+
+
+
 def decode_event(e, raw, allow_fragment=False):
     if (e.magic != 0x444c4343 or e.type not in KINDS or
             (e.version != 1 and not (allow_fragment and e.version == FRAGMENT_VERSION and e.type in (3, 4))) or
@@ -176,6 +212,8 @@ def decode_event(e, raw, allow_fragment=False):
         raise ValueError('invalid CCL-D binary header')
     result = {'event': KINDS[e.type], 'comm_hash': f'{e.hash:016x}', 'rank': e.rank,
               'world_size': e.nranks, 'mono_ns': e.nowNs, 'op_count': e.seq}
+    if e.type == 15:
+        return decode_exchange(e, raw, result)
     if e.mode & (1 << 29):
         op = text(e.op)
         ordinal = (e.frameGroups << 32) | e.frameChannels

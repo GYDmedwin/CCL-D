@@ -9,6 +9,7 @@
 #include "enqueue.h"
 #include "ccld.h"
 #include "ccld_pp_endpoint.h"
+#include "ccld_alltoall.h"
 
 hipEvent_t ccldGetKernelEndEvent(struct ncclComm*, struct ncclKernelPlan*);
 void ccldCommitKernelEndEvent(struct ncclComm*, struct ncclKernelPlan*, hipEvent_t);
@@ -1697,6 +1698,7 @@ static ncclResult_t getImplicitOrder(enum ncclImplicitOrder *mode, bool capturin
 }
 
 ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
+  if (comm->ccldState && comm->planner.nTasksP2p) ccldInspectMesh(comm);
   ncclResult_t result = ncclSuccess;
   struct ncclKernelPlanner* planner = &comm->planner;
   bool persistent = ncclCudaGraphValid(planner->capturingGraph);
@@ -2906,6 +2908,7 @@ static void getSuperNodeP2pPerPeerChannels(struct ncclComm* comm, ncclP2pInfo_t 
 // single rank communicators, collectives are issued as `ncclMemcpyAsync`s and
 // thus don't need a task.
 static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
+  CcldPpEndpoint* endpoint = nullptr;
   struct ncclKernelPlanner *planner = &comm->planner;
 
   if (info->coll == ncclFuncSend || info->coll == ncclFuncRecv) {
@@ -2917,7 +2920,7 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
     ncclGroupCommJoin(info->comm, ncclGroupTaskTypeCollective);
     struct ncclTaskP2p* p2p = ncclMemoryPoolAlloc<struct ncclTaskP2p>(&comm->memPool_ncclTaskP2p, &comm->memPermanent);
     p2p->ccldEndpoint = {};
-    if (comm->ccldState && ccldPpEnabled(comm)) ccldPpEnter(comm, info, &p2p->ccldEndpoint);
+    if (comm->ccldState && ccldPpEnabled(comm)) endpoint = &p2p->ccldEndpoint;
     p2p->func = info->coll;
     p2p->buff = (void*)info->recvbuff;
     p2p->count = info->count;
@@ -3128,6 +3131,9 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
       l = l->next;
     }
   }
+  // The first task in a fresh group sees a zeroed planner. Capture state
+  // becomes valid only after registration of the stream above.
+  if (endpoint) ccldPpEnter(comm, info, endpoint);
   return ncclSuccess;
 }
 
