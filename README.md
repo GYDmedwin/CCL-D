@@ -1,5 +1,7 @@
 # CCL-D for RCCL 2.27.7 · DTK 26.10
 
+> [完成事件、通信域标注和中断恢复](tools/ccld-deploy/DEPLOYMENT.md#完成事件通信域标注和中断恢复)。升级并重新编译后，兼容的事件路径默认请求融合。分析器支持按本次作业的并行布局标注通信域。未正常封存时请保留整个采集目录。
+
 > [RCCL AlltoAll 和 AlltoAllv 逐对端进度与故障诊断](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
 
 > 本目录为 CCL-D 的 DTK 26.10 原生移植候选。请先阅读 [CCL-D 构建与接入](CCLD-DTK2610.md) 及[实测范围](tools/ccld-deploy/VALIDATION.md)。下方保留海光原始说明。

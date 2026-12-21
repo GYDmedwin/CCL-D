@@ -643,6 +643,7 @@ def receive_frames(sockpath, stopped, emit, *, publish_ready=False):
                 if exited or now >= until:
                     emit(b"".join(rank_stream_lost_record(identity, op, exited, host, partial=partial)
                                   for identity, op in ranks.items()))
+                    emit(None)
                     if handle is not None:
                         sel.unregister(handle)
                         handle.close()
@@ -675,6 +676,7 @@ def receive_frames(sockpath, stopped, emit, *, publish_ready=False):
                             emit(b"".join(rank_stream_lost_record(identity, op, process is not None,
                                                                host, partial=bool(tail))
                                           for identity, op in ranks.items()))
+                            emit(None)
                     sel.unregister(peer)
                     del active[peer]
                     peer.close()
@@ -780,8 +782,9 @@ def drain(store, receive):
                     enqueue(bytes(memoryview(buf)[:chunk]))
                     del buf[:chunk]
             elif buf:
-                enqueue(bytes(buf))
+                block = bytes(buf)
                 buf.clear()
+                enqueue(block)
 
         nonlocal done
         try:
@@ -789,6 +792,13 @@ def drain(store, receive):
             emit(None)
         except Exception as exc:
             errors.append(exc)
+            # A later socket error must not erase earlier complete frames.
+            # Do not retry a failed enqueue (its result may be ambiguous).
+            if buf and len(buf) < chunk and not len(buf) % SIZE:
+                try:
+                    emit(None)
+                except Exception as secondary:
+                    errors.append(secondary)
         finally:
             with ready:
                 done = True
@@ -800,8 +810,6 @@ def drain(store, receive):
         with ready:
             if not pending and not done:
                 ready.wait(0.1)
-            if errors:
-                raise errors[0]
             if pending:
                 page = pending.popleft()
                 used -= len(page)
@@ -818,12 +826,20 @@ def drain(store, receive):
             room = max(1, store.limit * PAGE_BYTES // (4 * SIZE))
             target = max(COMMIT_RECORDS, streams * BATCH) if pending else COMMIT_RECORDS
             store.commit_records = min(target, room)
+        # A disconnect can be immediately followed by a job-wide teardown.
+        # Persist the whole receive page at that boundary, not once per
+        # communicator. The GPU writer and socket pump never wait for this.
+        before_loss = getattr(store, "stream_losses", 0)
         for block in _receive_members(page) if page else ():
             for off in range(0, len(block), SIZE):
                 store.ingest(block[off : off + SIZE])
-        if time.monotonic_ns() - store.last > COMMIT_NS:
+        if getattr(store, "stream_losses", 0) != before_loss or time.monotonic_ns() - store.last > COMMIT_NS:
             store.flush()
     reader.join()
+    if errors:
+        if isinstance(store, Window):
+            store.flush()  # a committed prefix only, never a successful seal
+        raise errors[0]
     return {"receive_peak_bytes": peak, "receive_compressed_blocks": compressed,
             "receive_peak_blocks": peak_pages, "receive_merged_blocks": merged}
 
@@ -1283,6 +1299,8 @@ if __name__ == "__main__":
     except (ValueError, OSError, sqlite3.Error, zlib.error, KeyError) as err:
         print("CCL-D offline coverage incomplete:", err, file=sys.stderr)
         if sys.argv[1] == "replay":
+            print("For an interrupted capture, stop all writers and run recover.py CAPTURE "
+                  "on a private copy. Recovery never certifies complete coverage.", file=sys.stderr)
             print(
                 json.dumps(
                     dict(category="coverage_gap", kind="undetermined", roots=[], reason=str(err))

@@ -442,6 +442,14 @@ def main():
                 stderr=sp.STDOUT,
             )
 
+    def collector_failure(stage):
+        marker = run / f"collector-failed-{i}"
+        if not marker.exists():
+            post(marker, {"node": i, "stage": stage, "exit_code": agent.poll(),
+                          "recorded_ns": time.time_ns()})
+            say("Collector interrupted on node", i, "during", stage, "exit", agent.returncode,
+                "Preserve rolling/, watch.jsonl and collector logs for recover.py.")
+
     def all_marks(name):
         return all((run / f"{name}-{j}.json").is_file() for j in range(n))
 
@@ -533,7 +541,7 @@ def main():
                     say("Could not restart watcher:", e)
             if recent and agent.poll() is not None and not (run / f"collector-failed-{i}").exists():
                 try:
-                    (run / f"collector-failed-{i}").touch()
+                    collector_failure("training")
                 except OSError as e:
                     say("Cannot record collector failure:", e)
             if not warned and any(pr and pr.poll() is not None for pr in (agent, center)):
@@ -579,7 +587,7 @@ def main():
             # Allow time for both phases plus shared filesystem lock waits.
             stop(agent, max(20, min(60, a.wait_s * 0.5)), local.with_suffix(".stack"))
             if agent.returncode != 0:
-                (run / f"collector-failed-{i}").touch()
+                collector_failure("drain")
             valid = run / "rolling" / f"node-{i}" / "status.json"
             report = load(valid) if valid.exists() else {}
             ok = bool(
