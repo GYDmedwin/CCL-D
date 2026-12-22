@@ -85,6 +85,64 @@ class ExchangeBatchTests(unittest.TestCase):
             with self.subTest(n=len(suffix)):
                 self.compare(a[:-1]+suffix)
 
+
+    def test_fixed_size_terminal_not_mistaken_for_empty_exchange(self):
+        frames = []
+        for event in fixture(1):
+            if event['event'] != 'exchange':
+                continue
+            if event['phase'] == 'declared':
+                event['pairs'] = [[256,256] for _ in event['pairs']]
+            else:
+                for entry in event['peer_progress']:
+                    entry[3] = 256
+            frames.append(change(wire(event),96,1,'I'))
+        rows, seals = self.compare(frames)
+        self.assertEqual(rows[0]['observed_directions'],40)
+        self.assertEqual(rows[0]['peer_coverage'],'complete')
+        self.assertEqual(rows[0]['plan_coverage'],'remote_plans_observed')
+
+    def test_cache_collisions_across_sequences_and_communicators(self):
+        # Same routing slot, three different operations. None may be
+        # substituted for a different communicator or retired twice.
+        one = self.frames[:10]
+        two = [change(e,16,175) for e in one]
+        three = [change(e,24,257) for e in one]
+        rows, seals = self.compare([v for group in zip(one,two,three) for v in group])
+        self.assertEqual(len(rows),3)
+
+    def test_uneven_fifo_overflow_and_deferred_terminal(self):
+        from ccld.analyzer import live
+        def collect(native_path):
+            rows = []
+            machine = live.LiveAnalysis(Config(baseline_scope='signature'),rows.append)
+            book = machine.exchanges
+            book.include_normal = True
+            book.max_cells = 140
+            book.max_ops = 4
+            ep = [live.Endpoint('local',i) for i in range(2)]
+            parts = [[],[]]
+            for seq in range(1,66):
+                for e in fixture(seq):
+                    if e['event'] == 'exchange':
+                        parts[e['rank']%2].append(wire(e))
+            batch = live._PullRound()
+            for p,events in zip(ep,parts):
+                batch.receive(p,b''.join(events))
+            if native_path:
+                batch.dispatch(machine)
+            else:
+                for endpoint,raw,begin,end in batch.ranges():
+                    machine._ordinary(endpoint.decoder,raw[begin:end])
+            book.close()
+            self.assertEqual((book.cells,len(book.pending)),(0,0))
+            if native_path and getattr(native(),'vector_ingest',False):
+                self.assertGreater(book.router.accepted,0)
+                self.assertFalse(any(book.router.owners))
+            return dict(machine.events),dict(machine.completed),rows
+        self.assertEqual(collect(True),collect(False))
+
+
     def test_invalid_self_mask_fails_closed(self):
         a = self.frames
         val = struct.unpack_from('<Q',a[-1],56)[0]

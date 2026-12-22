@@ -1,10 +1,12 @@
 # CCL-D for RCCL
 
+> **稀疏 MoE 交换**　[升级与核对方法](tools/ccld-deploy/DEPLOYMENT.md#稀疏交换的晚到诊断)。当轮缺少可比输入时，分析器会检查同一接收端的历史等待，每个接收端只计一次。已使用 `a28d6458` 配套库的作业可保留训练库。本次只需更新分析器。使用批量解码时重编中央扩展，现有启动命令不变。
+
 > [连续慢通信的诊断与升级](tools/ccld-deploy/DEPLOYMENT.md#连续慢通信的诊断与升级)　Ring AllReduce 连续慢诊断会检查输入就绪后是否仍有独立通信等待。已使用上一版配套采集库时，本次只需更新分析器。
 
 > [64 卡验收范围与限制](tools/ccld-deploy/VALIDATION.md)涵盖健康训练步时、计划槽回收、Watch 恢复和两类交换的六类故障。
 
-> **MoE 与滚动分析更新**　[计划槽自动扩缩与在线配置](tools/ccld-deploy/DEPLOYMENT.md#moe-高并发下的计划槽)已纳入本分支，启用逐对端采集后无需手调槽数。[常驻 Watch](tools/ccld-deploy/DEPLOYMENT.md#watch-遇到文件锁时如何处理) 在滚动库暂时锁定时保留游标并重试。升级请重新编译 RCCL，整套替换分析器与部署工具，并重建选用的原生解码模块。
+> **MoE 与滚动分析更新**　[计划槽自动扩缩与在线配置](tools/ccld-deploy/DEPLOYMENT.md#moe-高并发下的计划槽)已纳入本分支，启用逐对端采集后无需手调槽数。[常驻 Watch](tools/ccld-deploy/DEPLOYMENT.md#watch-遇到文件锁时如何处理) 在滚动库暂时锁定时保留游标并重试。从缺少计划槽自动扩缩的早期版本升级时，请重新编译 RCCL，并同步分析器和部署工具。
 
 > 在线模式可在中央分析器所在主机启用[逐对端批量解码](ccld/ALLTOALL.md#逐对端批量解码)。全量保留收发声明、字节数和方向性等待，异常输入回到逐条核对。
 
