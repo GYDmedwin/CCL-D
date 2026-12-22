@@ -45,8 +45,29 @@ def upper(states):
     return worst, total
 
 
+def pending_ceiling(states, gate):
+    """Upper bound on *common* service, even without a cross-host clock.
+
+    A not-ready observation precedes the start of this rank's contribution.
+    Its own completion is an upper bound on the first completion. Thus the
+    interval remaining on this rank bounds the common tail from above. This
+    vetoes whole-call votes only. It cannot identify an upstream producer.
+    """
+    for rank, e in states.items():
+        if e['duration_ns'] <= gate:
+            continue
+        span = interval(e)
+        if not span:
+            continue
+        stop = max(span[0], span[2])
+        if stop > e['start_mono_ns'] and e['mono_ns'] - stop <= gate:
+            return dict(input_boundary_rank=rank,
+                        pre_service_lower_ms=(stop-e['start_mono_ns'])/MS,
+                        common_service_upper_ms=(e['mono_ns']-stop)/MS)
+
+
 def explain(op, states, hosts, previous, samples, clocks, refs, history, normal, cfg):
-    if not history or not clocks or not normal or len(refs) != 3 or len(history) != 3:
+    if not history or not normal or len(refs) != 3 or len(history) != 3:
         return
     if not any(e['_stream_span'][0] or e['_stream_span'][2] for e in states.values()
                if isinstance(e.get('_stream_span'),tuple) and len(e['_stream_span']) == 4):
@@ -97,7 +118,14 @@ def _explain(op, states, hosts, previous, samples, clocks, refs, history, normal
                z.get('reduction_op')!=e.get('reduction_op') for z in samples.get(k,()))
            for k,e in states.items()):
         return
-    shifts=rank_clock_shifts(states,hosts,src,clocks)
+    # A single host already supplies one monotonic clock. Never require
+    # a clock server there or assume a zero offset between different hosts.
+    if hosts and hosts.get(src) and all(hosts.get(k) == hosts[src] for k in states):
+        shifts = dict.fromkeys(states, (0, 0))
+    elif clocks:
+        shifts = rank_clock_shifts(states, hosts, src, clocks)
+    else:
+        return
     if not shifts or any(lo>hi for lo,hi in shifts.values()):
         return
     # The claimed common wave cannot finish on any member before this

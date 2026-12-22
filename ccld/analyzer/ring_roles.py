@@ -674,12 +674,142 @@ def bounded_wait_deficits(states, hosts, late, threshold, *, unresolved=None):
     return verified
 
 
+class ServiceProof:
+    """Independent, bounded proof for sustained sub-threshold service stalls.
+
+    Candidate votes never count here. Compare the lower bound on
+    post-ready service with a healthy upper bound on that same interval.
+    Neither host order nor a slow terminal poll establishes progress:
+    require fresh reciprocal pressure as well.
+    """
+
+    def __init__(self):
+        self.samples = deque(maxlen=31)
+        self.anchors = deque(maxlen=3)
+        self.run = None
+
+    def observe(self, states, hosts, previous, base, op, cfg, shortest, owners,
+                reference, transition, snapshots, clocks, pressure=None):
+        if not reference or not transition or reference[0] != op or transition[0] != op:
+            return
+        if __package__:
+            from .async_input import interval
+        else:
+            from async_input import interval
+
+        # Reject queued, overlapped and incomplete boundaries. In particular
+        # a late first poll is never evidence of an earlier ready input.
+        stamp = states[0]['mono_ns']
+        starts, finishes, observed = {}, {}, {}
+        latest, earliest = {}, {}
+        for r, e in states.items():
+            mark = interval(e)
+            if not mark or mark[0] or mark[2]:
+                return
+            h = hosts[r]
+            a, b = e['start_mono_ns'], previous[r][1]
+            starts[h] = min(a, starts.get(h, a))
+            finishes[h] = max(b, finishes.get(h, b))
+            if owners:
+                observed[r] = previous[r][0], max(b, mark[3])
+            else:
+                latest[h] = max(a, latest.get(h, a))
+                end = e['mono_ns']
+                earliest[h] = min(end, earliest.get(h, end))
+        if any(finishes[h] >= start for h, start in starts.items()):
+            return
+        if not owners:
+            # No common service before the last submission or after the
+            # first completion. Each host alone gives an upper bound.
+            # Intersect durations, never timestamps from different hosts.
+            upper = min(earliest[h] - latest[h] for h in latest)
+            if upper <= 0:
+                return
+            self.samples.append((stamp, upper / 1e6))
+            self.anchors.append((reference, transition))
+            return
+        if len(owners) != 1:
+            return
+        window = cfg.baseline_s * 1e9
+        if pressure:
+            peak, anchors, totals = pressure
+            edges = ()
+            ref = base
+        else:
+            if len(self.anchors) < self.anchors.maxlen:
+                return
+            anchors, edges = zip(*self.anchors)
+            samples = [x for t, x in self.samples if 0 < stamp - t <= window]
+            if len(samples) < max(3, min(self.samples.maxlen, cfg.baseline_rounds)):
+                return
+            ref = median(samples)
+            if ref <= 0 or shortest <= ref * (1 + cfg.slow_threshold):
+                return
+        if any(seq >= op or not 0 < stamp - group[0][1] <= window
+               or group.keys() != states.keys()
+               or any(group[r][2] != hosts[r] for r in states)
+               for seq, group in anchors):
+            return
+        admission = release_cohort(states, previous, hosts, anchors, base, edges)
+        if not admission or admission[0]:
+            return
+        detail = admission[1]
+        # A new episode must agree with the prior release cadence. A
+        # competing explanation must not be promoted by a majority vote.
+        if (detail['release_common_ms'] > detail['release_reference_ms'][1] + base
+                or independent_idle(states, previous, base)):
+            return
+        bounds = {} if pressure else None
+        suffix = _service_suffix(states, hosts, observed, anchors, snapshots,
+                                 clocks, ref, owners, cfg, pressure_bounds=bounds)
+        if not suffix:
+            return
+        factor = 1 + cfg.slow_threshold
+        if pressure:
+            # Compare the owner's post-ready lower bound against whole-call
+            # upper bounds, including competitors whose prefix was not read.
+            owner, = owners
+            other = max(x for i, x in enumerate(totals) if i != owner)
+            gate = factor * max(peak, other)
+            if not other or len(bounds) != len(states) or bounds[owner][0] <= gate:
+                return
+            detail.update(service_reference='paired_wait', paired_tail_spins=bounds[owner][0],
+                          competing_spins_bound=other, historical_paired_peak=peak,
+                          service_threshold_spins=gate, anchor_ops=[i for i, _ in anchors])
+        else:
+            detail.update(service_reference='median_common_upper', fresh_reference_ms=ref,
+                          service_threshold_ms=ref * factor)
+        layout = (states[0]['comm_hash'], _layout_key(states, hosts), owners, detail['service_reference'])
+        prev = self.run
+        linked = (prev and op == prev[1] + 1 and layout == prev[0]
+                  and 0 < stamp - prev[2] <= vote_horizon_ns(cfg)
+                  and all(prev[3][r] == previous[r] for r in states))
+        needed = max(3, cfg.repeats)
+        proofs = prev[4] if linked else deque(maxlen=needed)
+        first = len(proofs) < needed
+        proofs.append((op, suffix[3] / 1e6))
+        self.run = (layout, op, stamp, {r: (e['start_mono_ns'], e['mono_ns'])
+                                       for r, e in states.items()}, proofs)
+        if len(proofs) < needed:
+            return
+        return dict(kind='S2', group='ring-service', roots=list(owners),
+                    communication_roots=list(owners), compute_roots=[],
+                    method='sustained_ring_service', evidence_scope='post_ready_service',
+                    admission_reference='previous_completion', service_confirmed=True,
+                    min_post_ready_service_ms=proofs[-1][1], t_base_ms=base,
+                    t_min_ms=min(e['duration_ns'] for e in states.values()) / 1e6,
+                    t_max_ms=max(e['duration_ns'] for e in states.values()) / 1e6,
+                    detections=len(proofs), supporting_ops=[p[0] for p in proofs],
+                    confirmed_prior_ops=[p[0] for p in proofs if first and p[0] != op], **detail)
+
+
 class ServiceSignal:
     """Retain repeatable service evidence below the whole-call alarm gate.
 
     Faster members are less affected by entry skew. Learn the shortest
-    fresh service time on healthy calls separately. This signal cannot
-    vote in the main classifier or change its healthy reference.
+    fresh service time on healthy calls separately. A candidate never
+    votes for a root. A separate proof requires live post-ready pressure
+    on every credited operation.
     """
     def __init__(self):
         self.history = deque(maxlen=31)
@@ -687,7 +817,8 @@ class ServiceSignal:
         self.count = 0
         self.last = None
 
-    def observe(self, states, hosts, previous, base, op, cfg):
+    def observe(self, states, hosts, previous, base, op, cfg, *, reference=None,
+                transition=None, snapshots=None, clocks=None, allow_proof=False, pressure=None):
         residuals = _local_residuals(states, hosts, previous)
         if not residuals or min(residuals.values()) <= 0:
             return
@@ -700,14 +831,24 @@ class ServiceSignal:
             return
         shortest = min(residuals.values()) / 1e6
         longest = max(e['duration_ns'] for e in states.values()) / 1e6
+        proof = None
+        if allow_proof and cfg.ring_wait_phases and cfg.rolling_baseline:
+            proof = getattr(self, 'proof', None)
+            if proof is None:
+                self.proof = proof = ServiceProof()
         if longest <= base:
             self.history.append(shortest)
+            if proof is not None:
+                proof.observe(states, hosts, previous, base, op, cfg, shortest, (),
+                              reference, transition, snapshots, clocks)
             return
         if (shortest <= base or longest > base * (1 + cfg.slow_threshold)
-                or longest >= cfg.hang_s * 1e3 or len(self.history) < min(self.history.maxlen, max(2, cfg.baseline_rounds))):
+                or longest >= cfg.hang_s * 1e3):
             return
-        ref = median(self.history)
-        if shortest <= ref * (1 + cfg.slow_threshold):
+        ref = median(self.history) if self.history else None
+        candidate = (len(self.history) >= min(self.history.maxlen, max(2, cfg.baseline_rounds))
+                     and shortest > ref * (1 + cfg.slow_threshold))
+        if not candidate and not (pressure and proof):
             return
         try:
             # A candidate still needs a single valid, reciprocal ring on
@@ -722,6 +863,14 @@ class ServiceSignal:
         except (KeyError, TypeError, ValueError):
             return
         if not owners:
+            return
+        if proof is not None:
+            decision = proof.observe(states, hosts, previous, base, op, cfg, shortest,
+                                     owners, reference, transition, snapshots, clocks,
+                                     pressure=pressure)
+            if decision:
+                return decision
+        if not candidate:
             return
         stamp = states[0]['mono_ns']
         if (not self.last or op != self.last[0] + 1 or owners != self.last[1]
@@ -834,7 +983,7 @@ def _separated_launch(states, hosts, previous, anchors, limit_ms):
 
 
 def _service_suffix(states, hosts, previous, anchors, snapshots, clocks, base, senders, cfg,
-                    complementary=None):
+                    complementary=None, pressure_bounds=None):
     """Check the same complete directed work and post-admission increments on both paths."""
     if not previous or previous.keys() != states.keys() or not senders or len(anchors) < 2:
         return
@@ -875,8 +1024,11 @@ def _service_suffix(states, hosts, previous, anchors, snapshots, clocks, base, s
         # a prior producer gap behind its early completion.
         drained &= max(previous[r][1] for r in group) < min(starts)
     tail = min(e['mono_ns'] - ready[r] for r, e in states.items())
-    if (tail <= alarm or paired_pressure(states, cfg.ring_wait_gap, snapshots, ready,
-                                         validate_tail=True, complement=complementary) != senders):
+    # A count proof requires a positive common interval and independently
+    # tests the configured multiplier in spins. A time proof tests it here.
+    if (tail <= (alarm if pressure_bounds is None else 0)
+            or paired_pressure(states, cfg.ring_wait_gap, snapshots, ready, validate_tail=True,
+                               paired_bounds=pressure_bounds, complement=complementary) != senders):
         return
     return ready, local_span, drained, tail
 
