@@ -5,9 +5,42 @@ RCCL 2.27.7 · DTK 26.10 · `rccl-dtk2610` · 2026-12-22
 
 > 原有命令可继续使用。需要判断提交前晚到与设备排队时，请先按[在线输入证据接入](NATIVE_INPUT.md)构建，再按本文第 4 节配置节点。附录中使用独立构建目录，请保留对应的 `CCLD_LIB` 路径。
 
+## 稀疏交换的晚到诊断
+
+**适用范围**　使用 RCCL 原生 AllToAll 或 AllToAllv 时，在训练进程启动前设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。该选项默认关闭，仅经过 DeepEP 的通信不在采集范围内。
+
+**从上一版升级**　已在本分支使用 `397dcad5` 配套库时，无需更换训练库、节点代理或启动脚本。在两次作业间更新分析主机的 `ccld` 包。使用批量解码时，在中央分析器所在的 Linux 环境执行下列命令。首次部署请先完成第 2 节。
+
+```bash
+set -e
+cd "$CCLD_HOME"
+(
+  cd ccld/analyzer
+  c++ -O3 -std=c++14 -fPIC -shared exchange_batch.cc -o _exchange_batch.so.tmp
+  mv _exchange_batch.so.tmp _exchange_batch.so
+)
+python3 - <<'PY'
+from ccld.analyzer.exchange_batch import native
+lib = native()
+assert lib is not None and lib.vector_ingest
+assert hasattr(lib, "ccld_receiver_controls_v1")
+print("CCL-D receiver history ready")
+PY
+```
+
+检查失败时先核对当前 Python 的模块目录以及扩展编译路径。没有安装扩展时自动走逐条解码。若沿用旧扩展，批量路径可能缺少历史佐证。
+
+**如何核对结果**　分析器会先扣除同流前驱等待。某个接收端的当轮可比输入不足时，再查该接收端、同一通信域、同一操作类型和分片数下至少四次可比的历史操作。历史证据不能覆盖当轮反证。补查只为本次有实际接收量的成员计票，每人一票，至少两票且严格过半才确认。默认慢速倍率保持 4。
+
+- 在 `analysis.jsonl` 中查看 `category=exchange` 的 `kind`、`op_count` 和 `global_roots`。`S1` 表示晚入场。全局编号须有 `rank_mapping_status=verified`。不能据此直接判断上游算子或硬件故障。
+- 使用历史补查时，`matched_receivers` 下的 `contemporary_receivers` 和 `historical_receivers` 分别列出当轮、历史两类佐证，均为组内编号。`positive_receivers` 为本次实际接收方总数。证据不足时可能没有独立根因报告。
+- 正常收尾后检查 `center.log` 的 `CCLD_PULL_STATS`。`native_ingest_records` 反映批量接收的记录数。`final_pending` 和 `current_buffered` 分别是节点未读和中央已读待处理的条数，均应为 0。再查 `summary` 中的通信域缺口和已完成操作数。
+
+详见[逐对端诊断说明](../../ccld/ALLTOALL.md)和[64 卡复测记录](VALIDATION.md)。
+
 ## 连续慢通信的诊断与升级
 
-1. 若已在本分支使用上一版配套采集库，本次弱 S2 更新只需升级分析器及其启动工具。首次安装或从更早版本迁移时，请按下文编译 RCCL，并确保所有节点加载同一版本的 `librccl.so.1`。新作业请使用独立采集目录。
+1. 若已在本分支使用上一版配套采集库，弱 S2 诊断沿用现有采集库。首次安装或从更早版本迁移时，请按下文编译 RCCL，并确保所有节点加载同一版本的 `librccl.so.1`。新作业请使用独立采集目录。
 2. 原有训练代码、启动命令与存储参数可沿用。保持 Ring 等待采集开启（`NCCL_CCLD_WAIT_ENABLE=1`）。沿用部署工具已有的阶段证据配置。跨机启用时钟界限时，请确保节点间校时服务可达。此更新无需新增环境变量。
 3. 分析器比较每个 Rank 上一次完成至本次提交的间隔，排除由前序通信继承的晚到，再用输入就绪后的方向等待判断通信阻塞。S1 表示独立的输入晚到，S2 表示通信侧阻塞，S3 需要两类独立证据。同一 Rank 可以同时出现在两类根因中。
 4. 优先查看 `kind` 和 `global_roots`，用 `global_compute_roots` 和 `global_communication_roots` 区分角色。全局编号以 `rank_mapping_status=verified` 为准。`detected`、`undetermined` 和候选集合仅供复核。当输入排队与通信耗时无法分开时，结果保留候选。`confirmed_prior_ops` 仅列出后续证据能明确追认的操作。

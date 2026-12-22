@@ -1,4 +1,5 @@
 """Intra-communicator exchange observations. No inter-host clock subtraction."""
+import struct
 from collections import OrderedDict, defaultdict, deque
 from statistics import median, quantiles
 
@@ -209,6 +210,111 @@ class Observations:
         return data,service
 
 
+_RECEIVER = struct.Struct('<IIQQ')
+
+
+def _receiver_controls(obs):
+    """One conservative sample per completed operation, receiver and part count."""
+    if hasattr(obs, 'receiver_controls'):
+        return obs.receiver_controls
+    # Older binary extensions don't expose folded rows. Do not unpack the
+    # entire matrix on the steady path just to manufacture new references.
+    if getattr(obs, 'sealed_tails', None) is not None:
+        return b''
+    grouped = {}
+    for (r, idx), (size, wait, _, parts) in obs.terminal.items():
+        if idx % 2 and size:
+            length, worst = grouped.get((r, parts), (0, 0))
+            grouped[r, parts] = max(size, length), max(wait, worst)
+    return b''.join(_RECEIVER.pack(r, parts, length, worst)
+                    for (r, parts), (length, worst) in grouped.items())
+
+
+class _ReceiverHistory:
+    """Never retain raw blocks. Bound memory by both time and summary cells."""
+    def __init__(self, width, budget=65536):
+        self.width, self.budget = width, budget * _RECEIVER.size
+        self.rows, self.used = deque(), 0
+
+    def remember(self, seq, obs):
+        data = _receiver_controls(obs)
+        self.rows.append((seq, data))
+        self.used += len(data)
+        while len(self.rows) > self.width or self.used > self.budget:
+            self.used -= len(self.rows.popleft()[1])
+
+    def controls(self, seq, requests):
+        # One pass per exceptional source, not per receiver. An observation
+        # from the future cannot vote if sources reach the analyzer out of order.
+        out = defaultdict(list)
+        for previous, data in self.rows:
+            if previous >= seq:
+                continue
+            for r, parts, length, worst in _RECEIVER.iter_unpack(data):
+                if (r, parts) in requests and length >= requests[r, parts]:
+                    out[r].append(worst)
+        return out
+
+
+def _historical_receivers(obs, src, spans, entry, factor, seq, history):
+    """A second, independent contrast for sparse fan-out.
+
+    Keep the full nonempty denominator, require a prior same-stream fence at
+    both ends and rule out row-wide pressure using actual positive lanes.
+    Prefer current controls. A missing reference may be replaced by history,
+    a conflicting current observation may not. Each receiver votes once.
+    """
+    if not history or obs.previous.get(src) != seq-1:
+        return None
+    requests, votes = {}, []
+    receivers = 0
+    for r, span in spans.items():
+        if r == src:
+            continue
+        size, wait, _, parts = obs.terminal[r, 2*src+1]
+        if not size:
+            continue
+        receivers += 1
+        if (span <= entry or not wait or obs.previous.get(r) != seq-1
+                or obs.terminal[src, 2*r][0] != size):
+            continue
+        others = [obs.terminal[r, 2*p+1] for p in spans if p != r and p != src]
+        background = sorted(v[1] for v in others if v[0])
+        if len(background) < 4 or wait <= factor*background[len(background)//2]:
+            continue
+        matched = [ticks for length, ticks, _, n in others
+                   if length >= size and n == parts]
+        worst = max(matched, default=0)
+        if wait <= factor*worst:
+            continue
+        if worst and len(matched) >= 4:
+            votes.append(r)
+        else:
+            requests[r, parts] = size
+    direct = sorted(votes)
+    possible = len(requests) + len(votes)
+    if possible < 2 or 2*possible <= receivers:
+        return None
+    samples = history.controls(seq, requests)
+    references = {}
+    for r, parts in requests:
+        controls = samples[r]
+        if len(controls) < 4:
+            continue
+        upper = _history(controls)
+        wait = obs.terminal[r, 2*src+1][1]
+        if upper > 0 and wait > max(max(controls), factor*upper):
+            votes.append(r)
+            references[str(r)] = dict(samples=len(controls), upper_ticks=upper,
+                                      worst_ticks=max(controls), wait_ticks=wait)
+    if len(votes) >= 2 and 2*len(votes) > receivers:
+        return dict(positive_receivers=receivers, agreeing_receivers=sorted(votes),
+                    basis='receiver_history_and_current_fan_in',
+                    contemporary_receivers=direct,
+                    historical_receivers=sorted(int(k) for k in references),
+                    controls=references)
+
+
 def _matched_receivers(obs, src, spans, entry, factor):
     """Only called after an independently exceptional admission.
 
@@ -303,6 +409,7 @@ class ExchangeTracker:
         self.floor = getattr(cfg,'baseline_ms',1)*1e6
         self.width = max(1,getattr(cfg,'baseline_rounds',100))
         self.baselines = {}
+        self.receivers = {}
         # Different agents can seal q+1 before the final delivery for q.
         # Keep only unconsumed O(ranks) boundaries, never whole peer matrices.
         self.predecessors = OrderedDict()
@@ -371,6 +478,8 @@ class ExchangeTracker:
         profile = (duration,tails,admission,max(queue.values(),default=0))
         if not baseline:
             baseline.append(profile)
+            self.receivers[x.op] = _ReceiverHistory(self.width)
+            self.receivers[x.op].remember(x.seq, obs)
             return
         # Admission, service and queueing must not share a duration fence.
         # Otherwise one deeply queued consumer hides independent sender stalls.
@@ -390,6 +499,9 @@ class ExchangeTracker:
                 late[src] = gap
             else:
                 proof = _matched_receivers(obs, src, spans, entry, self.factor)
+                if not proof:
+                    proof = _historical_receivers(obs, src, spans, entry, self.factor,
+                                                  x.seq, self.receivers.get(x.op))
                 if proof:
                     local_proof[str(src)] = proof
                     late[src] = gap
@@ -529,6 +641,8 @@ class ExchangeTracker:
                         reason=('residual admission is not separated from release uncertainty'
                                 if ambiguous else 'admission history does not support a stable quartile fence'))
         baseline.append(profile)
+        if x.op in self.receivers:
+            self.receivers[x.op].remember(x.seq, obs)
 
     @staticmethod
     def _tails(obs):
