@@ -178,6 +178,10 @@ class ExchangeBook:
         for (comm,seq,local),x in self.pending.items():
             if local is not None or comm in self.loss or comm in self.invalid or (comm, seq, local) in self.ready:
                 continue
+            if hasattr(x,'may_hang'):
+                if not x.may_hang(self._tracker(comm).hang):
+                    continue
+                x = self._expand((comm,seq,local),x)
             if not x.probe.pending or x.reported:
                 continue
             tracker = self._tracker(comm)
@@ -212,7 +216,7 @@ class ExchangeBook:
             status = 'unknown_bytes'
         else:
             status = 'consistent'
-        no_work = (complete and x.op == 'AllToAll' and
+        no_work = (complete and x.op == 'AllToAll' and not isinstance(x,Packed) and
                    all(not any(row) for row in x.rows.values()))
         target = 0 if no_work else 2*n*(n-1)
         scope = ('unavailable' if local is not None or not verified else
@@ -286,6 +290,8 @@ class ExchangeBook:
         self.emit(row)
 
     def _expand(self, key, x):
+        if hasattr(self,'router'):
+            self.router.forget(x)
         self.packed_fallbacks += 1
         self.pending[key] = ordinary = x.unpack(_Operation, _row)
         self.cells += ordinary.cells - x.cells

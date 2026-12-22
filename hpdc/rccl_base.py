@@ -133,6 +133,7 @@ COMMON += (
     "ccld/analyzer/exchange_batch.py",
     "ccld/tests/test_ep_launch.py",
     "ccld/tests/test_exchange_batch.py",
+    "ccld/tests/test_sparse_receivers.py",
     "ccld/tests/test_first_send.py",
     "ccld/tests/test_sequence_scope.py",
     "ccld/tests/test_stream_roles.py",

@@ -790,30 +790,41 @@ class _PullRound:
         if records:
             self.inputs.append((endpoint, records))
 
-    def slices(self):
+    def ranges(self):
         block = 128 * RECORD_BYTES
         if len(self.inputs) < 2 or not any(
                 len(raw) > block and 15 in raw[8::RECORD_BYTES] for _, raw in self.inputs):
-            yield from self.inputs
+            for ep, raw in self.inputs:
+                yield ep, raw, 0, len(raw)
             return
         active = deque((ep, raw, 0) for ep, raw in self.inputs)
         while active:
             ep, raw, pos = active.popleft()
-            yield ep, raw[pos:pos+block]
+            yield ep, raw, pos, min(pos+block,len(raw))
             if pos+block < len(raw):
                 active.append((ep, raw, pos+block))
 
+    @staticmethod
+    def route(analysis, ep, raw, start, stop):
+        # Borrow only this FIFO slice. Native ingest never retains a pointer
+        # into the response. Custom receivers keep the original bytes API.
+        if (type(analysis) is LiveAnalysis and 'receive' not in vars(analysis)
+                and 'add' not in vars(analysis) and type(ep.decoder) is WaitDecoder
+                and exchange_dispatch(analysis, ep.decoder, raw, analysis._ordinary, start, stop)):
+            return
+        analysis.receive(ep,raw[start:stop])
+
     def dispatch(self, analysis):
-        for ep, raw in self.slices():
-            analysis.receive(ep, raw)
+        for args in self.ranges():
+            self.route(analysis,*args)
 
     async def overlap(self, analysis, read):
         # Yield only to network I/O. The next cut is immutable bytes in
         # a Future. Neither endpoint cursors nor decoders are touched by it.
-        for ep, raw in self.slices():
+        for args in self.ranges():
             if not read.done():
                 await asyncio.sleep(0)
-            analysis.receive(ep, raw)
+            self.route(analysis,*args)
 
 
 class _IngressBalance:
@@ -911,6 +922,7 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
     def report(pending):
         book = getattr(analysis, 'exchanges', None)
         print('CCLD_PULL_STATS', json.dumps(dict(
+              native_ingest_records=getattr(getattr(book,'router',None),'accepted',0),
               packed_exchange_records=getattr(book, 'packed_records', 0),
               packed_exchange_seals=getattr(book, 'packed_seals', 0),
               packed_exchange_fallbacks=getattr(book, 'packed_fallbacks', 0),
