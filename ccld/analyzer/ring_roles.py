@@ -804,7 +804,7 @@ class ServiceProof:
 
 
 class ServiceSignal:
-    """Retain repeatable service evidence below the whole-call alarm gate.
+    """Retain independent service evidence across whole-call window changes.
 
     Faster members are less affected by entry skew. Learn the shortest
     fresh service time on healthy calls separately. A candidate never
@@ -842,11 +842,16 @@ class ServiceSignal:
                 proof.observe(states, hosts, previous, base, op, cfg, shortest, (),
                               reference, transition, snapshots, clocks)
             return
-        if (shortest <= base or longest > base * (1 + cfg.slow_threshold)
-                or longest >= cfg.hang_s * 1e3):
+        # The ordinary service voter takes over only when the shortest
+        # duration exceeds the gate. While ranks straddle it, a slow last
+        # completion must not break a run of independent post-ready counts.
+        # Keep duration-only candidates confined to the original range.
+        gate = base * (1 + cfg.slow_threshold)
+        if shortest <= base or shortest > gate or longest >= cfg.hang_s * 1e3:
             return
         ref = median(self.history) if self.history else None
-        candidate = (len(self.history) >= min(self.history.maxlen, max(2, cfg.baseline_rounds))
+        candidate = (longest <= gate
+                     and len(self.history) >= min(self.history.maxlen, max(2, cfg.baseline_rounds))
                      and shortest > ref * (1 + cfg.slow_threshold))
         if not candidate and not (pressure and proof):
             return
