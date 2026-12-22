@@ -736,6 +736,30 @@ def service_ceiling(event, base_ms, threshold):
     return None
 
 
+def unresolved_service_span(event, base_ms, threshold):
+    """A coarse ready interval can straddle the service decision boundary.
+
+    Whole-call directional pressure includes waits for a queued input. A
+    late ready poll cannot certify when input actually became ready. If
+    both normal and slow service fit, do not turn a missing upper-bound
+    veto into positive evidence. This guard never assigns a compute root.
+    """
+    if not event or not base_ms or not event.get('_stream_span'):
+        return None
+    mark = _stream_interval(event)
+    if not mark:
+        return None
+    pending = max(mark[0], mark[2])
+    if not pending:
+        return None
+    end = event['mono_ns']
+    after_ready = (end - mark[3]) / 1e6
+    upper = (end - pending) / 1e6
+    if after_ready <= base_ms * (1 + threshold) < upper:
+        return dict(service_upper_ms=upper, observed_after_ready_ms=after_ready,
+                    service_status='readiness_interval_ambiguous')
+
+
 class UniformRingRun:
     """Keep a bounded summary of consecutive, independently scored slow operations."""
 
@@ -756,7 +780,8 @@ class UniformRingRun:
             if (score and score['top_gap'] is not None and score['top_gap'] >= cfg.ring_wait_gap
                     and len(score['forced_top_ranks']) == 1):
                 rank = score['forced_top_ranks'][0]
-                if service_ceiling(states.get(rank), base, cfg.slow_threshold) is not None:
+                if (service_ceiling(states.get(rank), base, cfg.slow_threshold) is not None or
+                        unresolved_service_span(states.get(rank), base, cfg.slow_threshold)):
                     rank = None
         if (rank is None or rank != self.rank or op != self.last + 1
                 or window - self.window not in (0, 1)):
@@ -991,6 +1016,15 @@ class RingWaitAttribution:
                         compute_roots=comp, communication_candidates=suspects,
                         service_upper_ms=upper, service_status='bounded_by_input_wait',
                         reason='input pending until within the matched service envelope')
+        ambiguous = unresolved_service_span(states.get(suspects[0]), item.get('t_base_ms'),
+                                            self.slow_threshold)
+        if ambiguous:
+            self.rounds.clear()
+            if verify_s1:
+                return item
+            return dict(item, kind='undetermined', roots=[], communication_roots=[],
+                        compute_roots=comp, communication_candidates=suspects, **ambiguous,
+                        reason='queued input and service cannot be separated at this resolution')
         elapsed_ms = (time.perf_counter_ns() - started) / 1e6
         return dict(item, kind='S3' if mixed or phased else 'S2',
                     roots=sorted(set(comp + suspects)), communication_roots=suspects,

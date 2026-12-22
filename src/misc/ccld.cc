@@ -691,12 +691,22 @@ static bool ccldSample(CcldState* state, CcldState::Segment& segment, unsigned l
   // Preserve one closed interval between live polls. Its start provides
   // the prefix, the most recent observation certifies another live poll.
   // This keeps a tail of unknown length from overwriting the interval.
-  // Back off geometrically with observed age, without waking the poller.
+  // Long waits before admission can dominate total age. A geometric
+  // interval alone then leaves both saved samples before the last entry.
+  // Keep the existing short-call spacing, but cap the interval by the
+  // geometric mean of elapsed time and the configured polling period.
+  // Visits are unchanged. We refresh the same two buffers at O(sqrt(N))
+  // checkpoints in N nominal periods before the first regular snapshot.
   // pollNs precedes the reads, hence is a lower bound on the checkpoint.
   const uint64_t age = pollNs > slot.startNs ? pollNs - slot.startNs : 0;
   const bool track = !done && slot.ringWait && !slot.treeWait && state->nranks > 2;
-  const bool checkpoint = track && slot.lastDumpNs == slot.startNs && age <= UINT32_MAX &&
-                          age > uint64_t(slot.cutAge) + slot.cutAge / 4;
+  bool checkpoint = false;
+  if (track && slot.lastDumpNs == slot.startNs && age <= UINT32_MAX && age > slot.cutAge) {
+    const uint64_t elapsed = age - slot.cutAge;
+    // age is at most 32 bits and pollUs is bounded by 1 second.
+    checkpoint = elapsed > slot.cutAge / 4 ||
+                 elapsed * elapsed >= uint64_t(slot.cutAge) * (state->pollUs * 1000);
+  }
   if (checkpoint) {
     slot.priorAge = slot.cutAge;
     slot.cutIndex ^= 1;
