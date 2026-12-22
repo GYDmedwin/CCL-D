@@ -415,7 +415,7 @@ def _terminal_prefix(event, ready):
 
 
 def paired_pressure(states, threshold, samples=None, ready=None, *, validate_tail=False,
-                    paired_bounds=None, all_member_excess=None):
+                    paired_bounds=None, all_member_excess=None, complement=None):
     """Find simultaneous sinks using two *different* observers per channel.
 
     The predecessor waiting for credit and the successor waiting for data
@@ -513,8 +513,52 @@ def paired_pressure(states, threshold, samples=None, ready=None, *, validate_tai
     if (all_member_excess is not None and ready is not None and validate_tail
             and not inactive and len(valid) == len(states)):
         all_member_excess.update({r: excess[r] for r in hits if 2 * hits[r] > len(bg)})
-    return tuple(sorted(r for r in hits if 2 * hits[r] > len(bg)
-                        and excess[r] * len(valid) / volume >= threshold))
+    sufficient = {r for r in hits if excess[r] * len(valid) / volume >= threshold}
+    direct = {r for r in sufficient if 2 * hits[r] > len(bg)}
+    if not direct or complement is None:
+        return tuple(sorted(direct))
+    # An adjacent stall can mask one of the two observations. Only
+    # already established bilateral sources can explain that missing
+    # direction. Do not bootstrap one weak member from another.
+    for r in sufficient - direct:
+        if r not in complement['eligible']:
+            continue
+        proof = _independent_flanks(r, states[r]['channels'], raw, bg, inactive, direct)
+        if proof:
+            complement['verified'][r] = proof
+    return tuple(sorted(direct | set(complement['verified'])))
+
+
+def _independent_flanks(rank, channels, raw, bg, inactive, direct):
+    """Separate directional majorities on different channel permutations.
+
+    A paired witness from two unaffected neighbors is mandatory. Both
+    directions must have a strict majority over ALL channels. A one-sided
+    witness counts only on its measured side and only when an independently
+    proved neighbor masks the opposite edge. Missing telemetry is not a
+    topology change. The caller has already checked the paired excess.
+    """
+    if (not channels or not direct or rank in direct or len(channels) != len(bg)
+            or {c['id'] for c in channels} != set(bg)):
+        return
+    paired = credit = data = 0
+    for c in channels:
+        left, right, i = c['ring_prev'], c['ring_next'], c['id']
+        if (len({rank, left, right}) != 3 or not raw.get(left) or not raw.get(right)
+                or i not in raw[left] or i not in raw[right]
+                or (left, i, 'send') in inactive or (right, i, 'recv') in inactive):
+            continue
+        a = left not in direct and raw[left][i][0] > bg[i][0]
+        b = right not in direct and raw[right][i][1] > bg[i][1]
+        if a and b:
+            paired += 1
+        elif a and right in direct:
+            credit += 1
+        elif b and left in direct:
+            data += 1
+    if paired and 2 * (paired + min(credit, data)) > len(channels):
+        return dict(paired=paired, credit_only=credit, data_only=data, channels=len(channels))
+
 
 
 def _deficit_cohort(totals, ranks, threshold):
@@ -747,7 +791,8 @@ def _separated_launch(states, hosts, previous, anchors, limit_ms):
     return False
 
 
-def _service_suffix(states, hosts, previous, anchors, snapshots, clocks, base, senders, cfg):
+def _service_suffix(states, hosts, previous, anchors, snapshots, clocks, base, senders, cfg,
+                    complementary=None):
     """Check the same complete directed work and post-admission increments on both paths."""
     if not previous or previous.keys() != states.keys() or not senders or len(anchors) < 2:
         return
@@ -769,8 +814,11 @@ def _service_suffix(states, hosts, previous, anchors, snapshots, clocks, base, s
             if (type(n) is not int or n <= 0 or peer.get('ring_prev') != r
                     or type(peer.get('recv_count')) is not int or n != peer['recv_count']):
                 return
+    whole = None
+    if complementary is not None:
+        whole = dict(eligible=complementary['eligible'], verified={})
     if (not admission_envelope(anchors, hosts, base, cfg)
-            or paired_pressure(states, cfg.ring_wait_gap) != senders):
+            or paired_pressure(states, cfg.ring_wait_gap, complement=whole) != senders):
         return
     ready = _joint_ready(states, hosts, previous, anchors, clocks)
     if not ready:
@@ -786,7 +834,7 @@ def _service_suffix(states, hosts, previous, anchors, snapshots, clocks, base, s
         drained &= max(previous[r][1] for r in group) < min(starts)
     tail = min(e['mono_ns'] - ready[r] for r, e in states.items())
     if (tail <= alarm or paired_pressure(states, cfg.ring_wait_gap, snapshots, ready,
-                                         validate_tail=True) != senders):
+                                         validate_tail=True, complement=complementary) != senders):
         return
     return ready, local_span, drained, tail
 
@@ -1052,6 +1100,18 @@ class RoleRun:
                 if (send and count and count <= target and support
                         and support[-1] == op and len(support) == min(count, self.ops.maxlen)):
                     key = (row['comm_hash'], row['operation_profile'], send, tuple(sorted(hosts.items())))
+                    # The first operation may satisfy both admission
+                    # proofs. Remember its own release-relative witness
+                    # after arbitration, never a vote copied from the
+                    # ordinary path. The next operation still has to
+                    # validate adjacency, topology and the same owners.
+                    seed = getattr(self, 'release_seed', None)
+                    if (bounded and path == 'bounded_joint_admission'
+                            and kind == 'undetermined' and count == 1
+                            and not earlier and seed and seed[:3] == (key[0], op, send)):
+                        self.pending_roles['release_relative'] = (
+                            key, op, 1, deque([op], maxlen=self.ops.maxlen - 1))
+                        row['release_witness'] = seed[3]
                     prev = prior.get(path)
                     if prev and prev[:3] == (key, op - 1, count - 1):
                         ops = prev[3]
@@ -1432,7 +1492,8 @@ class RoleRun:
         change of owner. No rank gets a communication vote from cadence.
         """
         prior, self.release = getattr(self, 'release', None), None
-        if (not snapshots or not senders or set(contenders) - set(senders)
+        self.release_seed = None
+        if (not snapshots or not senders
                 or not cfg.rolling_baseline or len(set(hosts.values())) < 2):
             return
         fresh = release_cohort(states, previous, hosts, anchors, base,
@@ -1442,10 +1503,28 @@ class RoleRun:
         producers, detail = fresh
         if set(producers).intersection(senders):
             return
-        cut = _service_suffix(states, hosts, previous, anchors, snapshots, clocks, base, senders, cfg)
+        completion = None
+        if not producers:
+            # A wait deficit only nominates an endpoint. Require equal
+            # work, two external directions and matching post-entry work.
+            quiet = set(bounded_wait_deficits(states, hosts, (), cfg.ring_wait_gap))
+            if quiet - set(senders):
+                whole = dict(eligible=quiet - set(senders), verified={})
+                expanded = paired_pressure(states, cfg.ring_wait_gap, complement=whole)
+                if expanded and whole['verified']:
+                    senders = expanded
+                    completion = dict(eligible=set(whole['verified']), verified={})
+        if set(contenders) - set(senders):
+            return
+        cut = _service_suffix(states, hosts, previous, anchors, snapshots, clocks, base, senders, cfg,
+                              complementary=completion)
         if not cut:
             return
         ready, _, _, tail = cut
+        if completion:
+            detail['channel_witnesses'] = [
+                dict(rank=r, whole=proof, after_admission=completion['verified'].get(r, 'direct'))
+                for r, proof in sorted(whole['verified'].items())]
         key = (states[0]['comm_hash'], _layout_key(states, hosts), senders, producers)
         now = states[0]['mono_ns']
         linked = (prior and prior[0] == key and prior[1] == op - 1
@@ -1465,6 +1544,9 @@ class RoleRun:
         # One transition cannot demonstrate inherited release skew. Use
         # ordinary arbitration until a matching service predecessor exists.
         if not linked:
+            if not producers:
+                self.release_seed = (key[0], op, senders, dict(
+                    detail, min_post_admission_service_ms=tail / 1e6))
             return
         # Raw launch ordering and release-relative votes have different
         # admission semantics. Do not combine either quorum with the other.

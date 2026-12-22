@@ -1,5 +1,5 @@
 """Intra-communicator exchange observations. No inter-host clock subtraction."""
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from statistics import median, quantiles
 
 
@@ -64,6 +64,29 @@ def _admission_fence(values, world_size):
     return hi + 6*median(deviations + [float('inf')]*unknown)
 
 
+def _idle_bounds(starts, previous):
+    """Bound cohort idle, including late host polls, without constructing an edge.
+
+    Start A <= actual release A <= observed completion A, on one rank.
+    For max(0,start B - release A) the two endpoint differences give an
+    enclosing interval. Median is monotone. MAD is bounded using the
+    maximum distance to either possible median. No inter-host subtraction.
+    """
+    if not previous or len(starts) < 3:
+        return None
+    lower, upper = {}, []
+    for r, stamp in starts.items():
+        begin = previous['starts'].get(r)
+        end = previous['ends'].get(r)
+        if not begin or not end or end < begin or stamp < begin:
+            return None
+        lower[r] = max(0, stamp-end)
+        upper.append(stamp-begin)
+    lo, hi = median(lower.values()), median(upper)
+    deviation = median(max(hi-a, b-lo) for a,b in zip(lower.values(),upper))
+    return lower, hi, 6*deviation
+
+
 def _history(values, floor=0):
     """An asymmetric upper tail is common with changing traffic matrices.
 
@@ -75,6 +98,25 @@ def _history(values, floor=0):
         return fence
     q1, _, q3 = quantiles(values, n=4, method='inclusive')
     return max(fence, q3 + 3*(q3-q1))
+
+
+def _admission_support(values):
+    """Upper bound on the outer quartile fence under one replacement.
+
+    Admission is a difference against a sampled completion. One displaced
+    boundary can make a short reference history look artificially tight.
+    For non-negative gaps, replacing the largest sample by zero minimizes
+    Q1. Replacing the smallest by an arbitrarily large sample maximizes Q3.
+    With at most four samples the inclusive Q3 can still touch that sample.
+    Compute the bound only for a prospective attribution.
+    """
+    if len(values) <= 4:
+        return float('inf')
+    ordered = sorted(values)
+    low = quantiles([0]+ordered[:-1], n=4, method='inclusive')[0]
+    # At least five samples: Q3 is determined before the final position.
+    high = quantiles(ordered[1:]+ordered[-1:], n=4, method='inclusive')[2]
+    return high + 3*(high-low)
 
 
 class Observations:
@@ -114,19 +156,22 @@ class Observations:
                 if self.terminal.setdefault(key, val) != val:
                     return True
             elif stage == 1:
-                # A held endpoint requires repeated snapshots without byte
-                # progress. Arrival order and identical duplicates are immaterial.
-                period = self.pending.get(key)
-                if not period or done > period[0]:
-                    self.pending[key] = [done,stamp,stamp,wait,wait]
-                elif done == period[0]:
-                    if stamp < period[1]:
-                        period[1], period[3] = stamp, wait
-                    if stamp > period[2]:
-                        period[2], period[4] = stamp, wait
+                self.observe_running(key, done, stamp, wait)
         if latest == 0:
             self.queued[r] = max(self.queued.get(r, 0), stamp)
         return False
+
+    def observe_running(self, key, done, stamp, wait):
+        # A held endpoint requires repeated snapshots without byte
+        # progress. Arrival order and identical duplicates are immaterial.
+        period = self.pending.get(key)
+        if not period or done > period[0]:
+            self.pending[key] = [done,stamp,stamp,wait,wait]
+        elif done == period[0]:
+            if stamp < period[1]:
+                period[1], period[3] = stamp, wait
+            if stamp > period[2]:
+                period[2], period[4] = stamp, wait
 
     @property
     def cells(self):
@@ -164,6 +209,84 @@ class Observations:
         return data,service
 
 
+def _matched_receivers(obs, src, spans, entry, factor):
+    """Only called after an independently exceptional admission.
+
+    Compare data-wait on each receiver to that receiver's positive,
+    no-smaller transfers with the same number of receive partitions.
+    A majority of ALL actual receivers must corroborate the same source.
+    Missing controls count against a majority. Never pool remote clocks.
+    """
+    support, receivers = [], 0
+    for r, span in spans.items():
+        if r == src:
+            continue
+        size, wait, _, parts = obs.terminal[r, 2*src+1]
+        if not size:
+            continue
+        receivers += 1
+        if span <= entry or not wait or obs.terminal[src, 2*r][0] != size:
+            continue
+        controls = []
+        for peer in spans:
+            if peer != r and peer != src:
+                length, ticks, _, n = obs.terminal[r, 2*peer+1]
+                if length >= size and n == parts:
+                    controls.append(ticks)
+        if len(controls) >= 4 and max(controls) > 0 and wait > factor*max(controls):
+            support.append(r)
+    if len(support) >= 2 and 2*len(support) > receivers:
+        return dict(positive_receivers=receivers, agreeing_receivers=sorted(support))
+
+
+def _paired_outlier(obs, late, factor):
+    """Local cross-check when late supply contaminates the domain maximum.
+
+    No comparison of clocks on different devices. On the sending device
+    require an isolated, credit-free service outlier even against the
+    slowest other transfer. On the receiver require the reciprocal data
+    wait to exceed both its robust upper tail and its slowdown criterion.
+    Only nonempty, at least equally large parts can serve as controls.
+    """
+    sent, received = defaultdict(list), defaultdict(list)
+    for (r, idx), (size, wait, service, parts) in obs.terminal.items():
+        peer = idx//2
+        if not size or r in late or peer in late:
+            continue
+        if idx % 2:
+            received[r, parts].append((size, peer, wait))
+        else:
+            sent[r, parts].append((service, size, peer, wait))
+    matches = {}
+    for (src, parts), values in sent.items():
+        if len(values) < 5:
+            continue
+        service, size, dst, credit = max(values)
+        if credit or not service:
+            continue
+        others = [s for s, _, p, _ in values if p != dst]
+        if (not max(others) or service <= factor*max(others) or
+                sum(b >= size and p != dst for _, b, p, _ in values) < 4):
+            continue
+        try:
+            nbytes, data, _, rx_parts = obs.terminal[dst, 2*src+1]
+        except KeyError:
+            continue
+        if nbytes != size:
+            continue
+        controls = [w for b,p,w in received[dst, rx_parts] if b >= size and p != src]
+        if len(controls) < 4:
+            continue
+        envelope = max(_history(controls), factor*median(controls))
+        if envelope <= 0 or data <= envelope:
+            continue
+        matches[src, dst] = dict(send_ticks=service, other_send_max=max(others),
+                                 receive_wait_ticks=data, receive_upper=envelope,
+                                 receiver_controls=len(controls), bytes=size)
+    # No arbitrary tie-breaking between several service candidates.
+    return matches if len(matches) == 1 else {}
+
+
 def _row(kind, comp, edges, evidence, *, provisional=False):
     service = {p for p,_ in edges}
     return dict(kind=kind, roots=sorted(service | set(comp)), compute_roots=sorted(comp),
@@ -180,7 +303,9 @@ class ExchangeTracker:
         self.floor = getattr(cfg,'baseline_ms',1)*1e6
         self.width = max(1,getattr(cfg,'baseline_rounds',100))
         self.baselines = {}
-        self.last = None
+        # Different agents can seal q+1 before the final delivery for q.
+        # Keep only unconsumed O(ranks) boundaries, never whole peer matrices.
+        self.predecessors = OrderedDict()
 
     def in_flight(self,x):
         o = x.probe
@@ -193,7 +318,7 @@ class ExchangeTracker:
             return
         data, edges = o.held(self.hang, missing, live=True)
         if (missing and missing == set(data) and all(len(a) >= min(2,x.n-1) for a in data.values())
-                and self.last and self.last['seq']+1 == x.seq):
+                and x.seq-1 in self.predecessors):
             kind = 'H1'
         elif not missing and edges and x.complete_rows():
             edges = {(p,r) for p,r in edges if x.rows[p,r//112*112][2*(r%112)]}
@@ -211,11 +336,15 @@ class ExchangeTracker:
         n, obs = x.n, x.probe
         baseline = self.baselines.setdefault(x.op, deque(maxlen=self.width))
         spans = {r: obs.ends[r]-x.starts[r] for r in x.starts}
-        prev = self.last
-        if prev and prev['seq']+1 != x.seq:
-            prev = None
-        self.last = dict(seq=x.seq, ends=obs.ends, path=[], roots=[], active=obs.active,
+        prev = self.predecessors.pop(x.seq-1, None)
+        current = dict(seq=x.seq, starts=x.starts, ends=obs.ends, path=[], roots=[], active=obs.active,
                          queued=obs.queued, lanes=set(range(n)), truncated=False)
+
+        self.predecessors[x.seq] = current
+        # Cap unresolved boundaries by both history length and rank footprint.
+        # An evicted predecessor is unknown, never replaced by a nearby one.
+        while len(self.predecessors) > max(2, min(self.width, 65536 // n)):
+            self.predecessors.popitem(last=False)
 
         # The cost of a normal exchange varies with the load matrix. Reference
         # the historical upper tail, not the fastest rank in this operation.
@@ -250,19 +379,60 @@ class ExchangeTracker:
         entry = self.factor*_history(admissions,self.floor) if admissions else float('inf')
         def exceptional(value,i):
             return value > self.factor*typical[i] and value > 0
-        late = {}
+        late, local_proof = {}, {}
         for src,gap in excess.items():
             if gap <= entry or gaps[src] <= self.factor*fence:
                 continue
             peers = [r for r in gaps if r != src and
-                     exceptional(obs.terminal[r,2*src+1][1],1) and
-                     spans[r] > entry]
+                     obs.terminal[r,2*src+1][0] and exceptional(obs.terminal[r,2*src+1][1],1)
+                     and spans[r] > entry]
             if len(peers) >= 2:
                 late[src] = gap
+            else:
+                proof = _matched_receivers(obs, src, spans, entry, self.factor)
+                if proof:
+                    local_proof[str(src)] = proof
+                    late[src] = gap
+        # A common, long stretch of work before admission shifts the
+        # center but need not increase dispersion. Measure the exceptional
+        # *residual* against both history and a worst-case cohort bound.
+        # Require distinct, stalled, positive-byte receive edges, and
+        # for brief excursions also a majority of directly comparable receivers.
+        # Missing FIFO relations never become propagation edges here.
+        bounds = None
+        certificates = {}
+        if (prev and exceptional(tails[1],1) and
+                any(value > entry and r not in late for r,value in gaps.items())):
+            bounds = _idle_bounds(x.starts,prev)
+        if bounds:
+            lower, center, spread = bounds
+            # The lower endpoints alone can look nearly synchronous even
+            # when the unknown completion instants have wide intervals.
+            # Screen cheaply here and certify residuals against the entire
+            # dispersion envelope below. Never scale the common work.
+            for src, elapsed in lower.items():
+                gap = elapsed-center-spread
+                if src in late or gap <= entry:
+                    continue
+                peers = {r for r in x.starts if r != src and spans[r] > entry and
+                         obs.terminal[r,2*src+1][0] and exceptional(obs.terminal[r,2*src+1][1],1)}
+                direct = peers.intersection(gaps)
+                limit = max(self.hang,entry) if gap >= self.hang else entry
+                waiting, _ = obs.held(limit, {src})
+                held = peers.intersection(waiting.get(src, ()))
+                if len(held) < 2 or (gap < self.hang and 2*len(direct) <= n):
+                    continue
+                late[src] = gap
+                certificates[str(src)] = dict(upper_center_ns=center, dispersion_ns=spread,
+                                               lower_idle_ns=elapsed, direct_peers=len(direct),
+                                               held_peers=len(held))
         edges = set()
         # Require two independent observations on the SAME directed edge.
         # Waiting for credits is inherited cost, never sender service.
-        for (r,idx),(size,credit,service,parts) in obs.terminal.items():
+        # Bound by the exact current maxima. An edge requires both strict
+        # inequalities, so skipping the scan here cannot change a verdict.
+        eligible = exceptional(tails[0],0) and exceptional(tails[1],1)
+        for (r,idx),(size,credit,service,parts) in (obs.terminal.items() if eligible else ()):
             if idx%2 or not size or not exceptional(service,0):
                 continue
             dst = idx//2
@@ -270,6 +440,30 @@ class ExchangeTracker:
             if (exceptional(receive[1],1) and min(spans[r],spans[dst]) > self.factor*self.floor
                     and service > credit):
                 edges.add((r,dst))
+        # Do not turn an unstable admission reference into an independent
+        # cause, or into the premise of a second, inferred service fault.
+        # Absolute hangs and independent service evidence retain their tests.
+        uncertain = {}
+        ambiguous = {}
+        if late:
+            support = self.factor*_admission_support(admissions)
+            for r in list(late):
+                cert = certificates.get(str(r))
+                # For an interval-derived candidate, compare like with like:
+                # the minimum possible *extra* delay must be exceptional
+                # against both historical excess and current uncertainty.
+                resolution = self.factor*cert['dispersion_ns'] if cert else 0
+                if late[r] < self.hang and late[r] <= max(support, resolution):
+                    uncertain[r] = late.pop(r)
+                    local_proof.pop(str(r), None)
+                    if cert and uncertain[r] <= resolution:
+                        ambiguous[str(r)] = certificates.pop(str(r))
+                    else:
+                        certificates.pop(str(r), None)
+        # Only a separately established late entrant opens this check.
+        # Never use terminal delay alone to establish a second cause.
+        paired = _paired_outlier(obs, late, self.factor) if late and not edges else {}
+        edges.update(paired)
         _,stuck = obs.held(self.hang,set())
         stuck.intersection_update(edges)
         if late or edges:
@@ -283,11 +477,24 @@ class ExchangeTracker:
             result['reason'] = 'independent admission delay' if not edges else (
                 'late admission plus independent sender stall' if late else
                 'sender service residual with reciprocal data wait')
+            if paired:
+                result['paired_service'] = next(iter(paired.values()))
+                result['confirmation_basis'] = 'independent admission and matched per-endpoint controls'
+            if late:
+                result['entry_scope'] = 'late_admission'
+            if local_proof:
+                result['matched_receivers'] = local_proof
+            if certificates:
+                result['admission_bounds'] = certificates
+                result['entry_excess_is_lower_bound'] = True
             if late and len(gaps) < n:
                 result['admission_unknown_ranks'] = sorted(set(range(n)) - set(gaps))
                 result['entry_excess_is_lower_bound'] = True
             result['entry_excess_ms'] = {str(k):v/1e6 for k,v in late.items()}
-            self.last.update(path=[x.seq],roots=result['roots'])
+            if uncertain:
+                result.update(candidate_ranks=sorted(uncertain), candidate_kind='S1',
+                              admission_reference_count=len(admissions))
+            current.update(path=[x.seq],roots=result['roots'])
             return result
         if prev and prev['path']:
             # Follow only a contiguous stream path on the SAME participant.
@@ -303,18 +510,30 @@ class ExchangeTracker:
                             obs.queued.get(r,0) > x.starts[r]]
                 path = prev['path']+[x.seq]
                 cut = prev['truncated'] or len(path)>32
-                self.last.update(path=path[:1]+path[-31:] if cut else path,
+                current.update(path=path[:1]+path[-31:] if cut else path,
                                  roots=prev['roots'],lanes=set(overlap),truncated=cut)
                 return dict(kind='propagation', roots=[], upstream_roots=prev['roots'],
-                            upstream_op_count=path[0],chain=self.last['path'],
+                            upstream_op_count=path[0],chain=current['path'],
                             chain_truncated=cut,
                             reason='same-stream predecessor outstanding at submission',
                             overlap_ranks=overlap,observed_overlap_ranks=observed,
                             provisional=True)
+        if uncertain:
+            # Keep the observation, but do not teach a disputed excursion as
+            # normal, advance its propagation chain or assign a rank as root.
+            return dict(kind='undetermined', roots=[], candidate_kind='S1',
+                        candidate_ranks=sorted(uncertain),
+                        admission_reference_count=len(admissions),
+                        entry_excess_ms={str(r):v/1e6 for r,v in uncertain.items()},
+                        admission_bounds=ambiguous,
+                        reason=('residual admission is not separated from release uncertainty'
+                                if ambiguous else 'admission history does not support a stable quartile fence'))
         baseline.append(profile)
 
     @staticmethod
     def _tails(obs):
+        if getattr(obs, 'sealed_tails', None) is not None:
+            return obs.sealed_tails
         tx = rx = credit = 0
         for (_,idx),(_,w,t,_) in obs.terminal.items():
             if idx%2:

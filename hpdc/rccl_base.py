@@ -128,7 +128,23 @@ COMMON += (
     "experiments/dense-online/tests/test_pressure.cc",
     "experiments/dense-online/tests/test_witness.cc",
 )
+COMMON += (
+    "ccld/analyzer/exchange_batch.cc",
+    "ccld/analyzer/exchange_batch.py",
+    "ccld/tests/test_ep_launch.py",
+    "ccld/tests/test_exchange_batch.py",
+    "ccld/tests/test_first_send.py",
+    "ccld/tests/test_sequence_scope.py",
+    "ccld/tests/test_stream_roles.py",
+    "ccld/tools/ep_launch.py",
+    "ccld/tools/megatron_sp.py",
+    "ccld/tools/seats.py",
+)
 NATIVE = (
+    "src/include/ccld_pp/ccld_plan_pool.inc",
+    "src/device/all_gather.h",
+    "src/device/primitives.h",
+    "src/device/reduce_scatter.h",
     "src/include/ccld_pp/ccld_peer.inc",
     "src/include/device.h",
     "src/device/sendrecv.h",

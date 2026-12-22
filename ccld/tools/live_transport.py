@@ -81,11 +81,12 @@ class NodeBuffer:
         self.stream_input = Counter()
 
     def observe_stream(self, raw):
-        # Transport counts tags once per completed Ring AllReduce. The
-        # analyzer checks binding, readiness and exposure separately.
+        # Count supported Ring completion tags. The analyzer validates
+        # binding, readiness and exposure separately.
         off = Event.reason.offset
         if (raw[off:off+13] != b'ring_wait_v1\0' or
-                raw[Event.op.offset:Event.op.offset+10].lower() != b'allreduce\0'):
+                raw[Event.op.offset:Event.op.offset+16].split(b'\0', 1)[0].lower()
+                not in (b'allreduce', b'allgather', b'reducescatter')):
             return
         bucket = self.stream_input
         bucket['rank_completions'] += 1
@@ -337,6 +338,14 @@ async def receive_rank(reader, writer, buffer):
                         buffer.bind_rank(process, rank_identity)
                 elif rank_identity not in ranks:
                     raise ValueError('event belongs to an unregistered rank')
+                # A validated exchange cannot publish a Dense frontier,
+                # complete a native wait, or update the topology. Preserve
+                # all records in arrival order. Archive and fan-out hooks
+                # must still observe the normal append and failure path.
+                if kind == 15 and buffer.trace is None and buffer.pathvector is None:
+                    buffer.records[buffer.end % len(buffer.records)] = raw
+                    buffer.end += 1
+                    continue
                 if kind != 15 and not (kind in (2, 4, 6) and op_count >> 63 and raw[99] & 0x20):
                     ranks[rank_identity] = max(ranks[rank_identity], op_count)
                 if kind == 6:
