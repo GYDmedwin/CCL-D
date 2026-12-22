@@ -1169,13 +1169,10 @@ static ncclResult_t addP2pToPlan(
   work->recvConnIndex = connIndex[0];
   work->recvOpCount = uint32_t(recvOpCount);
   work->ccldPeerLo = work->ccldPeerHi = 0;
-  if (comm->ccldState && ccldPpEnabled(comm)) {
+  if (plan->ccldReserved || (comm->ccldState && ccldPpEnabled(comm))) {
     const auto* tx = p2pTasks[1] ? &p2pTasks[1]->ccldEndpoint : nullptr;
     const auto* rx = p2pTasks[0] ? &p2pTasks[0]->ccldEndpoint : nullptr;
-    if (tx) ccldPpToPlan(comm, plan, *tx);
-    if (rx) ccldPpToPlan(comm, plan, *rx);
-    if ((tx && tx->peer == -1) || (rx && rx->peer == -1))
-      ccldBindPeerWork(comm, plan, work, tx, rx);
+    ccldAttachPeerWork(comm, plan, work, tx, rx);
   }
 
   struct ncclProxyOp proxyOps[2] = {};
@@ -2914,10 +2911,18 @@ static void getSuperNodeP2pPerPeerChannels(struct ncclComm* comm, ncclP2pInfo_t 
 // thus don't need a task.
 static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
   CcldPpEndpoint* endpoint = nullptr;
+  const CcldExchangeScope* declaration = nullptr;
   struct ncclKernelPlanner *planner = &comm->planner;
 
   if (info->coll == ncclFuncSend || info->coll == ncclFuncRecv) {
     int peer = info->root;
+    if (comm->ccldState) {
+      const auto* active = ccldExchangeContext();
+      if (active && active->comm == comm) {
+        const auto parent = currentParentP2p();
+        if (parent == P2pAllToAll || parent == P2pAllToAllv) declaration = active;
+      }
+    }
     ssize_t nBytes = info->count*ncclTypeSize(info->datatype);
     bool isSendNotRecv = info->coll == ncclFuncSend;
 
@@ -2925,7 +2930,7 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
     ncclGroupCommJoin(info->comm, ncclGroupTaskTypeCollective);
     struct ncclTaskP2p* p2p = ncclMemoryPoolAlloc<struct ncclTaskP2p>(&comm->memPool_ncclTaskP2p, &comm->memPermanent);
     p2p->ccldEndpoint = {};
-    if (comm->ccldState && ccldPpEnabled(comm)) endpoint = &p2p->ccldEndpoint;
+    if (declaration || (comm->ccldState && ccldPpEnabled(comm))) endpoint = &p2p->ccldEndpoint;
     p2p->func = info->coll;
     p2p->buff = (void*)info->recvbuff;
     p2p->count = info->count;
@@ -3138,7 +3143,16 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
   }
   // The first task in a fresh group sees a zeroed planner. Capture state
   // becomes valid only after registration of the stream above.
-  if (endpoint) ccldPpEnter(comm, info, endpoint);
+  if (declaration) {
+    // Match graph eligibility only after stream registration, exactly as
+    // for standalone P2P. Self traffic must never become a mesh candidate.
+    endpoint->peer = -2;
+    const int remote = info->root;
+    if (remote >= 0 && remote < comm->nRanks && remote != comm->rank &&
+        !ncclCudaGraphValid(comm->planner.capturingGraph)) {
+      ccldMarkChild(*declaration, remote, info->coll == ncclFuncSend, *endpoint);
+    }
+  } else if (endpoint) ccldPpEnter(comm, info, endpoint);
   return ncclSuccess;
 }
 

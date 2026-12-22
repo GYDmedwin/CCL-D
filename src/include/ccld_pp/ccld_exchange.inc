@@ -1,7 +1,7 @@
 // Included once after the private CcldState definition. Type 15 is separate
 // from Dense, PP, and the experimental MoE records (12-14). Each fragment
 // occupies one existing 2088-byte event. Never read device buffer contents.
-static thread_local CcldExchangeScope* ccldExchangeActive = nullptr;
+
 
 static CcldLogEvent ccldExchangeEvent(CcldState* s, uint64_t seq, uint64_t start,
                                      uint32_t source, uint32_t phase, uint64_t now) {
@@ -40,11 +40,10 @@ static void ccldExchangeRows(CcldState* s, uint64_t seq, uint64_t start, unsigne
 // Host-only plan coverage. A negative peer identifies a packed parent witness,
 // never a PP endpoint. One bit per direction and peer, 32 peers per mask.
 static bool ccldExchangeChild(ncclComm* comm, int peer, bool send, CcldPpEndpoint& out) {
-  const auto* a = ccldExchangeActive;
+  const auto* a = ccldExchangeContext();
   if (!a || a->comm != comm) return false;
   if (peer != comm->rank && peer >= 0 && peer < comm->nRanks) {
-    out = {a->serial, unsigned(peer)/32*32, a->start, 0,
-           uint64_t{1} << (2*(peer%32) + (send ? 0 : 1)), -1, nullptr, a->variable};
+    ccldMarkChild(*a, peer, send, out);
   }
   return true;
 }

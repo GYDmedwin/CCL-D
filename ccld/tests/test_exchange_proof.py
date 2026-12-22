@@ -1,7 +1,7 @@
 """Exchange controls with shifted clocks, sparse traffic and shuffled archives."""
 import unittest
 from ccld.analyzer.ccld_analyze import Config, analyze
-from ccld.analyzer.alltoall import replay
+from ccld.analyzer.alltoall import ExchangeBook, replay
 from ccld.analyzer.live import LiveAnalysis
 from ccld.tools.decode_ccld_binary import Event, decode_record
 
@@ -87,6 +87,56 @@ class ExchangeProofTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode_record(bytes(m))
 
+
+    def test_out_of_order_completion_preserves_exact_predecessor(self):
+        # Two pull batches finish in reverse order. Also cover the case
+        # where the older batch had not even started at the time of seal.
+        for n5 in (0, 1, len(list(fixture(5)))-1):
+            out = []
+            engine = LiveAnalysis(Config(hang_s=.5), out.append)
+            older = list(fixture(5))
+            for e in [e for e in base() if e['op_count'] < 5] + older[:n5] + list(fixture(6)) + older[n5:]:
+                engine.add(e)
+            rows = [e for e in fixture(7) if e['phase'] == 'declared']
+            for e in rows:
+                if e['rank'] != 1:
+                    engine.add(e)
+            for i in (0, 1):
+                for r in (2, 3):
+                    e = rows[r]
+                    engine.add(dict(e, phase='peer_snapshot', mask=1<<3,
+                                    peer_progress=[[3,1,1,0,i,0]],
+                                    mono_ns=e['mono_ns']+i*600000000))
+                engine.evaluate()
+            self.assertEqual([(r['kind'],r['op_count'],r['global_roots']) for r in out],
+                             [('H1',7,[3])])
+
+    def test_buffered_chain_and_pressure(self):
+        first = list(fixture(7, None, (1,2), 100))
+        next_op = list(fixture(8, duration=90))
+        out = []
+        book = ExchangeBook(out.append)
+        for e in base()+first[:-1]+next_op+next_op:
+            book.add(e)
+        self.assertEqual(book.ready, {('ab', 8, None)})
+        self.assertEqual(out, [])
+        book.add(first[-1])
+        self.assertEqual([r['kind'] for r in out], ['S2', 'propagation'])
+        self.assertEqual(out[-1]['chain'], [7,8])
+        self.assertEqual(book.cells, 0)
+        self.assertFalse(book.ready)
+
+        # A missing seal cannot pin an unbounded chain or supply a false edge.
+        for limit in (2, 4096):
+            out = []
+            book = ExchangeBook(out.append, max_ops=limit)
+            for e in base()+first[:-1]+next_op+list(fixture(9)):
+                book.add(e)
+                self.assertLessEqual(len(book.pending), limit)
+            book.close()
+            self.assertTrue(any(r.get('plan_coverage') == 'incomplete' for r in out))
+            self.assertFalse(any(r.get('roots') or r.get('kind') == 'propagation' for r in out))
+            self.assertFalse(book.ready or book.pending or book.cells or book.trackers)
 
     def test_inflight_zero_byte_progress_and_delayed_polls(self):
         # Only a sustained unfinished send, with a matching receiver spinning
@@ -178,6 +228,41 @@ class ExchangeProofTests(unittest.TestCase):
             a.evaluate()
         self.assertFalse(out)
 
+
+    def test_one_unreliable_admission_cannot_establish_a_cold_root(self):
+        # A cold excursion remains visible. The same arrival pattern with
+        # a supported reference can identify a rank, even on a single event.
+        for prior in range(2, 9):
+            start = [e for seq in range(1,prior+1) for e in fixture(seq)]
+            out = []
+            replay(start+list(fixture(prior+1,4,None,100)),out.append)
+            self.assertEqual(len(out),1)
+            if prior-1 <= 4:
+                self.assertEqual((out[0]['kind'],out[0]['roots']),('undetermined',[]))
+                self.assertEqual(out[0]['global_candidate_ranks'],[1])
+                self.assertEqual(out[0]['admission_reference_count'],prior-1)
+            else:
+                self.assertEqual((out[0]['kind'],out[0]['roots']),('S1',[4]))
+        # Absolute stalls and service witnesses have independent support.
+        for delay, edge, cfg, expected in [(700,None,Config(hang_s=.5),'H1'),
+                                            (100,(1,2),Config(),'S2')]:
+            rows = []
+            replay(list(fixture(1))+list(fixture(2))+list(fixture(3,4,edge,delay)),
+                   rows.append,cfg=cfg)
+            self.assertEqual([r['kind'] for r in rows],[expected])
+
+    def test_admission_fence_bounds_each_single_replacement(self):
+        from statistics import quantiles
+        from ccld.analyzer.exchange_progress import _admission_support
+        for size in range(5,20):
+            samples = [i*i for i in range(size)]
+            limit = _admission_support(samples)
+            self.assertLess(limit,float('inf'))
+            for i in range(size):
+                for z in (0,2,1000,10**15):
+                    changed = samples[:i]+[z]+samples[i+1:]
+                    q1,_,q3 = quantiles(changed,n=4,method='inclusive')
+                    self.assertLessEqual(q3+3*(q3-q1),limit)
 
     def test_history_fence_covers_asymmetric_healthy_tail(self):
         from ccld.analyzer.exchange_progress import _history

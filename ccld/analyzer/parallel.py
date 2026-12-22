@@ -44,7 +44,8 @@ def _decode_coalesced(records, indices, keep_wait_snapshots=False, hang_ns=None)
             earlier = pending.get(stream, {}).pop(key, ())
             # PP pairing and plan-completion fences require both endpoints
             # of the lifecycle, even when one pull contains an entire operation.
-            keep_entry = (event.get('native_p2p') or
+            keep_entry = (any(prev.get('_sequence_scope') for _, prev in earlier) or
+                          event.get('native_p2p') or
                           event.get('coverage') in ('completion_only', 'plan_completion_only'))
             # Preserve pre-completion progress when the same batch can
             # contain an entire timeout. A first sample may have arrived

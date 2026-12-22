@@ -206,6 +206,62 @@ python3 -B -c 'from ccld.tools.decode_async_wait import _scan; assert _scan; pri
 - `overlapping_pulls` 是前一轮处理期间开始拉取的轮数。`shared_bytes` 和 `pipe_bytes` 分别是域分析进程通过共享内存和管道收到的原始字节数。`fetch_wait_s` 是主循环未被其他处理掩盖的等待时间，`dispatch_s` 和 `decision_s` 分别统计分发和处理阶段的墙钟耗时。
 - 报告 `coverage_gap`、游标已经越过保留区或进程提前退出时，该段证据不完整。不能把零告警理解为全部健康。优先核实中央 CPU 和链路余量，确认有多个活跃通信域后再分配并行进程。仅扩大节点缓冲可以容忍短时突发，持续生产速度超过消费速度仍会覆盖。
 
+### MoE 高并发下的计划槽
+
+开启 `NCCL_CCLD_ALLTOALL_ENABLE=1` 后，保留原来的启动命令即可使用自动扩容。一个计划槽跟踪一个尚未完成核对的 RCCL 执行计划。一次交换可能拆为多个计划，多个交换也可能共用一个计划。不能用模型层数或专家数直接换算槽数。
+
+- 可用 HSA 主机内存池时，每个启用交换观测的通信域从 32 槽起步。占用达到一半后，后台线程尝试分配下一页。旧页地址保持不变，设备完成且最后一份证据复制完毕后才可复用该槽。
+- 连续低负载时，后台逐页释放空闲尾页的映射内存，默认观察 8 个心跳窗口。保留槽的元数据与事件，以便再次扩容。仍在使用、完成状态不明或已隔离的槽均不能回收。
+- 正常使用无需设置 `NCCL_CCLD_EP_PLAN_SLOTS`。该值是每个通信域的上限，范围 32 到 1024，默认 1024。已有启动脚本若写死 32，会限制自动扩容。可先取消这个设置。无可用 HSA 主机内存池时，仅在注册阶段按预算尝试固定分配。
+- 计划页和帧池共用进程预算 `NCCL_CCLD_PROCESS_BUDGET_BYTES`。默认不另设进程总额，设置时请填写十进制字节数。该预算覆盖申请的存储，不代表进程 RSS。滚动文件上限与此独立。
+- 验收时可临时打开 `NCCL_DEBUG=INFO` 和 `NCCL_DEBUG_SUBSYS=INIT`。在通信域退出日志中查找 `CCL-D EP plans`。用 `active_max` 对照 `capacity_max`，查看 `grows`、`trims` 与 `elastic`。分配失败会计入 `failed`，申请不到槽会计入 `misses`。若出现 `p2p_plan_capacity`、映射失败或覆盖缺口，保留日志并按证据不全处理。仅凭训练完成或无告警无法证明采集完整。
+
+跨节点上报可能乱序。分析器按同一通信域内的交换序号保留前驱边界。在前驱仍未收齐时，后继的最终结论可能延后。出现证据缺口时，请先检查覆盖情况，不要按日志行顺序推断最初的异常成员。
+
+**入场晚到的证据要求**　同一通信域和交换类型下，先比较每个成员相对于本地前驱完成时刻的额外等待，再核对接收端是否实际等待该成员的数据。对于短时晚到，分析器还检查当一条历史样本不可靠时，结论能否成立。少于 5 条有效入场参考时，无法给出这一四分位上界。若有晚到迹象，则保留 `candidate_kind=S1`、候选成员和已有参考数，不把它升级为独立根因。显式设置过小的 `--baseline-rounds` 会限制这项能力。持续缺席和有独立证据的发送停滞仍单独核对。
+
+**如何看未注入的晚到**　请在完整 JSONL 中一起看 `kind`、`candidate_kind`、`global_candidate_ranks`、`entry_excess_ms` 和 `reason`。出现 `kind=undetermined` 和 `candidate_kind=S1` 时，保留成员与晚到证据，根因数组为空。不能因为没有人工注入就排除真实抖动。也不能仅凭晚到把硬件判为故障。建议用同机成员的入场时刻作交叉检查，再核对主机调度、算子初始化和设备日志。不要直接相减不同节点的本地时间。
+
+若前驱只知道提交和完成的边界，分析器还会比较扣除共同等待后的最小额外等待与当轮观测的不确定范围。当两者无法区分时，检查 `admission_bounds` 中的上下界信息。`entry_excess_ms` 为模型估计的额外等待，键为组内成员号，不能当作实测的同机入场时间差。以下命令从完整记录中找出保留的 S1 候选。
+
+```bash
+jq -c 'select(.category == "exchange" and .candidate_kind == "S1")
+  | {comm_hash, op_count, kind, global_candidate_ranks, entry_excess_ms, reason}' analysis.jsonl
+```
+
+### 可选的在线性能配置
+
+本轮 64 卡验收在原厂和在线两组都显式设置了 `RCCL_P2P_BATCH_ENABLE=0`。若需复现，可在两组启动训练前同时设置。该开关会改变 RCCL 小消息调度，请勿只改其中一组。已有作业可保留原有选型，另外复测收发覆盖和步时。
+
+完成基础部署后，可在每台节点使用同一套设置。先为中央分析器构建[批量解码模块](../../ccld/ALLTOALL.md#逐对端批量解码)。线上训练和原厂对照要使用相同的训练核、模型、并行方式和输入。
+
+```bash
+export NCCL_CCLD_ALLTOALL_ENABLE=1
+export NCCL_CCLD_WAIT_ENABLE=1
+export NCCL_CCLD_COMMON_PROBE=1
+export NCCL_CCLD_EP_DEMAND_PROBE=1
+export CCLD_BACKGROUND_REPORTING=1
+unset NCCL_CCLD_EP_PLAN_SLOTS
+```
+
+公共探测和按需唤醒默认关闭。按需路径需要支持复用完成事件、开启公共探测并且没有单独开启 PP 端点记录。条件不满足时沿用常规轮询。需要跟踪流水线收发的任务应保留 PP 采集。后台报告选项降低辅助进程的 CPU 调度优先级，需同时检查积压。
+
+如需固定 CPU 布局，以下 Linux 示例适用于每节点 8 个进程、每卡至少 5 个可用本地物理核、各进程设备可见顺序相同的环境。每个进程使用 4 个训练核，另留 1 个核供观测线程使用。已由平台绑核的作业请勿叠加。使用前按第 4 节设置本机地址、节点序号、共享目录、训练主机和端口。各节点替换末行的训练入口及参数。
+
+```bash
+export PYTHONPATH="$CCLD_HOME${PYTHONPATH:+:$PYTHONPATH}"
+export CCLD_EP_CORES_PER_RANK=5
+python3 -m ccld.tools.ep_launch node --nproc 8 --online -- \
+  python3 "$KIT/ccld_run.py" online --nodes "$NNODES" --index "$I" \
+    --run "$CCLD_RUN" --bind "$IP" --records 524288 \
+    --analyzer-arg=--poll-s=0.05 --analyzer-arg=--baseline-scope=signature -- \
+  torchrun --nnodes="$NNODES" --node-rank="$I" --nproc-per-node=8 \
+    --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+    --module ccld.tools.ep_launch rank -- python3 train.py
+```
+
+请把 `NNODES` 设为训练节点总数。原厂配对时在干净环境中保留两层 `ep_launch` 和相同的训练命令，去掉 `--online` 及中间的 `ccld_run.py` 命令，不加载 CCL-D 库。核数不足或拓扑校验失败时，去掉两层绑定包装，按第 4 节的常规方式启动。上例的拉取周期和缓冲容量均为示例。请核对 `CCLD_PULL_STATS` 中最终积压，并检查 `analysis.jsonl` 的通信域缺口和各操作完成数。
+
 ## 05  离线训练，滚动保留最近的通信
 
 随附启动器默认只留最近 4096 次通信，每节点为滚动存储预留 256 MiB。默认每节点只启动一个记录进程。若需训练时自动分析滚动文件，加 --watch，见第 10–11 节。手工预加载时可按本节配置自动滚动。
@@ -459,6 +515,16 @@ python3 "$KIT/rolling.py" export "$CCLD_RUN/export-01" > "$CCLD_RUN/export-01.js
 > 滚动模式保留注册与映射、入场、进度、方向性等待、结束状态和最新心跳。在途操作会暂缓回收。预算无法容纳关键记录、发生中断或缺少成员时，先检查完整性。窗口外历史会淘汰，回放会重新学习基线。
 
 ## 10  边训练边分析滚动文件
+
+### Watch 遇到文件锁时如何处理
+
+常驻 Watch 读取滚动库时，若遇到短时事务锁或 SQLite 读锁冲突，会退避重试。持续竞争超过 5 秒也可继续等待。保留同一进程即可，不要重启训练，也不要删除锁文件。
+
+1. 若日志显示 `CCLD_WATCH_WAITING`，查看运行目录的 `watch-status.json`。在运行中，`state=waiting_for_lock` 表示仍在等待，`reader_load.waiting_on` 给出受阻来源。此时不能把旧结果视为已追上训练。
+2. 受阻批次不会提前推进分析游标和回收确认。锁释放后检查 `CCLD_WATCH_RESUMED`、游标推进、`last_caught_up` 和 `coverage_ok`。结束时检查 `state=finished`、各来源的 `cursor` 与 `committed` 一致，并核对 `watch.jsonl`。
+3. Watch 仍为单实例。第二个 Watch 争用作业锁、数据库损坏、I/O 错误和一次性回放失败仍会报告错误。若等待超出滚动保留能力且记录已被淘汰，会报告覆盖缺口。等待重试不能恢复已经删除的证据。
+
+### 常驻模式的使用
 
 在原离线命令上加 `--watch`。每台训练机写入一个滚动库，节点 0 启动一个常驻分析器，从共享目录读取已提交的新批次。训练进程无需配置 CCL-D 的 TCP 地址。直接预加载时，也可以另开终端启动 `follow.py`。同一作业只运行一个常驻分析器。
 
@@ -918,12 +984,30 @@ export CCLD_DOMAIN_MAP="$map_dir/groups.json"
 
 - 规则布局的 `member_layout` 仅表示已验证的全局成员集合和作业规模唯一匹配。支持 TP、PP、DP、CP、EP，以及在对应配置下的 DP_CP、ETP 和 EDP。EP 使用独立的专家并行网格。专家 TP 不同时加 `--expert-tp`。不规则分组应使用下述显式映射。
 - 本次运行已登记的轴显示为 `registered_axis`。如有准确的组表，可把本次运行中的 `comm_hash`、轴和按组内序排列的全局成员写入 JSON，匹配结果标为 `communicator_map`。下例数值仅展示格式。不要跨作业复用哈希或操作序号。
-- 在 Megatron 里，SP 常复用 TP 组。只在准确登记了序列并行操作的组和操作序号、且操作属于 AllGather 或 ReduceScatter 时，额外标注 `parallel_operation=SP`。普通 TP 操作保留 TP 标注。
+- 在 Megatron 里，SP 常复用 TP 组。可以手动登记序列并行操作的组和操作序号，也可以使用下文的可选启动模块自动标记。对有证据的 AllGather 或 ReduceScatter 额外标注 `parallel_operation=SP`。普通 TP 操作保留 TP 标注。
 - 缺少证据显示 `unknown`，多个轴均符合时会列出 `domain_candidates`。查看 `domain_source` 区分未登记、布局冲突和映射文件错误。不要根据 Rank 编号、Ring/Tree 算法或通信操作类型推测并行域。
 
 ```json
 {"world_size":8,"groups":[{"axis":"TP","comm_hash":"0123456789abcdef","ranks":[4,5,6,7],"sp_ops":[152,160]}]}
 ```
+
+### Megatron 序列并行标注
+
+Megatron 的序列并行（SP）通常复用张量并行（TP）进程组。结果保留 `parallel_domain=TP`，再用 `parallel_operation=SP` 标识具体的序列并行操作。仅凭组成员、消息尺寸和 AllGather 或 ReduceScatter 的名称无法区分调用用途。
+
+1. 使用同一版本的 CCL-D RCCL 和 Python 分析器。请重新编译 RCCL，并确认训练进程已通过 `LD_PRELOAD` 加载。继续使用原有的在线或滚动离线采集配置。
+2. 在每台机器上把仓库根目录加入 `PYTHONPATH`。保留原本的 torchrun 参数和训练参数，在训练脚本路径之前插入 `--module ccld.tools.megatron_sp`。若外面有 `ccld_run.py`，只替换它的 `--` 之后的训练命令。不要在启动器或单独的分析器上单独执行该模块。
+
+```bash
+export PYTHONPATH="$CCLD_HOME${PYTHONPATH:+:$PYTHONPATH}"
+torchrun --nproc-per-node=8 --module ccld.tools.megatron_sp \
+  /path/to/pretrain_gpt.py --sequence-parallel --tensor-model-parallel-size 8 "$@"
+```
+
+3. 训练脚本和 `--sequence-parallel` 等选项由训练方按原有配置提供。上例只展示插入位置。封装器不会替模型开启 SP，其他通信域的标注继续按本次作业的 `CCLD_DOMAIN_MAP` 配置。
+4. 当所有成员在同一操作上都留下已验证的 SP 调用标记，且全局 rank 映射有效时，查看 `operation_source=megatron_scope` 和 `sequence_members`。例如八成员 TP 域的完整证据是 `sequence_members=8`。H1 缺席时可能只显示 `sequence_status=partial`、`observed_operation=SP` 和已入场成员数，此时尚无法确认缺席者执行了该调用。结果只在原有诊断行上补充字段，不为每个健康操作另写一条告警。
+
+自动标注覆盖适配器识别的 Megatron-Core eager 序列并行映射及线性层入口。已在 0.15.0 与 0.19.2 上检查常用路径。模块按调用位置和有序成员校验，仅作用于当前线程的单次提交，退出或异常时恢复原状态。未知调用、自定义融合算子、其他框架、图重放或无法核实的映射均不能保证自动标注。若仅替换动态库，或使用旧库、旧记录，仍可按上文提供准确的 `sp_ops`。没有语义证据时保留普通通信信息。
 
 ### 训练异常退出后保留已提交的证据
 
@@ -942,4 +1026,14 @@ echo "exit=$rc  evidence=$incident/evidence.jsonl"
 
 ### 如何理解 S2 和 S3
 
+同机 Ring AllGather 和 ReduceScatter 的混合故障判定需要按签名分组并开启方向性等待分析（`--baseline-scope signature --ring-wait-phases`）。遇到 `method=rank_local_admission_and_ring_suffix` 时，`compute_roots` 表示多个操作中相对各自上一轮完成时刻反复延迟提交的成员，`communication_roots` 表示所有输入就绪后仍有独立方向性等待证据的成员。前者不能直接证明某个计算核或某张卡损坏。若短阻塞在全员就绪前解除，没有足够的独立证据时，输出可能只包含可以确认的一侧。SP 标签只描述调用语义，不参与投票。
+
 跨机 Ring AllReduce 的同一批 Rank 可能带着上一轮的完成时差进入下一轮。分析器在每个 Rank 的本地单调时钟上计算“本次提交减上次完成”，再与同类健康间隔对照。入场晚需要接收方的直接等待证据，通信慢还要有所有成员可入场后的双侧方向等待证据。证据缺失、操作不连续、拓扑或责任主体改变时，独立确认重新计数。采样重复不增加独立操作票数。短突发的开头可能先报候选，请把当次确认、后续追认和待定分开统计。
+
+## 逐对端批量解码和首段服务观测
+
+使用 RCCL 原生 AllToAll 或 AllToAllv 的训练，可按[对端观测说明](../../ccld/ALLTOALL.md#逐对端批量解码)在分析机器上单独编译可选的批量解码器。启动接口和原始记录格式保持不变。请保持两个软件组件来自同一次构建，升级后重启分析器。`CCLD_PULL_STATS` 中的 `dispatch_s` 是整次运行在本地分发和解码上累计花费的秒数。训练开销请单独用相同模型与资源的训练步时衡量。
+
+启用方向等待、按签名建立动态基线并指定 `--ring-wait-phases` 后，同机 Ring/Simple 的 AllGather 和 ReduceScatter 还可以核实独立的首次发送延迟。首段只覆盖非空、无发送信用等待、有双端拓扑和方向响应的路径。跨通道缺证、设备时钟倒退、入场证据不足或等待可由输入排队解释时，不据此新增通信根因。每个设备仅与自身健康样本比较。只有重复观测满足要求时，才会在 `first_send_proof` 中输出证据。此项不要求手工标注 SP，SP 语义标注另见 Megatron 小节。它不适用于 AllToAllv 或跨机 GPU 时间比较。
+
+多名成员的进度都为零时，若已启用方向性观测且其中有人缺少实际执行证据，报告 `candidate_ranks` 待核实。请保留 `undetermined` 和后续恢复记录，勿把候选解释成已确认故障。

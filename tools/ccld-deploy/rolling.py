@@ -186,8 +186,16 @@ def tag_for(comm, rank):
     return f"{comm:016x}/{rank}"
 
 
+class TransactionSlotBusy(TimeoutError):
+    """Only contention on the sidecar read lock. No SQLite snapshot has started."""
+
+    def __init__(self, node):
+        self.node = node
+        super().__init__(f"{node}: rolling transaction slot busy")
+
+
 @contextlib.contextmanager
-def transaction_slot(path, writer=False):
+def transaction_slot(path, writer=False, *, timeout=5.0):
     """Serialize short read snapshots with commits before acquiring SQLite locks.
 
     Avoid cross-client shared-to-exclusive upgrades on network filesystems.
@@ -195,7 +203,7 @@ def transaction_slot(path, writer=False):
     SQLite itself stays locked normally, even if a client ignores this guard.
     """
     with path.with_suffix(".txn").open("r+b" if writer else "rb") as guard:
-        until = time.monotonic() + 5
+        until = time.monotonic() + timeout
         while True:
             try:
                 mode = fcntl.LOCK_EX if writer else fcntl.LOCK_SH
@@ -203,6 +211,8 @@ def transaction_slot(path, writer=False):
                 break
             except BlockingIOError:
                 if time.monotonic() >= until:
+                    if not writer:
+                        raise TransactionSlotBusy(path.parent.name) from None
                     raise TimeoutError("No progress acquiring rolling transaction slot")
                 time.sleep(0.003 if writer else 0.01)
         yield
@@ -1065,6 +1075,33 @@ def exchange_gap(row):
     return (row.get("category") == "exchange" and
             (row.get("exchange_status") not in ("consistent", "byte_mismatch", "candidate")
              or row.get("unknown_edges", 0) or row.get("plan_coverage") == "incomplete"))
+
+
+def exchange_update(row, pending):
+    """Only final, matching evidence may retire a provisional online cut."""
+    if row.get("category") != "exchange":
+        return False
+    comm, op, seq = row.get("comm_hash"), row.get("op"), row.get("op_count")
+    valid = (isinstance(comm, str) and bool(comm) and type(seq) is int and seq > 0
+             and op in ("AllToAll", "AllToAllv"))
+    key = (comm, op, seq)
+    if row.get("exchange_status") == "pending":
+        if not (valid and row.get("provisional") is True and row.get("kind") in ("H1", "H3")
+                and row.get("plan_coverage") == "pending" and row.get("evidence_scope") == "peer_progress"):
+            return True
+        pending.add(key)
+        return False
+    if exchange_gap(row):
+        return True
+    if valid and key in pending:
+        expected = row.get("expected_directions")
+        if (row.get("exchange_status") != "consistent" or row.get("plan_coverage") != "remote_plans_observed"
+                or row.get("peer_coverage") != "complete" or type(expected) is not int or expected <= 0
+                or row.get("observed_directions") != expected or row.get("unknown_edges") != 0
+                or row.get("mismatch_count") != 0):
+            return True
+        pending.remove(key)
+    return False
 
 
 def review(base, n, extras, export=None):

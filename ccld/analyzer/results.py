@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from collections import Counter
+from collections import Counter, OrderedDict
 from functools import lru_cache
 from pathlib import Path
 
@@ -13,8 +13,8 @@ RANK_LISTS = ('roots', 'upstream_roots', 'overlap_ranks', 'observed_overlap_rank
               'communication_candidates', 'candidate_ranks', 'single_rank_cover', 'missing_ranks', 'unknown_ranks', 'late_entry_ranks', 'confirmed_input_ranks', 'admission_unobserved_ranks', 'local_entry_outliers',
               'data_wait_observers', 'progress_tie')
 HEAD = ('kind', 'global_roots', 'roots', 'comm_hash', 'op_count', 'category',
-        'parallel_domain', 'domain_source', 'domain_candidates', 'parallel_operation',
-        'rank_mapping_status', 'rank_scope', 'group', 'candidate_kind', 'rank', 'global_rank')
+        'parallel_domain', 'domain_source', 'domain_candidates', 'parallel_operation', 'operation_source',
+        'sequence_members', 'sequence_status', 'observed_operation', 'rank_mapping_status', 'rank_scope', 'group', 'candidate_kind', 'rank', 'global_rank')
 INTERMEDIATE = {'detected', 'group_candidate', 'skipped', 'resolved', 'overlapping_wait'}
 
 
@@ -106,6 +106,7 @@ def parallel_domain(item, comm, mapping, world):
 class RankMaps:
     """One training job. Resolve only complete, injective communicator maps."""
     def __init__(self, path=None):
+        self.sequence = OrderedDict()
         self.size, self.world, self.members, self.conflicts = {}, {}, {}, set()
         if path:
             data = json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=unique_pairs)
@@ -117,6 +118,54 @@ class RankMaps:
                     raise ValueError(f'invalid or duplicate global ranks for {comm}')
                 self.members[comm] = dict(enumerate(ranks))
                 self.size[comm] = len(ranks)
+
+    def observe_sequence(self, event, limit=None):
+        """Keep a bounded bitmap in live mode. Offline evidence shares the input lifetime."""
+        if (event.get('event') != 'entered' or event.get('_sequence_scope') != 'SP'
+                or event.get('op') not in ('AllGather','ReduceScatter')):
+            return
+        c, seq = str(event['comm_hash']), event['op_count']
+        n, rank = event['world_size'], event['rank']
+        if not (type(seq) is int and seq > 0 and valid_rank(rank)
+                and type(n) is int and 1 < n <= 2**20 and rank < n):
+            return
+        key = c, seq
+        table = getattr(self, 'sequence', None)
+        if table is None:
+            self.sequence = table = OrderedDict()
+        info = (event['op'].lower(), n)
+        sig, mask = table.get(key, (info, 0))
+        # Conflicting or duplicate entries invalidate just this operation.
+        bit = 1 << rank
+        table[key] = (sig, -1 if sig != info or mask & bit else mask | bit)
+        if limit is not None and len(table) > limit:
+            table.popitem(last=False)
+
+    def sequence_label(self, row, c, mapping):
+        """A group's layout alone cannot tell SP and TP apart."""
+        proof = getattr(self, 'sequence', {}).get((c, row.get('op_count')))
+        if not proof or not mapping:
+            return
+        (kind, n), mask = proof
+        profile = row.get('operation_profile') or {}
+        actual = str(profile.get('op', row.get('op', ''))).lower().replace('_','')
+        if (n != len(mapping) or mask < 0 or (actual and actual != kind)
+                or row.get('parallel_domain') not in ('TP', 'unknown')
+                or row.get('domain_source') in ('conflict', 'invalid_map')
+                or ('domain_candidates' in row and 'TP' not in row['domain_candidates'])):
+            row.pop('parallel_operation', None)
+            row['sequence_status'] = 'conflict'
+            return
+        if mask == (1 << n) - 1:
+            row.update(parallel_domain='TP', parallel_operation='SP',
+                       operation_source='megatron_scope', sequence_members=n)
+            if row.get('domain_source') in ('unregistered', 'ambiguous', 'world_unverified'):
+                row['domain_source'] = 'megatron_scope'
+                row.pop('domain_candidates', None)
+        elif row.get('kind') == 'H1':
+            # Never ascribe an unsubmitted call to a missing participant.
+            row.update(sequence_status='partial', observed_operation='SP',
+                       sequence_members=bin(mask).count('1'))
 
     def observe(self, e):
         c = str(e['comm_hash'])
@@ -172,9 +221,15 @@ class RankMaps:
                     status, mapping = 'conflict', None
                     break
         row = dict(item, rank_scope='communicator', rank_mapping_status=status)
-        for name in ('domain_candidates', 'parallel_operation'):
+        for name in ('domain_candidates', 'parallel_operation', 'operation_source',
+                     'sequence_members', 'sequence_status', 'observed_operation'):
             row.pop(name, None)
         row.update(parallel_domain(row, c, mapping, self.world.get(c)))
+        self.sequence_label(row, c, mapping)
+        if row.get('channel_witnesses'):
+            row['channel_witnesses'] = [
+                dict(w, global_rank=mapping.get(w['rank']) if mapping and valid_rank(w.get('rank')) else None)
+                for w in row['channel_witnesses']]
         if row.get('stalled_edges'):
             row['stalled_edges'] = [dict(edge,
                     global_src=mapping.get(edge['src']) if mapping else None,
@@ -199,7 +254,7 @@ def compact(row):
     if row.get('category') == 'exchange':
         for k in ('exchange_status', 'op', 'plan_coverage', 'peer_coverage', 'stalled_edges',
                   'upstream_op_count', 'upstream_roots', 'global_upstream_roots', 'chain', 'chain_truncated', 'mismatch_edges', 'mismatch_count',
-                  'mismatch_edges_omitted', 'single_rank_cover', 'global_single_rank_cover', 'missing_records'):
+                  'mismatch_edges_omitted', 'single_rank_cover', 'global_single_rank_cover', 'missing_records', 'first_unobserved'):
             if k in row:
                 header[k] = row[k]
     for k in ('reason', 'baseline_warning', 'entry_check', 'evidence_scope', 'method', 'provisional', 'confirmation_basis', 'input_origin', 'input_boundary', 'service_status',

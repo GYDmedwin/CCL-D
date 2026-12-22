@@ -16,5 +16,11 @@ struct CcldExchangeScope {
   CcldExchangeScope(const CcldExchangeScope&) = delete;
   CcldExchangeScope& operator=(const CcldExchangeScope&) = delete;
 };
+// Only the declaring thread may borrow this pointer. The caller must
+// materialize the stable identifiers before leaving task construction.
+__attribute__((visibility("hidden"))) inline CcldExchangeScope*& ccldExchangeContext() {
+  static thread_local CcldExchangeScope* current = nullptr;
+  return current;
+}
 void ccldInspectMesh(ncclComm*);
 #endif

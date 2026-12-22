@@ -1,5 +1,6 @@
 """Use admission and liveness evidence in the clock domain that produced it."""
 from collections import defaultdict
+from struct import Struct
 from operator import itemgetter
 
 if __package__ and '.' in __package__:
@@ -7,6 +8,18 @@ if __package__ and '.' in __package__:
 else:
     # Offline JSONL analysis also runs as an independent script.
     _ChannelMetrics = None
+
+
+_RING_WAITS = Struct('<8xQQ32x')
+
+
+def _ring_activity(channels):
+    # Opening a mutable view would invalidate the progress fast path.
+    if type(channels) is _ChannelMetrics and channels._decoded is None:
+        return any(data or credit for data, credit in
+                   _RING_WAITS.iter_unpack(channels.wait_payload or b''))
+    return any(ch.get('wait_data_spins') or ch.get('wait_credit_spins')
+               for ch in channels)
 
 
 def entry_time(event):
@@ -186,10 +199,11 @@ class ProgressHistory:
     Different long plateaus cannot safely be combined after recovery. A
     live cut can still prove a new plateau from its own latest observations.
     """
-    __slots__ = ('key', 'start', 'last', 'vector', 'plateau', 'first_timeout', 'invalid', 'multiple', '_payload', '_active')
+    __slots__ = ('key', 'start', 'last', 'vector', 'plateau', 'plateau_wait', 'first_timeout', 'invalid', 'multiple', '_payload', '_active')
 
     def __init__(self):
         self.key = self.last = self.vector = self.plateau = self.first_timeout = None
+        self.plateau_wait = False
         self.invalid = self.multiple = False
         self._payload = self._active = None
 
@@ -230,6 +244,8 @@ class ProgressHistory:
             if self.plateau is not None and self.plateau[0] != self.start:
                 self.multiple = True
             self.plateau = (self.start, stamp, vector)
+            # Preserve evidence at the plateau, not at a later completion.
+            self.plateau_wait = bool(sample.get("wait_probe") and _ring_activity(channels))
         if self.first_timeout is None and stamp - start >= threshold_ns:
             self.first_timeout = stamp
         self.last = stamp
@@ -368,6 +384,7 @@ def stalled_interval(states, hosts, threshold_ns, previous, samples, *, active=F
         channels = [dict(id=cid, tree_parent=p, send_count=s, recv_count=r)
                     for cid, (p, s, r) in counts.items()]
         frozen[rank] = dict(end, event='snapshot', mono_ns=stamp,
+                            _plateau_wait=samples[rank].plateau_wait,
                             duration_ns=stamp - end['start_mono_ns'], channels=channels)
     width = min(hi - lo for lo, hi in groups.values())
     if width < threshold_ns:

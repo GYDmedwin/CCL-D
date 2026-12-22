@@ -30,6 +30,78 @@ def load(p):
     return json.loads(p.read_text())
 
 
+def read_busy(exc):
+    if isinstance(exc, rolling.TransactionSlotBusy):
+        return True
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    msg = str(exc).lower().partition(":")[0]
+    return msg in ("busy", "locked", "database is locked", "database is busy",
+                   "database table is locked", "database schema is locked")
+
+
+class ReadWait:
+    """Retry an entire live read barrier. No partial batch can advance the checkpoint."""
+
+    def __init__(self, stats, stopped, live):
+        self.stats, self.stopped, self.live = stats, stopped, live
+        self.since = None
+        self.stats.update(lock_retries=0, lock_wait_ms=0, lock_reports=0)
+
+    def pause(self, exc, start):
+        if not self.live or not read_busy(exc):
+            raise exc
+        now = time.monotonic()
+        if self.since is None:
+            self.since = start
+            self.next_report = start + 5
+        self.stats["lock_retries"] += 1
+        delay = now - self.since
+        report = now >= self.next_report
+        if report:
+            self.stats["lock_reports"] += 1
+            self.next_report = now + 5
+            node = getattr(exc, "node", "sqlite")
+            self.stats["waiting_on"] = node
+            self.stats["current_wait_ms"] = round(delay * 1000)
+            print(f"CCLD_WATCH_WAITING source={node} seconds={delay:.2f} retrying",
+                  file=sys.stderr, flush=True)
+        if not self.stopped():
+            time.sleep(min(0.5, 0.05 + delay / 20))
+        return report
+
+    def resumed(self):
+        if self.since is None:
+            return
+        delay = time.monotonic() - self.since
+        self.stats["lock_wait_ms"] += round(delay * 1000)
+        self.since = None
+        if self.stats.pop("waiting_on", None) is not None:
+            self.stats.pop("current_wait_ms", None)
+            print(f"CCLD_WATCH_RESUMED seconds={delay:.2f}", file=sys.stderr, flush=True)
+
+    def initial(self, action):
+        # No checkpoint exists yet. Do not fabricate a cursor to report a wait.
+        while True:
+            start = time.monotonic()
+            try:
+                value = action()
+            except (rolling.TransactionSlotBusy, sqlite3.OperationalError) as exc:
+                self.pause(exc, start)
+                if self.stopped():
+                    raise StartupStopped from None
+            else:
+                self.resumed()
+                return value
+
+
+class StartupStopped(Exception):
+    pass
+
+
 class Reader:
     def __init__(self, folder):
         self.folder = folder
@@ -51,19 +123,26 @@ class Reader:
         stat = self.file.stat()
         return (stat.st_dev, stat.st_ino)
 
-    def header(self):
+    def check_source(self):
         require(self.inode() == self.identity, "Rolling store was replaced")
         require(not self.failed.exists(), "Node collector stopped unexpectedly")
+
+    def header(self):
+        self.check_source()
         return self.db.execute("SELECT epoch,head,evicted,unsafe,drops FROM pulse").fetchone()
 
     @contextlib.contextmanager
     def snapshot(self):
-        with rolling.transaction_slot(self.file):
-            self.db.execute("BEGIN")
-            try:
-                yield
-            finally:
-                self.db.rollback()  # always release SQL locks before the transaction slot
+        try:
+            with rolling.transaction_slot(self.file, timeout=0.5 if self.expected_seal is None else 5):
+                self.db.execute("BEGIN")
+                try:
+                    yield
+                finally:
+                    self.db.rollback()  # release SQL locks before the transaction slot
+        except (rolling.TransactionSlotBusy, sqlite3.OperationalError):
+            self.check_source()  # a failed/replaced source must not look like contention
+            raise
 
     def start(self):
         with self.snapshot():
@@ -483,6 +562,7 @@ class Journal:
             self.old.get("config", config) == config, "Use the original analyzer settings to resume"
         )
         self.ok = self.old.get("coverage_ok", True)
+        self.exchange_pending = {tuple(k) for k in self.old.get("exchange_pending", [])}
         self.gapped = set(self.old.get("gapped_domains", ()))
         self.rows = self.old.get("rows", 0)
         self.restarts = self.old.get("restarts", -1) + 1
@@ -507,7 +587,7 @@ class Journal:
             row = json.loads(line)
             self.uncommitted.add(key(row))
             self.rows += 1
-            if rolling.exchange_gap(row):
+            if rolling.exchange_update(row, self.exchange_pending):
                 self.ok = False
             if row.get("category") in ("coverage_gap", "rank_liveness"):
                 self.ok = False
@@ -517,7 +597,7 @@ class Journal:
         self.durable = offset
 
     def emit(self, row):
-        if rolling.exchange_gap(row):
+        if not self.rebuilding and rolling.exchange_update(row, self.exchange_pending):
             self.ok = False
         if row.get("category") in ("coverage_gap", "rank_liveness"):
             self.ok = False
@@ -568,6 +648,7 @@ class Journal:
         item = dict(
             state=state,
             coverage_ok=self.ok,
+            exchange_pending=sorted(self.exchange_pending),
             rows=self.rows,
             output_bytes=current,
             config=self.config,
@@ -612,6 +693,8 @@ class Journal:
             if frontiers is None:
                 frontiers = replay_frontiers(engine, getattr(engine, "rolling_decoders", ()))
             item["replay_frontiers"] = dict(frontiers)
+        if state == "waiting_for_lock":
+            item["last_caught_up"] = False  # heads are the last successfully read values
         if self.uncommitted and not state == "finished":
             # Persist the crash tail until it has been reconciled, even if
             # another interruption occurs during the bounded rebuild.
@@ -761,8 +844,7 @@ class ReadCut:
             busy = None
             for reply in replies:
                 if isinstance(reply, Exception):
-                    if isinstance(reply, sqlite3.OperationalError) and (
-                            "busy" in str(reply) or "locked" in str(reply)):
+                    if read_busy(reply):
                         busy = reply
                     else:
                         raise reply
@@ -812,7 +894,8 @@ def monitor(base, readers, log, cfg, period, stopped):
         engine.reader_load = reads.stats
         floors, anchors = {}, {}
         try:
-            starts = [r.start() for r in readers]
+            waits = ReadWait(reads.stats, stopped, getattr(log, "archive", None) is None)
+            starts = [waits.initial(r.start) for r in readers]
             heads = [v[0][1] for v in starts]
             epochs = [r.epoch for r in readers]
             prior = log.old.get("cursor", [0] * len(readers))
@@ -841,7 +924,8 @@ def monitor(base, readers, log, cfg, period, stopped):
             for i, r in enumerate(readers):
                 r.recovery_floors = floors
                 r.recovery_head = heads[i]
-                if r.retired <= prior[i] and not attempts and r.mixed_loss(prior[i], floors):
+                if r.retired <= prior[i] and not attempts and waits.initial(
+                        lambda: r.mixed_loss(prior[i], floors)):
                     log.gap(f"node-{i}: unread operations below common retention boundary")
             log.suffix |= bool(floors)
             bindings = tuple(r.clock_binding for r in readers)
@@ -891,6 +975,7 @@ def monitor(base, readers, log, cfg, period, stopped):
                             batches = reads.batch(paused, limits, Communicator.MAX_PENDING // 2)
                         finally:
                             reads.readers = tuple(readers)
+                        waits.resumed()
                         if all(b[0] == b[1] for b in batches) and not all(b[4] for b in batches):
                             # Preceding work could still be evaluating. Poll
                             # open sources anew before testing partial hangs.
@@ -904,14 +989,16 @@ def monitor(base, readers, log, cfg, period, stopped):
                             r.late = tr.late
                     else:
                         batches = reads.batch(paused, limits, Communicator.MAX_PENDING // 2)
+                        waits.resumed()
                     fetched = time.monotonic_ns()
-                except sqlite3.OperationalError as e:
-                    if "locked" not in str(e) and "busy" not in str(e):
+                except (rolling.TransactionSlotBusy, sqlite3.OperationalError) as e:
+                    # ReadCut has undone speculative reads on every node. Only a
+                    # previously submitted, complete cut may now be acknowledged.
+                    if not waits.live or not read_busy(e):
                         raise
-                    if pool and pool.pending:
-                        flush_pending()
-                        log.save("watching", readers, heads, engine, total)
-                    time.sleep(min(0.1, period))
+                    flush_pending()
+                    if waits.pause(e, before):
+                        log.save("waiting_for_lock", readers, heads, engine, total, True)
                     continue
                 heads = [b[1] for b in batches]
                 # Every communicator owner must see the same evidence from
@@ -985,7 +1072,7 @@ def monitor(base, readers, log, cfg, period, stopped):
                     # coverage failure, not a failed transaction on every node.
                     for state in engine.comms.values():
                         state.mark_gap(state.next_op, "unclosed or partially registered communicator")
-                    if engine.gaps or engine.comms:
+                    if engine.gaps or engine.comms or log.exchange_pending:
                         log.ok = False
                     log.save("finished", readers, heads, engine, total, True)
                     print("CCLD_WATCH_FINISHED", log.rows, "coverage_ok", log.ok, flush=True)
@@ -997,6 +1084,8 @@ def monitor(base, readers, log, cfg, period, stopped):
                 reads.stats["checkpoint_ms"] += (time.monotonic_ns() - saving) / 1e6
                 if caught or not moved:
                     time.sleep(max(0, period - (time.monotonic() - before)))
+        except StartupStopped:
+            return 130
         except Overrun as exc:
             # Never join pre-gap pending state to records from after the gap.
             log.gap(str(exc))

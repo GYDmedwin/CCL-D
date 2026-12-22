@@ -40,11 +40,18 @@ void ccldPpToPlan(ncclComm* comm, ncclKernelPlan* plan, const CcldPpEndpoint& en
     ccldPpDrop(state, endpoint, "p2p_graph_capture");
     return;
   }
+  // The planner owns its reserved batch until ccldPpCommit publishes
+  // submitted under pp.mutex. A mask merge changes only an existing
+  // endpoint. Reservation and any count change remain serialized.
+  if (plan->ccldReserved && endpoint.peer == -1) {
+    auto& owned = pp.batches[plan->ccldReserved - 1];
+    if (ccldMergeExchange(owned.endpoints.data(), owned.count, endpoint)) return;
+  }
   std::lock_guard<std::mutex> lock(pp.mutex);
   if (!plan->ccldReserved) {
-    for (unsigned i = 0; i < pp.batches.size(); ++i) {
-      if (!pp.batches[i].count && !pp.batches[i].quarantine) { plan->ccldReserved = i + 1; break; }
-    }
+    plan->ccldReserved = pp.acquire();
+    if (pp.occupied >= pp.trigger.load(std::memory_order_relaxed))
+      ccldProcessWorkers().planRequest(pp);
   }
   if (!plan->ccldReserved) {
     ccldPpDrop(state, endpoint, "p2p_plan_capacity");
@@ -66,6 +73,7 @@ void ccldPpCommit(ncclComm* comm, ncclKernelPlan* plan, hipStream_t stream) {
   {
     std::lock_guard<std::mutex> lock(pp.mutex);
     auto& batch = pp.batches[plan->ccldReserved - 1];
+    const unsigned slot=plan->ccldReserved-1;
     plan->ccldReserved = 0;
     auto status = batch.event ? hipSuccess : hipEventCreateWithFlags(&batch.event, hipEventDisableTiming);
     if (!batch.fused && status == hipSuccess) status = hipEventRecord(batch.event, stream);
@@ -74,6 +82,7 @@ void ccldPpCommit(ncclComm* comm, ncclKernelPlan* plan, hipStream_t stream) {
         ccldPpDrop(state, batch.endpoints[i], "p2p_event_record_failed");
       batch.resetPeers(true);
       batch.count = 0;
+      pp.retire(slot);
       return;
     }
     if (ccldPassivePpLaunched) {
@@ -87,7 +96,10 @@ void ccldPpCommit(ncclComm* comm, ncclKernelPlan* plan, hipStream_t stream) {
     batch.lastSample = ccldNow();
     batch.submitted = true;
     const unsigned active = pp.inFlight.fetch_add(1, std::memory_order_release) + 1;
-    if (state->drainAt && active == state->drainAt && pp.fuse && state->clockedProbe)
+    // Paired with the acquire of inFlight and the generation-based wait in
+    // probeLoop. An idle-to-busy transition must also wake a parked probe.
+    if ((state->demandProbe && (active == 1 || active == pp.batches.size()/4)) ||
+        (state->drainAt && active == state->drainAt && pp.fuse && state->clockedProbe))
       ccldProcessWorkers().wakeProbe();
   }
   // In clocked mode a wake cannot move the next due tick forward.
@@ -104,11 +116,13 @@ void ccldPpAbandon(ncclComm* comm, ncclKernelPlan* plan) {
   auto& pp = *state->pp;
   std::lock_guard<std::mutex> lock(pp.mutex);
   auto& batch = pp.batches[plan->ccldReserved - 1];
+  const unsigned slot=plan->ccldReserved-1;
   plan->ccldReserved = 0;
   for (unsigned i = 0; i < batch.count; ++i)
     ccldPpDrop(state, batch.endpoints[i], "p2p_plan_reclaimed_without_launch");
   batch.resetPeers(true);
   batch.count = 0;
+  pp.retire(slot);
 }
 
 // Each batch owns a disjoint range until its HIP completion fence retires.
@@ -120,12 +134,12 @@ void ccldBindPeerWork(ncclComm* comm, ncclKernelPlan* plan, ncclDevWorkP2p* work
   // Like the rest of the planner, this batch has one producer until Commit.
   auto& batch = pp.batches[plan->ccldReserved - 1];
   const unsigned n = 2u*std::max(work->nSendChannels, work->nRecvChannels);
-  if (!n || !pp.samples.host || batch.used + n > pp.limit) return;
-  const unsigned base = (plan->ccldReserved - 1)*pp.limit + batch.used;
-  const auto ptr = reinterpret_cast<uintptr_t>(static_cast<CcldPeerCell*>(pp.samples.device) + base);
+  if (!n || !batch.host || batch.used + n > pp.limit) return;
+  const unsigned base = batch.used;
+  const auto ptr = reinterpret_cast<uintptr_t>(batch.device + base);
   work->ccldPeerLo = uint32_t(ptr);
   work->ccldPeerHi = uint32_t(ptr >> 32);
-  std::memset(static_cast<CcldPeerCell*>(pp.samples.host) + base, 0, n*sizeof(CcldPeerCell));
+  // Initially zero from ccldMappedHostAlloc, then cleared by the poller after a successful fence.
   for (unsigned dir = 0; dir < 2; ++dir) {
     const auto* ep = dir ? recv : send;
     const unsigned parts = dir ? work->nRecvChannels : work->nSendChannels;
@@ -134,4 +148,38 @@ void ccldBindPeerWork(ncclComm* comm, ncclKernelPlan* plan, ncclDevWorkP2p* work
     batch.peers.push_back({ep->sequence, unsigned(peer), base+dir, parts});
   }
   batch.used += n;
+}
+
+// One entry per scheduled peer pair. The planner owns a reserved batch until
+// ccldPpCommit. Only a matching packed endpoint's mask may be updated here.
+// All count changes, overflows, and mixed PP plans keep the serialized path.
+void ccldAttachPeerWork(ncclComm* comm, ncclKernelPlan* plan, ncclDevWorkP2p* work,
+                        const CcldPpEndpoint* tx, const CcldPpEndpoint* rx) {
+  if (!((tx && tx->peer == -1) || (rx && rx->peer == -1))) {
+    if (tx && tx->sequence) ccldPpToPlan(comm, plan, *tx);
+    if (rx && rx->sequence) ccldPpToPlan(comm, plan, *rx);
+    return;
+  }
+  auto& pp = *ccldState(comm)->pp;
+  if (plan->ccldReserved && !plan->persistent && tx && rx &&
+      tx->peer == -1 && rx->peer == -1 && tx->sequence && rx->sequence) {
+    auto& b = pp.batches[plan->ccldReserved - 1];
+    CcldPpEndpoint* send = nullptr;
+    CcldPpEndpoint* recv = nullptr;
+    for (unsigned i = 0; i < b.count; ++i) {
+      auto& row = b.endpoints[i];
+      if (row.peer != -1) continue;
+      if (row.sequence == tx->sequence && row.ordinal == tx->ordinal) send = &row;
+      if (row.sequence == rx->sequence && row.ordinal == rx->ordinal) recv = &row;
+      if (send && recv) {
+        send->bytes |= tx->bytes;
+        recv->bytes |= rx->bytes;
+        ccldBindPeerWork(comm, plan, work, tx, rx);
+        return;
+      }
+    }
+  }
+  if (tx) ccldPpToPlan(comm, plan, *tx);
+  if (rx) ccldPpToPlan(comm, plan, *rx);
+  ccldBindPeerWork(comm, plan, work, tx, rx);
 }

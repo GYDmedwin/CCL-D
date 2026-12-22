@@ -212,15 +212,17 @@ def summary_ok(run, nodes):
     path = run / "analysis.jsonl"
     if not path.is_file():
         return False
+    pending = set()
     last = None
     with path.open() as f:
         for line in f:
             row = json.loads(line)
-            if row.get("category") == "coverage_gap" or rolling.exchange_gap(row):
+            if row.get("category") == "coverage_gap" or rolling.exchange_update(row, pending):
                 return False
             last = row
     return bool(
         last
+        and not pending
         and last.get("category") == "summary"
         and last["nodes"] == nodes
         and last["events"].get("comm_init", 0) > 0
@@ -384,8 +386,8 @@ def main():
     rc = None
     claimed = False
 
-    def wait_for(test, label, services=(), check_abort=True):
-        until = time.monotonic() + a.wait_s
+    def wait_for(test, label, services=(), check_abort=True, minimum=0):
+        until = time.monotonic() + max(minimum, a.wait_s)
         refresh = 0.0
         invalidate = time.monotonic() + 3.0
         while True:
@@ -567,11 +569,11 @@ def main():
                 if online:
                     if center.poll() is None:
                         center.terminate()
-                        center.wait(20)
+                        center.wait(105)
                     clean = center.returncode == 0 and summary_ok(run, n)
                 post(run / "drained.json", {"center_ok": clean})
             else:
-                wait_for(lambda: (run / "drained.json").is_file(), "analyzer drain", check_abort=False)
+                wait_for(lambda: (run / "drained.json").is_file(), "analyzer drain", check_abort=False, minimum=115)
         if arch:
             arch.done.set()
             arch.join(15)
