@@ -255,7 +255,7 @@ class WaitDecoder:
         # The first sample, every fence and every native P2P record goes
         # through the general decoder, including its extra field checks.
         if ((e.type == 4 and raw[248:256] in (b'hipWv1\0\0', b'hipPv1\0\0', b'hipWv2R\0', b'hipWv2B\0')) or
-                (e.type == 2 and raw[232:240] == b'hipInV1\0')):
+                (e.type == 2 and raw[232:240] in (b'hipInV1\0', b'seqSPv1\0'))):
             return decode_event(e, raw)
         header = raw[:24], raw[48:64], raw[72:80], raw[88:Event.channels.offset]
         previous = self._headers.get(e.type)
@@ -325,7 +325,13 @@ class WaitDecoder:
                             any(counts[i] or counts[i + 4] for i, p in enumerate(neighbors) if p == -1)):
                         raise ValueError('invalid Tree-wait channel or neighbor')
                     peers[cid] = parent
-            self.pending[key] = (e.type, peers, payload)
+            first_send = None
+            if e.type == RING_WAIT and e.reason == b'srcFree1':
+                if (part is not None or e.reserved!=4 or not 0<e.count<1<<e.nChannels
+                        or not 0<e.bytes<=e.windowNs<1<<63):
+                    raise ValueError('invalid credit-free Ring origin')
+                first_send = (e.count,e.bytes,e.windowNs)
+            self.pending[key] = (e.type, peers, payload, first_send)
             return None
         if self.defer_channels and type(raw) is bytes and e.version == 1 and e.type in (2, 3, 4):
             record = self._record(e, raw)
@@ -363,6 +369,12 @@ class WaitDecoder:
                     if wait is None or wait[0] != RING_WAIT or wait[1].keys() != parents.keys():
                         raise ValueError('missing or inconsistent Ring-wait pair')
                     channels.wait_payload = wait[2]
+                    if len(wait)>3 and wait[3] is not None:
+                        if (record.get('algorithm','').lower()!='ring'
+                                or record.get('protocol','').lower()!='simple'
+                                or record.get('op','').lower() not in ('allgather','reducescatter')):
+                            raise ValueError('unexpected credit-free send witness')
+                        record['_first_send'] = wait[3]
                 else:
                     if wait is None or wait[0] != TREE_WAIT or wait[1] != parents:
                         raise ValueError('missing or inconsistent Tree-wait pair')

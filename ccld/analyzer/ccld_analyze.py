@@ -29,7 +29,7 @@ if __package__:
     from .async_input import explain as stream_explain, upper as stream_upper
     from .phase_reference import split_review, reconcile, paired_peak
     from .ring_roles import RoleRun, ServiceSignal, _local_residuals
-    from .ring_wait import graph_wait_scores, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries
+    from .ring_wait import graph_wait_scores, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries, local_service_split, confirm_local_split, FirstSendHistory, confirm_first_send
     from .tree_hang import tree_hang
     from .hang_evidence import admission_phase, interrupted_after_prefix, exit_witnesses, with_exit_witnesses, ProgressHistory, stalled_interval, witnessed_admission
     from .tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown, service_episode, branch_owner
@@ -43,7 +43,7 @@ else:
     from async_input import explain as stream_explain, upper as stream_upper
     from phase_reference import split_review, reconcile, paired_peak
     from ring_roles import RoleRun, ServiceSignal, _local_residuals
-    from ring_wait import graph_wait_scores, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries
+    from ring_wait import graph_wait_scores, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries, local_service_split, confirm_local_split, FirstSendHistory, confirm_first_send
     from tree_hang import tree_hang
     from hang_evidence import admission_phase, interrupted_after_prefix, exit_witnesses, with_exit_witnesses, ProgressHistory, stalled_interval, witnessed_admission
     from tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown, service_episode, branch_owner
@@ -855,6 +855,7 @@ class SlowProfile:
         self.tree_episode = self.branch_vote = None
         self.branch_refs = None
         self.admission = None
+        self.initial_send = None
         self.ring_mixed = None
         self.entry_votes = None
         self.single_votes = {}
@@ -1231,10 +1232,23 @@ class SlowWindows:
                 profile.pair_scale = PairScale()
             profile.pair_scale.add(states, rank_hosts or {})
         admission = None
-        if track_admission:
+        # Fixed-size all-gather / reduce-scatter can finish at markedly
+        # different instants across ranks. Do not mistake that exit skew
+        # for fresh late supply, or apply an AllReduce release anchor.
+        local_shard = (ring_probe and world > 2 and key[0] in ('allgather', 'reducescatter')
+                       and key[3] == 'ring' and key[1] > 0 and len(states) == world
+                       and self.cfg.rolling_baseline and len(hosts) == 1 and all(hosts)
+                       and all(operation_profile(e) == key for e in states.values()))
+        if track_admission or local_shard:
             if profile.admission is None:
                 profile.admission = RankAdmission()
             admission = profile.admission.observe(op, states, source == 'dynamic')
+        first_proof = None
+        if local_shard and (profile.initial_send or states[0].get('_first_send')):
+            if profile.initial_send is None:
+                profile.initial_send = FirstSendHistory(self.cfg)
+            first_proof = profile.initial_send.observe(op,states,admission,self.cfg,
+                profile.count>previous_count or profile.rolling.accepted>accepted,base)
         adjacent = []
         previous, self.previous_quiet = self.previous_quiet, None
         if (key and key[0] == 'allreduce' and key[3] == 'ring'
@@ -1619,9 +1633,13 @@ class SlowWindows:
                     group_base = verified[0]
                 predecessor = ({r: t[1] for r, t in previous.items()}
                                if previous and label == 'ring' else None)
+                independent_suffix = None
+                if local_shard and label == 'ring' and source == 'dynamic':
+                    independent_suffix = local_service_split(
+                        states, snapshots, rank_hosts, previous, admission, group_base, self.cfg)
                 profile.winners[label] = (score, op, states, members, channel, group_base,
                                           source, bounds, admission, adjacent, vote, pair, rank_hosts,
-                                          anchors, verified, predecessor)
+                                          anchors, verified, predecessor, independent_suffix, first_proof)
 
     def _emit_roles(self, profile, voter, item, split, pending, hosts, score, earlier=None):
         """Keep the voter attached to its evidence; never combine vote counts.
@@ -1832,7 +1850,7 @@ class SlowWindows:
                     item.update(fields, operation_profile=dict(zip(PROFILE_FIELDS, key)))
                     yield key, 'ring-service', states, item
             for label, data in sorted(profile.winners.items()):
-                _, op, states, members, channel, base, source, bounds, admission, adjacent, vote, pair, rank_hosts, anchors, verified, predecessor = data
+                _, op, states, members, channel, base, source, bounds, admission, adjacent, vote, pair, rank_hosts, anchors, verified, predecessor, independent_suffix, first_proof = data
                 item = None
                 if adjacent and label == 'ring' and source == 'dynamic':
                     item = overlapping_wait(self.comm, op, states, adjacent, base, profile, self.window, self.cfg)
@@ -1868,7 +1886,10 @@ class SlowWindows:
                     item = profile.common_rank.refine(item, vote, op, self.window, self.cfg.repeats)
                 if item:
                     if label in ('ring', 'ring-wait', 'ring-mixed'):
+                        item = confirm_local_split(item, independent_suffix)
+                        # Distinguish candidates from confirmed causes before fusion.
                         finalize_ring_roots(item)
+                        item = confirm_first_send(item, first_proof)
                     if pair and item.get('roots'):
                         item['pair_entry_ns'] = [states[r].get('start_mono_ns') for r in (0, 1)]
                     if self.cadence and self.cadence.enabled:
@@ -1909,7 +1930,22 @@ def _locate_progress(hang, states, world, tree_references, threshold_ns):
         candidates = hang['roots']
         zero_pair = (world == 2 and any(
             c['scores'].get(rank) == 0 for c in comparisons for rank in candidates))
-        if zero_pair or len(candidates) == world:
+        # A zero minimum can also mean queued behind an upstream operation.
+        # For a tie the later frontier alone cannot prove that *each* tied
+        # member started serving this collective. A complete wait probe
+        # distinguishes local execution from mere enqueue in this case.
+        unobserved = (len(candidates) > 1 and len(candidates) < world
+                        and all(e.get('wait_probe') for e in states.values())
+                        and any(any(c['scores'].get(r) == 0 for c in comparisons)
+                                and not states[r].get('_plateau_wait')
+                                and not any(ch.get('wait_data_spins') or ch.get('wait_credit_spins')
+                                            for ch in states[r]['channels'])
+                                for r in candidates))
+        if unobserved:
+            hang.update(kind='undetermined', roots=[], candidate_kind='H3',
+                        candidate_ranks=candidates, evidence_scope='progress_only',
+                        reason='tied progress minima lack individual kernel execution evidence')
+        elif zero_pair or len(candidates) == world:
             hang.update(kind='undetermined', roots=[], candidate_kind='H3',
                         candidate_ranks=candidates, evidence_scope='progress_only',
                         reason=('two-rank zero progress has no independent witness of kernel start'
@@ -2305,6 +2341,8 @@ def analyze(events: list[dict], cfg: Config, *, rank_maps=None, clocks=None) -> 
         comm = str(event['comm_hash'])
         if rank_maps is not None and (event['event'] == 'comm_init' or comm not in grouped):
             rank_maps.observe(event)
+        if rank_maps is not None and event.get('_sequence_scope'):
+            rank_maps.observe_sequence(event)
         grouped[comm].append(event)
     output = []
     for comm, records in sorted(grouped.items()):

@@ -207,6 +207,196 @@ def phase_vote(states, boundaries, gap):
     return roots[0] if roots[0] == roots[1] else None
 
 
+class FirstSendHistory:
+    """Local service, measured before a Ring chunk can inherit a receive.
+
+    The wait record reports only non-empty, credit-free initial sends. Ticks
+    are comparable within a device, never used to order different clocks.
+    """
+    def __init__(self, cfg):
+        self.reference = deque(maxlen=max(3, cfg.baseline_rounds))
+        self.prior = None
+
+    def observe(self, op, states, admission, cfg, learning, base_ms):
+        prior, self.prior = self.prior, None
+        if len(states) < 3 or any(not e.get('_first_send') or e.get('_terminal_conflict')
+                or e.get('protocol','').lower() != 'simple' or e.get('_coverage_lost')
+                or e.get('_phase_capacity_lost') for e in states.values()):
+            return
+        measures = {r:tuple(e['_first_send']) for r,e in states.items()}
+        if any(len(m)!=3 or any(type(v) is not int for v in m) or not 0<m[1]<=m[2]<1<<63
+               or not 0<m[0]<1<<len(states[r]['channels']) for r,m in measures.items()):
+            return
+        late = admission.delayed_rank if admission else None
+        if late is None:
+            if learning:
+                self.reference.append(measures)
+            return
+        if (len(self.reference)<3 or late not in states or not base_ms or base_ms<=0 or
+                admission.max_excess_ns <= base_ms*(1+cfg.slow_threshold)*1e6):
+            return
+        # Use the smallest candidate interval versus the historical upper
+        # tail of maxima, normalized per rank. Reject cohort-wide shifts.
+        ratios = {}
+        for r,(mask,least,most) in measures.items():
+            samples = [row[r][2] for row in self.reference
+                       if r in row and row[r][0] & mask == mask]
+            if len(samples)<3:
+                return
+            m = statistics.median(samples)
+            upper = m+6*statistics.median(abs(s-m) for s in samples)
+            ratios[r] = least/upper
+        factor = 1+cfg.slow_threshold
+        suspects = [r for r in states if ratios[r]>factor]
+        if len(suspects)!=1 or suspects[0]==late:
+            return
+        sender = suspects[0]
+        if ratios[sender]<=factor*max(1,statistics.median(ratios.values())):
+            return
+        # The receiving side must have been present, its Ring link must
+        # point back and it must have waited for data. A late successor
+        # cannot corroborate a service stall that overlaps its own absence.
+        channels = list(states[sender]['channels'])
+        lookup = {r:{q.get('id'):q for q in st['channels']} for r,st in states.items()}
+        if any(len(v)!=len(channels) for v in lookup.values()):
+            return
+        support = []
+        for i,ch in enumerate(channels):
+            if not measures[sender][0] & (1<<i):
+                continue
+            dst=ch.get('ring_next')
+            if dst==late:
+                continue
+            other=lookup.get(dst,{}).get(ch.get('id'),{})
+            if (dst==sender or other.get('ring_prev')!=sender or
+                    not ch.get('send_count') or not other.get('recv_count') or
+                    not other.get('wait_data_spins') or
+                    states[dst].get('start_mono_ns',0) >= states[late].get('start_mono_ns',0)):
+                continue
+            support.append(ch['id'])
+        if len(support)<2 or service_ceiling(states[sender],base_ms,cfg.slow_threshold) is not None:
+            return
+        key=late,sender
+        count=prior[2]+1 if prior and prior[:2]==(op-1,key) else 1
+        self.prior=(op,key,count)
+        if count<max(2,cfg.repeats):
+            return
+        return dict(late=late, sender=sender, credit_free_channels=support,
+                    admission_confirmed=admission.confirmed_rank==late,
+                    first_send_min_ticks=measures[sender][1],
+                    first_send_ratio=round(ratios[sender],3), service_repetitions=count)
+
+
+def confirm_first_send(item, proof):
+    """Join a positive send certificate with a separately supported admission.
+
+    The rate classifier offers provisional candidates for the opposite
+    component. Only a confirmed component or a measured veto can overrule a
+    new certificate. A missing suffix vote alone proves neither component.
+    """
+    if not proof or not item or item.get('service_status') == 'bounded_by_input_wait':
+        return item
+    late, sender = proof['late'], proof['sender']
+    if sender == late or item.get('communication_roots'):
+        return item
+    known = (item.get('kind') == 'S1' and item.get('roots') == [late]
+             and item.get('compute_roots') == [late])
+    unresolved = (item.get('kind') == 'undetermined' and not item.get('roots')
+                  and item.get('service_status') == 'direction_unresolved'
+                  and item.get('compute_candidates') == [late] and proof['admission_confirmed'])
+    if not (known or unresolved):
+        return item
+    out = dict(item, kind='S3', roots=sorted([late, sender]), compute_roots=[late],
+               communication_roots=[sender], method='independent_entry_and_initial_send',
+               service_scope='credit_free_send_before_receive', first_send_proof=proof,
+               reason='repeated admission delay and independent credit-free send delay')
+    for key in ('compute_candidates', 'communication_candidates', 'service_status'):
+        out.pop(key, None)
+    if item.get('method'):
+        out['entry_method']=item['method']
+    return out
+
+
+
+
+def local_service_split(states, snapshots, hosts, previous, admission, base_ms, cfg):
+    """Independent launch and service evidence for a co-located Ring.
+
+    Different members can leave their preceding operation at different
+    instants. A late *gap* may not give the latest absolute submission.
+    Compare each gap with the same member's history. Only the later device
+    frontier is allowed to delimit a common service interval.
+    """
+    if (not admission or admission.confirmed_rank is None or not previous or not snapshots
+            or states.keys() != previous.keys() or not base_ms or base_ms <= 0
+            or len({hosts.get(r) for r in states}) != 1 or not hosts.get(0)):
+        return None
+    late = admission.confirmed_rank
+    limit = base_ms * (1 + cfg.slow_threshold) * 1e6
+    if late not in states or admission.max_excess_ns <= limit:
+        return None
+    ready, ends, gaps = [], [], {}
+    for rank, final in states.items():
+        start, end = final.get('start_mono_ns'), final.get('mono_ns')
+        prev = previous[rank][1]
+        if (any(type(t) is not int for t in (start, end, prev)) or not 0 < prev <= start < end
+                or final.get('duration_ns') != end - start or final.get('_phase_capacity_lost')
+                or final.get('_terminal_conflict') or final.get('wait_probe') is not True):
+            return None
+        mark = _stream_interval(final)
+        if not mark or not final.get('_stream_prefix'):
+            return None
+        gaps[rank] = start - prev
+        ready.append(mark[3])
+        ends.append(end)
+    if gaps[late] - max(gaps[r] for r in states if r != late) <= limit:
+        return None
+    cutoff, stop = max(ready), min(ends)
+    if stop - cutoff <= limit:
+        return None
+    bounds = {}
+    for rank, final in states.items():
+        # The full call and the suffix must agree. A missing, stale or
+        # ambiguous post-ready sample provides no extra attribution.
+        eligible = [s for s in snapshots.get(rank, ())
+                    if s.get('start_mono_ns') == final['start_mono_ns']
+                    and s.get('op_count') == final.get('op_count')
+                    and s.get('rank') == rank and s.get('comm_hash') == final.get('comm_hash')
+                    and type(s.get('mono_ns')) is int and cutoff < s['mono_ns'] < stop - limit]
+        if not eligible:
+            return None
+        first = min(eligible, key=lambda s: s['mono_ns'])
+        if sum(v['mono_ns'] == first['mono_ns'] for v in eligible) != 1:
+            return None
+        bounds[rank] = None, first
+    try:
+        service = phase_vote(states, (None, bounds), cfg.ring_wait_gap)
+    except (KeyError, ValueError, TypeError):
+        return None
+    if service is None or service == late:
+        return None
+    return late, service, (stop - cutoff) / 1e6
+
+
+def confirm_local_split(item, witness):
+    """A second cause requires an already confirmed directional service rank."""
+    if (not witness or not item or item.get('kind') != 'S2'
+            or item.get('service_status') == 'bounded_by_input_wait'
+            or item.get('communication_roots') != [witness[1]] or item.get('roots') != [witness[1]]):
+        return item
+    late, sender, shared_ms = witness
+    out = dict(item, kind='S3', roots=sorted([late, sender]), compute_roots=[late],
+               communication_roots=[sender], method='rank_local_admission_and_ring_suffix',
+               entry_scope='repeated_rank_local_gap_after_predecessor',
+               service_scope='post_ready_ring_direction', shared_service_ms=shared_ms,
+               reason='repeated excess after local predecessor and independent post-ready Ring wait')
+    if item.get('method'):
+        out['service_method'] = item['method']
+    out.pop('compute_candidates', None)
+    return out
+
+
+
 def common_rank_vote(states, snapshots, hosts, clocks, base_ms, gap):
     """Test waits strictly after the latest possible admission of every rank."""
     if len(states) < 3 or not snapshots or not all(hosts.get(r) for r in states):
@@ -225,6 +415,17 @@ def common_rank_vote(states, snapshots, hosts, clocks, base_ms, gap):
     if starts[late] - prior <= PHASE_ENTRY_GAP_NS:
         return None
     cutoff = states[late]['start_mono_ns'] + offsets[late][1]
+    # The host may enqueue work well before the device can run it. A
+    # valid in-flight marker moves the service cut *later*, never earlier.
+    # A missing/malformed marker cannot supply an earlier readiness time.
+    for rank, event in states.items():
+        if not event.get('_stream_span'):
+            continue
+        mark = _stream_interval(event)
+        if not mark:
+            return None
+        if mark[0] or mark[2]:
+            cutoff = max(cutoff, mark[3] + offsets[rank][1])
     bounds = {}
     for rank, final in states.items():
         # Distinct samples after all peers arrived remove waits caused by the
@@ -257,6 +458,13 @@ class CommonRankWait:
             last, prior, _ = self.history[-1]
             if operation <= last or not 0 < window - prior <= 2:
                 self.history.clear()
+        if (vote is not None and item and item.get('service_status') == 'bounded_by_input_wait'
+                and vote in item.get('communication_candidates', ())):
+            # A measured upper bound on this rank's independent service
+            # cannot be overturned by a vote on the same operation. It
+            # also cannot prime a later majority.
+            self.history.clear()
+            return item
         self.history.append((operation, window, vote))
         if (vote is None or not item or item.get('detections', 0) < repeats
                 or len(self.history) < 3 or sum(v == vote for _, _, v in self.history) < 2):
@@ -497,6 +705,14 @@ class PairVotes:
         return item
 
 
+def _stream_interval(event):
+    if __package__:
+        from .async_input import interval
+    else:
+        from async_input import interval
+    return interval(event)
+
+
 def service_ceiling(event, base_ms, threshold):
     """Bound service by completion minus the last proven not-ready instant.
 
@@ -506,14 +722,15 @@ def service_ceiling(event, base_ms, threshold):
     """
     if not event or not event.get('_stream_span') or not base_ms:
         return None
-    if __package__:
-        from .async_input import interval
-    else:
-        from async_input import interval
-    mark = interval(event)
-    if not mark or not mark[2]:
+    mark = _stream_interval(event)
+    if not mark:
         return None
-    upper = (event['mono_ns'] - mark[2]) / 1e6
+    # A not-ready probe on the queue preceding the wait is an equally
+    # valid (potentially weaker) lower bound on input readiness.
+    pending = max(mark[0], mark[2])
+    if not pending:
+        return None
+    upper = (event['mono_ns'] - pending) / 1e6
     if 0 <= upper <= base_ms * (1 + threshold):
         return upper
     return None
@@ -760,7 +977,8 @@ class RingWaitAttribution:
             if verify_s1:
                 return item
             return dict(item, kind='undetermined', roots=[], compute_roots=comp,
-                        communication_roots=[], reason=('no consistent post-entry wait attribution' if phased
+                        communication_roots=[], service_status='direction_unresolved',
+                        reason=('no consistent post-entry wait attribution' if phased
                                                         else 'no consistent directional wait attribution'))
         # A queued operation can carry the same direction for many
         # windows. Repetition cannot overcome a measured service upper bound.

@@ -5,8 +5,10 @@ from bisect import insort
 from itertools import groupby
 
 if __package__:
+    from .exchange_batch import Packed, decode_record
     from .exchange_progress import Observations, ExchangeTracker, validate
 else:
+    Packed = ()
     from exchange_progress import Observations, ExchangeTracker, validate
 
 UNKNOWN = (1 << 64) - 1
@@ -44,6 +46,7 @@ class _Operation:
         self.n, self.op = n, op
         self.starts, self.rows, self.seen = {}, {}, {}
         self.gaps, self.conflict, self.reported = False, False, False
+        self.first_unobserved = None
         self.cells = 0
         self.matched = self.unknown = self.mismatches = 0
         self.examples = []
@@ -88,6 +91,13 @@ class _Operation:
         if row is None:
             if e['phase'] == 'unobserved':
                 self.gaps = True
+                if self.first_unobserved is None:
+                    # This is a gap in the observation, never proof that this
+                    # rank failed. Retain one bounded, native diagnostic.
+                    why = e.get('reason')
+                    self.first_unobserved = dict(
+                        rank=r, peer_base=base, direction_mask=e['mask'],
+                        reason=why[:64] if isinstance(why, str) and why else 'unspecified')
                 return
             prior = self.seen.get(key, 0)
             self.directions += bin(e['mask'] & ~prior).count('1')
@@ -136,12 +146,14 @@ class ExchangeBook:
         self.on_complete = on_complete
         self.max_ops, self.max_cells = max_ops, max_cells
         self.pending, self.recent = OrderedDict(), OrderedDict()
+        self.ready = set()
         self.maps, self.ends, self.world, self.invalid = {}, {}, {}, set()
         self.cells = 0
         self.global_world = {}
         self.cfg = cfg
         self.trackers = {}
         self.loss = set()
+        self.packed_records = self.packed_seals = self.packed_fallbacks = 0
 
     def _tracker(self, comm):
         if comm not in self.trackers:
@@ -164,11 +176,19 @@ class ExchangeBook:
     def poll(self):
         # Called only after a caught-up round. No decisions from fetch latency.
         for (comm,seq,local),x in self.pending.items():
-            if local is not None or comm in self.loss or comm in self.invalid:
+            if local is not None or comm in self.loss or comm in self.invalid or (comm, seq, local) in self.ready:
                 continue
             if not x.probe.pending or x.reported:
                 continue
-            result = self._tracker(comm).in_flight(x)
+            tracker = self._tracker(comm)
+            if isinstance(x, Packed):
+                # No endpoint can be held before a pair of measurements
+                # spans the hang lease. For a possible hang use the full
+                # original directed matrix and its original clocks.
+                if not any(q[2]-q[1]>=tracker.hang for q in x.probe.pending.values()):
+                    continue
+                x = self._expand((comm,seq,local),x)
+            result = tracker.in_flight(x)
             if result:
                 self._diagnosis(comm,x.n,dict(result,category='exchange',comm_hash=comm,
                     op_count=seq,op=x.op,exchange_status='pending',plan_coverage='pending',
@@ -210,7 +230,7 @@ class ExchangeBook:
                 and scope == 'remote_plans_observed'):
             self.on_complete(x.op, n)
         if (status in ('candidate','consistent') and not self.include_normal and not verdict
-                and scope != 'incomplete'):
+                and scope != 'incomplete' and not x.probe.announced):
             return
         mismatch = status == 'byte_mismatch'
         row = dict(category='exchange', comm_hash=comm, op_count=seq, op=x.op,
@@ -220,6 +240,19 @@ class ExchangeBook:
                    observed_directions=x.directions, expected_directions=target if local is None else None,
                    checked_edges=x.matched+x.mismatches, unknown_edges=x.unknown,
                    mismatch_count=x.mismatches if verified else None, reason=why)
+        gap = getattr(x, 'first_unobserved', None)
+        if gap is not None:
+            mapping = self.maps.get(comm, {})
+            mapped = (comm not in self.invalid and len(mapping) == n == len(set(mapping.values())))
+            row['first_unobserved'] = dict(
+                gap, global_rank=mapping.get(gap['rank']) if mapped else None)
+            if why == 'exchange evidence reconciled':
+                row['reason'] = 'missing peer observation'
+        if x.probe.announced:
+            # A live cut cannot know whether subsequent records will be
+            # complete. Always close the cut explicitly, even if no final
+            # root was proven. Closure does not upgrade a provisional root.
+            row['earlier_provisional'] = sorted(x.probe.announced)
         if evidence != 'unavailable':
             row['peer_coverage'] = evidence
         if verdict:
@@ -252,7 +285,82 @@ class ExchangeBook:
             row['reason'] = 'sender and receiver declared different byte counts'
         self.emit(row)
 
+    def _expand(self, key, x):
+        self.packed_fallbacks += 1
+        self.pending[key] = ordinary = x.unpack(_Operation, _row)
+        self.cells += ordinary.cells - x.cells
+        return ordinary
+
+    def add_packed(self, lib, raw, header, kind, active=0):
+        """Only the native wire validator may call this method."""
+        comm, seq, r, n = f'{header[0]:016x}', header[1], header[6], header[7]
+        if self.world.setdefault(comm,n) != n:
+            self.invalid.add(comm)
+        key = comm, seq, None
+        if key in self.recent or key in self.ready:
+            return
+        x = self.pending.get(key)
+        if x is None:
+            x = self.pending[key] = Packed(seq, 'AllToAll' if header[-1]==1 else 'AllToAllv', n)
+        if not isinstance(x, Packed):
+            return self.add(decode_record(raw))
+        self.packed_records += 1
+        before = x.cells
+        if kind in (5, 7):
+            if not x.snapshot(raw, header, kind == 7, active):
+                self._expand(key, x)
+                return self.add(decode_record(raw))
+            self.cells += x.cells - before
+            self._bound()
+            return
+        ok = x.push(lib, raw, header, kind)
+        self.cells += x.cells - before
+        if not ok:
+            self._advance(key, self._expand(key, x))
+            return
+        if x.sealed:
+            self.packed_seals += 1
+            self._reconcile(key)
+        self._bound()
+
+    def _advance(self, key, x):
+        if x.finished():
+            self._reconcile(key)
+        elif x.complete_rows() and x.mismatches and not x.reported:
+            self._result(key,x,'declarations available before completion')
+            x.reported = True
+        self._bound()
+
+    def _bound(self):
+        while self.cells > self.max_cells or len(self.pending) > self.max_ops:
+            self._finish(next(iter(self.pending)), 'exchange evidence capacity exceeded')
+
+    def _reconcile(self, key):
+        # A completed successor can arrive before its predecessor seals.
+        # Hold it only for an actual open predecessor of the same communicator.
+        # Held evidence still counts towards both pending budgets.
+        comm, seq, local = key
+        if local is None and (comm, seq-1, None) in self.pending:
+            self.ready.add(key)
+            return
+        self._finish(key, 'exchange evidence reconciled')
+
     def _finish(self, key, why):
+        # Iterative drain also handles pressure eviction and close().
+        while key in self.pending:
+            self.ready.discard(key)
+            self._retire(key, why)
+            if key[2] is not None:
+                return
+            key = (key[0], key[1]+1, None)
+            if key not in self.ready:
+                return
+            why = 'exchange evidence reconciled'
+
+    def _retire(self, key, why):
+        pending = self.pending[key]
+        if isinstance(pending, Packed) and not pending.sealed:
+            self._expand(key, pending)
         x = self.pending.pop(key)
         self.cells -= x.cells
         if not x.reported:
@@ -293,22 +401,22 @@ class ExchangeBook:
                 return
             row = _row(e)
             key = comm, e['op_count'], r if e['op']=='GroupedP2P' else None
-            if key in self.recent:
+            if key in self.recent or key in self.ready:
                 return
             x = self.pending.get(key)
             if x is None:
                 x = self.pending[key] = _Operation(n,e['op'])
+            if isinstance(x, Packed):
+                before = x.cells
+                if e['phase']=='peer_snapshot' and x.observe_snapshot(e):
+                    self.cells += x.cells - before
+                    self._bound()
+                    return
+                x = self._expand(key, x)
             before = x.cells
             x.add(e, row)
             self.cells += x.cells-before
-            if x.finished():
-                self._finish(key,'exchange evidence reconciled')
-            elif x.complete_rows() and x.mismatches and not x.reported:
-                # The very mismatch can block completion. Do not wait for it.
-                self._result(key,x,'declarations available before completion')
-                x.reported = True
-            while self.cells > self.max_cells or len(self.pending) > self.max_ops:
-                self._finish(next(iter(self.pending)), 'exchange evidence capacity exceeded')
+            self._advance(key, x)
 
     def close(self, comm=None):
         for key in list(self.pending):

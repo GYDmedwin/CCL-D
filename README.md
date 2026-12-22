@@ -1,5 +1,13 @@
 # CCL-D for RCCL
 
+> [64 卡验收范围与限制](tools/ccld-deploy/VALIDATION.md)涵盖健康训练步时、计划槽回收、Watch 恢复和两类交换的六类故障。
+
+> **MoE 与滚动分析更新**　[计划槽自动扩缩与在线配置](tools/ccld-deploy/DEPLOYMENT.md#moe-高并发下的计划槽)已纳入本分支，启用逐对端采集后无需手调槽数。[常驻 Watch](tools/ccld-deploy/DEPLOYMENT.md#watch-遇到文件锁时如何处理) 在滚动库暂时锁定时保留游标并重试。升级请重新编译 RCCL，整套替换分析器与部署工具，并重建选用的原生解码模块。
+
+> 在线模式可在中央分析器所在主机启用[逐对端批量解码](ccld/ALLTOALL.md#逐对端批量解码)。全量保留收发声明、字节数和方向性等待，异常输入回到逐条核对。
+
+> [Megatron 序列并行标注](tools/ccld-deploy/DEPLOYMENT.md#megatron-序列并行标注)为可选功能。可在 torchrun 的训练脚本前加入 `--module ccld.tools.megatron_sp`，为 TP 组内已核实的 SP 操作自动标注，无需手填序号。
+
 > [完成事件、通信域标注和中断恢复](tools/ccld-deploy/DEPLOYMENT.md#完成事件通信域标注和中断恢复)。升级并重新编译后，兼容的事件路径默认请求融合。分析器支持按本次作业的并行布局标注通信域。未正常封存时请保留整个采集目录。
 
 > [RCCL AlltoAll 和 AlltoAllv 逐对端进度与故障诊断](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。

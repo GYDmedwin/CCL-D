@@ -81,11 +81,13 @@ namespace {
       }
 #endif
 
+      const uint64_t firstTick = ccldFirstBegin(work, tid, elemOffset, nelem);
       if (inputBuf + dataOffset == outputBuf + offset) { // In place
         prims.directSend(dataOffset, offset, nelem);
       } else {
         prims.directCopySend(dataOffset, offset, nelem);
       }
+      ccldFirstEnd(work, firstTick);
 
 #if defined(ENABLE_NPKIT) && defined(ENABLE_NPKIT_EVENT_ALL_GATHER_RING_SEND_EXIT)
       if (tid == 0) {

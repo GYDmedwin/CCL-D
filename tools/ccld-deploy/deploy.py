@@ -164,6 +164,16 @@ def main():
         check(not any((run / "traces").rglob("*.partial")), "Raw capture is incomplete")
     if role in ("agent", "center"):
         check(online, "Agent and center require an online run")
+        if os.getenv("CCLD_OBSERVER_PLACEMENT")=="1":
+            from ccld.tools.seats import sidecar
+            sidecar(role,int(os.environ["CCLD_TRAIN_RANKS_PER_NODE"]))
+        # Only the auxiliary online processes. Do not touch the trainer,
+        # its HIP threads, allocation, or the operator's CPU binding.
+        if os.environ.get("CCLD_BACKGROUND_REPORTING") == "1":
+            try:
+                print("CCLD_BACKGROUND_REPORTING", role, os.nice(5), flush=True)
+            except (AttributeError, OSError) as error:
+                print("CCLD_BACKGROUND_REPORTING unavailable", error, file=sys.stderr, flush=True)
     home = absolute("CCLD_HOME")
     check(
         (home / "ccld" / "analyzer" / "live.py").is_file(),

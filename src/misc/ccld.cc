@@ -138,54 +138,7 @@ static CcldProcessBudget& ccldProcessBudget() {
   return bank;
 }
 
-struct CcldPpJournal {
-  explicit CcldPpJournal(int peers) : ordinals(peers) {}
-  struct Peer { uint64_t seq; unsigned peer, base, parts; };
-  CcldBudgetCharge peerCharge;
-  CcldMappedAllocation samples;
-  unsigned limit = 0;
-  void enablePeers(unsigned n) {
-    limit = 4*std::max(8u, std::min(512u, n));
-    const size_t total = batches.size()*limit;
-    if (!peerCharge.claim(ccldProcessBudget(), total*(sizeof(CcldPeerCell)+sizeof(Peer)))) return;
-    for (auto& b : batches) b.peers.reserve(limit);
-    if (ccldMappedHostAlloc(&samples, total*sizeof(CcldPeerCell)) != hipSuccess)
-      WARN("CCL-D peer mapping unavailable, retaining declarations only");
-  }
-  ~CcldPpJournal() {
-    bool safe = true;
-    for (const auto& b : batches) safe &= !b.quarantine && !b.used;
-    // On a failed fence the GPU may still own a mapping. Never recycle it.
-    if (safe) (void)ccldMappedHostFree(&samples);
-    else if (!samples.empty()) peerCharge.detach();
-    for (auto& batch : batches) if (batch.event) (void)hipEventDestroy(batch.event);
-  }
-  struct Batch {
-    std::vector<Peer> peers;
-    unsigned used = 0;
-    uint64_t lastSample = 0;
-    bool quarantine = false;
-    void resetPeers(bool unsafe=false) {
-      quarantine |= unsafe && used;
-      peers.clear();
-      used = 0;
-      lastSample = 0;
-    }
-    std::array<CcldPpEndpoint, 32> endpoints{};
-    hipEvent_t event = nullptr;
-    unsigned count = 0;
-    bool submitted = false;
-    // Only set after a successful single-stream, pure PP kernel launch.
-    bool fused = false;
-  };
-  std::array<Batch, 32> batches{};
-  std::vector<std::array<uint64_t, 2>> ordinals;
-  uint64_t sequence = 0;
-  std::atomic<unsigned> inFlight{0};
-  bool fuse = false;
-  uint64_t reused = 0, recorded = 0;
-  std::mutex mutex;
-};
+#include "ccld_plan_pool.inc"
 
 struct CcldState : public CcldCacheAligned {
   bool exchangeEnabled = false, ppEnabled = false;
@@ -345,6 +298,7 @@ struct CcldState : public CcldCacheAligned {
   std::atomic<unsigned> asyncGrowths{0}, syncGrowths{0};
   std::atomic<bool> growthFailed{false};
   std::mutex segmentMu;
+  bool needsGrower() const { return expandable() || (pp && pp->elastic()); }
   bool expandable() const { return maxFrames > initialFrames; }
   alignas(64) std::atomic<uint64_t> logDrops{0}, lastDroppedSeq{0};
   std::atomic<int> callbacksOutstanding{0};
@@ -359,6 +313,10 @@ struct CcldState : public CcldCacheAligned {
   alignas(64) uint64_t nextPollNs = 0, lastHeartbeatNs = 0;
   bool coalesceProbeWake = false;
   bool clockedProbe = false;
+  bool demandProbe = false;
+  // Poller-owned. An interval can grow only after a pure EP sweep with no
+  // retirement, and never beyond the snapshot and slot-pressure budgets.
+  unsigned emptySweeps = 0;
   CcldWakeGate wakeGate;
   std::unique_ptr<CcldQueue<CcldLogEvent>> logQueue;
   std::unique_ptr<CcldQueue<CcldQueuedEntry>> enteredQueue;
@@ -659,7 +617,17 @@ static void ccldExpandEntered(CcldState* state, const CcldQueuedEntry& slim, Ccl
   event.bytes = slim.bytes;
   ccldLogReduction(event, slim.reduction);
   if (slim.root >= 0) ccldLogCompletionOnly(event, slim.root);
-  ccldWireText(event.op, ncclFuncToString(static_cast<ncclFunc_t>(slim.op)));
+  ccldWireText(event.op, ncclFuncToString(static_cast<ncclFunc_t>(slim.op & 0x7fffffffu)));
+  if ((slim.op >> 31) && !event.reason[0]) {
+    // Only AG/RS on entered records. The host input and device wait
+    // payloads retain their own independent fields and validation.
+    const uint64_t sp[7] = {slim.seq, state->commHash, slim.nowNs, uint64_t(event.rank),
+                            uint64_t(event.nranks), slim.count,
+                            uint64_t((slim.op & 0x7fffffffu) == ncclFuncAllGather ? 1 : 2)};
+    static_assert(sizeof(sp)+8 == sizeof(event.reason), "sequence witness field");
+    memcpy(event.reason, "seqSPv1", 8);
+    memcpy(event.reason+8, sp, sizeof(sp));
+  }
   ccldWireText(event.datatype, ncclDatatypeToString(static_cast<ncclDataType_t>(slim.datatype)));
 }
 
@@ -870,6 +838,27 @@ static size_t ccldEmitPart(CcldState* state, CcldState::Slot& slot, CcldLogType 
       }
     }
   }
+  // Preserve the entire original per-channel directional payload.
+  // The optional aggregate is scoped to a single complete fragment.
+  if (ring && type == CcldLogComplete && parts == 1 && !slot.mixedPlan &&
+      (!strcmp(slot.op, "AllGather") || !strcmp(slot.op, "ReduceScatter"))) {
+    uint64_t mask = 0, least = UINT64_MAX, most = 0;
+    const auto* samples = ring + slot.channelHi + 1;
+    for (unsigned j = 0; j < event.nChannels; ++j) {
+      const auto& cell = samples[slot.channelLo + j];
+      const uint64_t ticks = ccldLoad(&cell.data);
+      if (!ticks || (ticks>>63) || ccldLoad(&cell.credit)) continue;
+      mask |= uint64_t(1) << j;
+      least = std::min(least, ticks);
+      most = std::max(most, ticks);
+    }
+    if (mask) {
+      ccldWireText(wait->reason, "srcFree1");
+      wait->count = mask;
+      wait->bytes = least;
+      wait->windowNs = most;
+    }
+  }
   return wait != nullptr ? 2 : 1;
 }
 
@@ -1035,9 +1024,25 @@ static void ccldPollSlot(CcldState* state, CcldState::Segment& segment, unsigned
 #include "ccld_peer.inc"
 #include "ccld_pp_endpoint.inc"
 
+static uint64_t ccldDemandPeriod(uint64_t normal, uint64_t snapshot,
+                                 unsigned depth, unsigned limit, bool regular,
+                                 bool polled, unsigned retired, unsigned& misses) {
+  if (regular || !depth || !limit || depth >= limit / 4 || retired) {
+    misses = 0;
+  } else if (polled && misses < 3) {
+    ++misses;
+  }
+  if (!regular && !depth) return UINT64_MAX;
+  // A snapshot must still have at least 32 probe opportunities. Never
+  // shorten an operator-selected base period. A Dense frame overrides EP.
+  return std::max(normal, std::min(normal << misses, snapshot / 32));
+}
+
 static void ccldPoll(CcldState* state, int& currentDevice, uint64_t now, bool finishing) {
   state->cadence.refresh(now);
   ccldPpPoll(state, currentDevice, now, finishing);
+  if (state->demandProbe && !finishing &&
+      !state->activeFrames.load(std::memory_order_acquire)) return;
   const unsigned visible = state->pool.segments();
   for (unsigned i = 0; i < visible; ++i) {
     auto& segment = state->pool.at(i);
@@ -1170,7 +1175,8 @@ class CcldProcessWorkers {
       growthCv.wait(lock, [&] {
         if (stopGrowth) return true;
         next = std::find_if(expandable.begin(), expandable.end(), [](CcldState* state) {
-          return state->growthRequest.load(std::memory_order_relaxed) != 0 || state->oldFrame || state->oldWait;
+          return state->growthRequest.load(std::memory_order_relaxed) != 0 || state->oldFrame || state->oldWait ||
+                 (state->pp && state->pp->action.load(std::memory_order_relaxed));
         });
         return next != expandable.end();
       });
@@ -1182,6 +1188,13 @@ class CcldProcessWorkers {
       state->oldFrame=state->oldWait=nullptr;
       const uint64_t debt=state->retiredBytes;state->retiredBytes=0;
       lock.unlock();
+      if (state->pp) {
+        const int change=state->pp->action.load(std::memory_order_acquire);
+        if (change) {
+          state->pp->resize(change);
+          state->pp->action.store(0,std::memory_order_release);
+        }
+      }
       if (size && state->pool.capacity()==size) ccldGrowFramePool(state, size);
       if (oldFrame || oldWait) {
         bool ok=true;
@@ -1241,7 +1254,9 @@ class CcldProcessWorkers {
           }
           if (state->coalesceProbeWake && state->nextPollNs && now >= state->nextPollNs)
             state->wakeGate.disarm();
-          if (state->clockedProbe)
+          const auto previous = state->demandProbe ? state->pp->retiredPlans : 0;
+          bool polled = false;
+          if (state->clockedProbe && !state->demandProbe)
             commonPeriod = std::min(commonPeriod, state->pollUs * uint64_t{1000});
           const auto pressure = [state]() {
             return state->drainAt && (state->activeFrames.load(std::memory_order_acquire) >= state->drainAt ||
@@ -1250,10 +1265,14 @@ class CcldProcessWorkers {
           const bool scheduled = state->clockedProbe ? due : now >= state->nextPollNs;
           if ((scheduled || (pressure() && now >= state->nextDrainNs)) &&
               (state->activeFrames.load(std::memory_order_acquire) != 0 || ccldPpBusy(state))) {
+            if (state->pp && state->pp->inFlight.load(std::memory_order_relaxed) >=
+                state->pp->trigger.load(std::memory_order_relaxed))
+              planRequest(*state->pp);
             if (state->elastic) forecast(state,now);
             else if (state->expandable()) requestGrowth(state);
             lock.unlock();
             ccldPoll(state, currentDevice, now, false);
+            polled = true;
             lock.lock();
             if (state->probeRuntimeUnloaded) {
               retireProbe();
@@ -1262,6 +1281,14 @@ class CcldProcessWorkers {
             if (state->drainAt) state->nextDrainNs = ccldNow() + 1000000;
             if (!state->clockedProbe && scheduled) state->nextPollNs = ccldNow() + state->pollUs * 1000;
             if (state->coalesceProbeWake) state->wakeGate.arm();
+          }
+          if (state->demandProbe) {
+            const auto period = ccldDemandPeriod(state->pollUs*1000, state->dumpNs,
+                state->pp->inFlight.load(std::memory_order_acquire),
+                state->pp->batches.size(),
+                state->activeFrames.load(std::memory_order_acquire) != 0, polled,
+                state->pp->retiredPlans != previous, state->emptySweeps);
+            commonPeriod = std::min(commonPeriod,period);
           }
           if (pressure()) deadline = std::min(deadline, state->nextDrainNs);
           // Honor the original earliest possible poll time after an idle
@@ -1274,6 +1301,15 @@ class CcldProcessWorkers {
           // Park idle communicators until a heartbeat even in that mode.
           const uint64_t heartbeatNs = std::max(state->dumpNs, uint64_t{1000000000});
           if (now - state->lastHeartbeatNs >= heartbeatNs) {
+            if (state->pp && state->pp->elastic()) {
+              auto& pp=*state->pp;
+              std::unique_lock<std::mutex> journal(pp.mutex,std::try_to_lock);
+              if (journal && !pp.action.load(std::memory_order_acquire)) {
+                const unsigned cap=pp.batches.size();
+                if (cap<pp.ceiling && pp.trigger.load()>cap) pp.trigger.store(cap/2);
+                if (pp.quietTail()) planRequest(pp,-1);
+              }
+            }
             if (state->elastic) cool(state);
             CcldLogEvent heartbeat = ccldLogBase(state, CcldLogHeartbeat, state->sequence.current(), now);
             ccldPoolSummary(state, heartbeat);
@@ -1494,6 +1530,16 @@ class CcldProcessWorkers {
     probeCv.notify_one();
   }
 
+  // Never wait behind a mapping request on the submission thread. A
+  // skipped notification is retried at the next probe or reservation.
+  void planRequest(CcldPpJournal& pp, int change=1) {
+    if (!pp.elastic() || pp.action.load(std::memory_order_relaxed)) return;
+    std::unique_lock<std::mutex> lock(growthMu,std::try_to_lock);
+    if (!lock || pp.action.load(std::memory_order_acquire)) return;
+    pp.action.store(change,std::memory_order_release);
+    growthCv.notify_one();
+  }
+
   void nudge(CcldState* s) {
     const unsigned size=s->pool.capacity();
     if (size>=s->maxFrames || s->growthFailed.load() || s->growthRequest.load()) return;
@@ -1511,7 +1557,7 @@ class CcldProcessWorkers {
     probes.reserve(probes.size() + 1);
     writers.reserve(writers.size() + 1);
     std::unique_lock<std::mutex> growthLock(growthMu, std::defer_lock);
-    if (state->expandable()) {
+    if (state->needsGrower()) {
       growthLock.lock();
       expandable.reserve(expandable.size() + 1);
       if (!grower.joinable()) grower = std::thread(&CcldProcessWorkers::growLoop, this);
@@ -1524,14 +1570,14 @@ class CcldProcessWorkers {
     state->lastHeartbeatNs = ccldNow();
     probes.push_back(state);
     writers.push_back(state);
-    if (state->expandable()) expandable.push_back(state);
+    if (state->needsGrower()) expandable.push_back(state);
     wakeProbe();
     writerCv.notify_one();
     return true;
   }
 
   void detach(CcldState* state) {
-    if (state->expandable()) {
+    if (state->needsGrower()) {
       std::unique_lock<std::mutex> lock(growthMu);
       expandable.erase(std::remove(expandable.begin(), expandable.end(), state), expandable.end());
       growthCv.wait(lock, [this, state] { return growing != state; });
@@ -1627,7 +1673,13 @@ void ccldInit(struct ncclComm* comm) {
   if (withPp) {
     try {
       state->pp.reset(new CcldPpJournal(comm->nRanks));
-      if (exchange) state->pp->enablePeers(unsigned(comm->nRanks));
+      const auto maxPlans=unsigned(ccldEnvNumber("NCCL_CCLD_EP_PLAN_SLOTS",
+          CcldPpJournal::maximum,CcldPpJournal::first,CcldPpJournal::maximum));
+      if (!state->pp->initialize(comm,exchange,maxPlans,
+              unsigned(ccldEnvNumber("NCCL_CCLD_QUIET_WINDOWS",8,2,256)))) {
+        WARN("CCL-D rank %d cannot admit the initial plan page",state->rank);
+        state->pp.reset();
+      }
     } catch (const std::bad_alloc&) {
       WARN("CCL-D rank %d could not allocate the P2P journal", state->rank);
     }
@@ -1664,7 +1716,10 @@ void ccldInit(struct ncclComm* comm) {
   }
   if (state->pp)
     state->pp->fuse = state->fuseLaunchEvent &&
-        ccldEnvNumber("NCCL_CCLD_PP_FUSED_END_EVENT", 0, 0, 1) == 1;
+        ccldEnvNumber("NCCL_CCLD_PP_FUSED_END_EVENT", exchange && !recordPp ? 1 : 0, 0, 1) == 1;
+  state->demandProbe = state->clockedProbe && state->exchangeEnabled &&
+      state->pp && state->pp->fuse && !state->ppEnabled &&
+      ccldEnvNumber("NCCL_CCLD_EP_DEMAND_PROBE", 0, 0, 1);
   INFO(NCCL_INIT, "CCL-D completion rank=%d requested_fusion=%d eligible=%d",
        state->rank, int(fuseRequested), int(state->fuseLaunchEvent));
   if (fuseRequested && !state->fuseLaunchEvent)
@@ -1732,7 +1787,8 @@ void ccldInit(struct ncclComm* comm) {
     }
   }
   if (treeWait || state->ringWaitEnabled)
-    state->waitBlockBytes = state->frameChannels * (treeWait ? sizeof(CcldTreeWaitChannel) : sizeof(CcldWaitChannel));
+    state->waitBlockBytes = state->frameChannels * (treeWait ? sizeof(CcldTreeWaitChannel) :
+                            2*sizeof(CcldWaitChannel));
   state->elastic=state->expandable() && state->growthPool.handle && state->useEvent &&
       ccldEnvNumber("NCCL_CCLD_GROW_PREALLOCATE",0,0,4)==0 &&
       ccldEnvNumber("NCCL_CCLD_ELASTIC",automatic,0,1)==1;
@@ -1840,6 +1896,13 @@ void ccldFree(struct ncclComm* comm) {
       state->commHash,state->rank,state->pool.capacity(),state->peakFrames.load(),
       state->asyncGrowths.load(),state->syncGrowths.load(),state->frameMiss.load(),
       state->trims,state->reclaims.load(),state->reclaimErrors.load(),state->growthNs.load());
+  if (state->pp && state->exchangeEnabled) {
+    auto& pp=*state->pp;
+    INFO(NCCL_INIT, "CCL-D EP plans comm=%016" PRIx64 " rank=%d active_max=%u capacity_max=%u"
+         " current=%u grows=%u trims=%u failed=%u misses=%" PRIu64 " elastic=%d",
+         state->commHash,state->rank,pp.peak,pp.peakCapacity,pp.batches.size(),pp.grows,
+         pp.trims,pp.failures,pp.misses,int(pp.elastic()));
+  }
   if (state->pp && state->pp->fuse && (state->pp->reused || state->pp->recorded))
     INFO(NCCL_INIT, "CCL-D PP end comm=%016" PRIx64 " rank=%d reused=%" PRIu64 " recorded=%" PRIu64,
          state->commHash, state->rank, state->pp->reused, state->pp->recorded);
@@ -1878,6 +1941,29 @@ void ccldFree(struct ncclComm* comm) {
 // Optional passive observer, provided only by the explicitly preloaded training sidecar.
 extern "C" __attribute__((weak, visibility("default"))) void
 ccldPassiveEnter(uint64_t, uint64_t, int, int, uintptr_t, int);
+// Optional, thread-local Megatron SP binding. The caller scopes exactly
+// one collective and restores the previous value in a finally block. Never
+// transfer Python objects, stream handles or event references across threads.
+// Bits 63..62 = operation, 61..31 = group size, 30..0 = group-local rank.
+static thread_local uint64_t ccldSequenceScope = 0;
+extern "C" __attribute__((visibility("default"))) uint64_t
+ccldSequenceScopeV1(uint64_t next) {
+  const uint64_t prior = ccldSequenceScope;
+  ccldSequenceScope = next;
+  return prior;
+}
+
+static inline uint32_t ccldEntryOp(const ncclComm* comm, ncclFunc_t op) {
+  const uint32_t plain = static_cast<uint32_t>(op);
+  if (op != ncclFuncAllGather && op != ncclFuncReduceScatter) return plain;
+  const uint64_t scope = ccldSequenceScope;
+  if (!scope) return plain;
+  ccldSequenceScope = 0;  // A second submission in the same scope cannot inherit the tag.
+  const uint64_t expected = (uint64_t(op == ncclFuncAllGather ? 1 : 2) << 62)
+      | (uint64_t(comm->nRanks) << 31) | uint32_t(comm->rank);
+  return scope == expected ? plain | 0x80000000u : plain;
+}
+
 uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info) {
   CcldState* state = ccldState(comm);
 #ifdef CCLD_HOST_INPUT
@@ -1899,8 +1985,12 @@ uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info) {
        info->coll == ncclFuncReduce) && info->op >= ncclSum && info->op < ncclNumOps)
     start.builtinReduction = static_cast<uint32_t>(info->op) + 1;
 #ifdef CCLD_HOST_INPUT
-  start.asyncTicket = ccld_async::take(state->asyncInput,info->stream,
-      state->observeInput && info->coll==ncclFuncAllReduce && !ccldPassiveEnter);
+  // The stream boundary belongs to the collective, irrespective of
+  // whether the framework uses the group for tensor or sequence work.
+  const bool ringInput = info->coll == ncclFuncAllReduce || info->coll == ncclFuncAllGather ||
+                         info->coll == ncclFuncReduceScatter;
+  start.asyncTicket = ccld_async::take(state->asyncInput, info->stream,
+      state->observeInput && ringInput && !ccldPassiveEnter);
 #endif
   if (!state->pending.publish(seq, start)) {
     if (ccldPassiveEnter) ccldPassiveEnter(comm->commHash, seq, comm->rank, comm->cudaDev, reinterpret_cast<uintptr_t>(info->stream), 0);
@@ -1909,7 +1999,7 @@ uint64_t ccldEnter(struct ncclComm* comm, const struct ncclInfo* info) {
   }
   if (ccldPassiveEnter) ccldPassiveEnter(comm->commHash, seq, comm->rank, comm->cudaDev, reinterpret_cast<uintptr_t>(info->stream), 1);
   const CcldEnteredSlim entry{seq, start.ns, start.count, start.bytes,
-      static_cast<uint32_t>(info->coll), static_cast<uint32_t>(info->datatype), start.builtinReduction, start.root};
+      ccldEntryOp(comm, info->coll), static_cast<uint32_t>(info->datatype), start.builtinReduction, start.root};
 #ifdef CCLD_HOST_INPUT
   ccldWriteEntered(state, CcldQueuedEntry(entry, observed));
 #else
@@ -2105,7 +2195,7 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   slot.startNs = start.ns;
 #ifdef CCLD_HOST_INPUT
   slot.streamTrace = {};
-  if (ringCollective && plan->ccldFunc==ncclFuncAllReduce)
+  if (ringCollective && !completionOnly)
     slot.streamTrace.id=start.asyncTicket;
 #endif
   slot.treeWait = state->treeTopology && treeAllReduce && plan->ccldProtocol == NCCL_PROTO_SIMPLE ?
@@ -2157,6 +2247,11 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
     work->ccldWaitChannels = (slot.treeWait || slot.ringWait) ? segment.wait(claim.local, true) : nullptr;
     work->ccldGroups = static_cast<uint8_t>(state->frameGroups);
     work->ccldWaitMode = slot.treeWait ? CCLD_TREE_WAIT_MODE : (slot.ringWait ? CCLD_RING_WAIT_MODE : 0);
+    // Ring-only storage extends by one sample per active channel. A
+    // Tree-enabled pool already reserves at least that many bytes.
+    if (slot.ringWait && !slot.mixedPlan && plan->ccldProtocol == NCCL_PROTO_SIMPLE &&
+        state->nranks > 2 && (!strcmp(slot.op, "AllGather") || !strcmp(slot.op, "ReduceScatter")))
+      work->ccldWaitMode = 3;
     // Ring/LL still publishes progress directly to mapped host memory.
     work->ccldCountMode = plan->ccldProtocol == NCCL_PROTO_SIMPLE
         ? state->countMode : static_cast<uint8_t>(CcldCountLegacy);
@@ -2169,7 +2264,8 @@ void ccldPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   }
   if (state->drainAt && previous + 1 == state->drainAt) ccldProcessWorkers().wakeProbe();
   if (previous == 0) {
-    if (state->clockedProbe) state->clockedFirst.fetch_add(1, std::memory_order_relaxed);
+    if (state->demandProbe) ccldProcessWorkers().wakeProbe();
+    else if (state->clockedProbe) state->clockedFirst.fetch_add(1, std::memory_order_relaxed);
     else if (!(state->coalesceProbeWake && state->wakeGate.defer())) ccldProcessWorkers().wakeProbe();
   }
 }

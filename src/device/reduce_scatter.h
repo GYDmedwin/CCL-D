@@ -41,7 +41,9 @@ namespace {
       // step 0: push data to next GPU
       rankDest = ringRanks[nranks-1];
       offset = dataOffset + rankDest * count;
+      const uint64_t firstTick = ccldFirstBegin(work, tid, elemOffset, nelem);
       prims.send(offset, nelem);
+      ccldFirstEnd(work, firstTick);
 
       // k-2 steps: reduce and copy to next GPU
       for (int j=2; j<nranks; ++j) {

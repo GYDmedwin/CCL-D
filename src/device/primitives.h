@@ -31,9 +31,30 @@ __device__ __forceinline__ void ccldCountShmem(int group, bool send, bool recv) 
 }
 
 __device__ __forceinline__ CcldWaitChannel* ccldWaitOutput(ncclDevWorkColl* work, int group) {
-  if (!work || work->ccldWaitMode != CCLD_RING_WAIT_MODE ||
+  if (!work || (work->ccldWaitMode != CCLD_RING_WAIT_MODE && work->ccldWaitMode != 3) ||
       !work->ccldWaitChannels || group != 0) return nullptr;
   return work->ccldWaitChannels + ncclShmem.channelId;
+}
+
+// Ring AG/RS seed a chunk with a send-only primitive. There is no
+// incoming data dependency in this step. Record the interval on lane 0,
+// and veto a local attribution if the credit role waited. Mode 3 reserves
+// a separate lane after the active Ring array. Do not reuse count bits.
+__device__ __forceinline__ uint64_t ccldFirstBegin(ncclDevWorkColl* work, int tid,
+                                                    size_t offset, size_t elems) {
+  return !tid && !offset && elems && work && work->ccldWaitMode == 3 &&
+      work->ccldWaitChannels ? wall_clock64() : 0;
+}
+__device__ __forceinline__ void ccldFirstEnd(ncclDevWorkColl* work, uint64_t begin) {
+  if (!begin) return;
+  const uint64_t end = wall_clock64();
+  // The send's worker/commit barrier has passed. The caller reads only
+  // the send-credit prefix and the host consumes it after the HIP fence.
+  const uint64_t credit = ncclShmem.ccldWaitCounts[0].credit;
+  auto& sample = work->ccldWaitChannels[work->channelHi + 1 + ncclShmem.channelId];
+  __hip_atomic_store(&sample.data, end > begin ? end-begin : uint64_t(0),
+                     __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  __hip_atomic_store(&sample.credit, credit, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 __device__ __forceinline__ CcldWaitChannel* ccldTreeWaitOutput(ncclDevWorkColl* work, unsigned peerSlot) {

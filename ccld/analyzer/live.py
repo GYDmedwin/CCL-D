@@ -18,6 +18,7 @@ from .ccld_analyze import (acknowledged_exclusion, add_decision_arguments, add_l
                            SlowWindows, UNOBSERVED_COLLECTIVE)
 from .clock_bounds import LiveClockBounds
 from .alltoall import ExchangeBook
+from .exchange_batch import dispatch as exchange_dispatch
 from .tree_hang import tie_direction, common_prefix
 from .hang_evidence import interrupted_after_prefix, exit_witnesses, with_exit_witnesses, ProgressHistory
 from .results import RankMaps
@@ -26,7 +27,7 @@ from .wait_history import WaitHistory, TRANSPARENT
 from .tree_s1_vote import CLASSIFIED, vote
 from ..tools.decode_async_wait import RECORD_BYTES, WaitDecoder, indexed_events
 from ..tools.decode_ccld_binary import ChannelMetrics
-from ..tools.live_transport import connections, job_token, pull, sample_clock
+from ..tools.live_transport import MAX_PULL, connections, job_token, pull, sample_clock
 from ..tools.pathvector.pp_attribution import PipelineLive
 
 
@@ -167,6 +168,8 @@ class Communicator:
         elif rank not in self.observed or rank in self.ended:
             self.mark_gap(op, 'event outside an initialized rank stream')
             return
+        if kind == 'entered' and event.get('_sequence_scope'):
+            self.rank_maps.observe_sequence(event, limit=2*self.MAX_PENDING)
         if kind == 'heartbeat':
             self.heartbeats[rank] = max(self.heartbeats.get(rank, 0), event['mono_ns'])
         if kind == 'rank_stream_lost':
@@ -688,10 +691,16 @@ class LiveAnalysis:
                         return
         self.add(event)
 
+    def _ordinary(self, decoder, records):
+        for _, event in indexed_events(decoder, records, range(0, len(records), RECORD_BYTES)):
+            self.add(event)
+
     def receive(self, endpoint, records):
         if records:
-            for _, event in indexed_events(endpoint.decoder, records, range(0, len(records), RECORD_BYTES)):
-                self.add(event)
+            if (type(endpoint.decoder) is WaitDecoder and type(self).add is LiveAnalysis.add
+                    and exchange_dispatch(self, endpoint.decoder, records, self._ordinary)):
+                return
+            self._ordinary(endpoint.decoder, records)
 
     def evaluate(self, allow_partial_hang=True, *, observer_ns=None, resolve=True):
         self.absent = {}
@@ -771,7 +780,7 @@ class _PullRound:
     """Drain peers fairly inside one already fetched, validated cut.
 
     Each source is FIFO. Do not evaluate between slices, compare clocks,
-    or pull additional records. Whole-node bursts can otherwise evict
+    or accept the next network response. Whole-node bursts can otherwise evict
     earlier operations whose last peer is already in the same cut.
     """
     def __init__(self):
@@ -781,22 +790,107 @@ class _PullRound:
         if records:
             self.inputs.append((endpoint, records))
 
-    def dispatch(self, analysis):
+    def slices(self):
         block = 128 * RECORD_BYTES
-        # A type-15 record is an exchange. Keep the dense-only fast path
-        # and the original framing for short or single-agent pulls.
         if len(self.inputs) < 2 or not any(
                 len(raw) > block and 15 in raw[8::RECORD_BYTES] for _, raw in self.inputs):
-            for ep, raw in self.inputs:
-                analysis.receive(ep, raw)
+            yield from self.inputs
             return
         active = deque((ep, raw, 0) for ep, raw in self.inputs)
         while active:
             ep, raw, pos = active.popleft()
-            analysis.receive(ep, raw[pos:pos+block])
+            yield ep, raw[pos:pos+block]
             if pos+block < len(raw):
                 active.append((ep, raw, pos+block))
 
+    def dispatch(self, analysis):
+        for ep, raw in self.slices():
+            analysis.receive(ep, raw)
+
+    async def overlap(self, analysis, read):
+        # Yield only to network I/O. The next cut is immutable bytes in
+        # a Future. Neither endpoint cursors nor decoders are touched by it.
+        for ep, raw in self.slices():
+            if not read.done():
+                await asyncio.sleep(0)
+            analysis.receive(ep, raw)
+
+
+class _IngressBalance:
+    """Decode comparable fractions of queued work, never change source order.
+
+    An equal number of records does not represent equal training progress.
+    Different endpoints can emit different numbers of transfer parts. The
+    fraction only schedules decoding. It is never evidence of a dependency,
+    a missing rank, a completed operation or a timeout.
+    """
+    def __init__(self, limit=MAX_PULL):
+        self.limit = limit
+        self.kept = {}
+        self.ends = {}
+        self.peak = self.deferred_reads = self.rounds = 0
+
+    def hold(self, ep):
+        # A full local page can service the next round. Don't request the
+        # same bytes twice. Refresh every caught-up source on every poll.
+        return (self.ends.get(id(ep), ep.cursor) > ep.cursor and
+                len(self.kept.get(id(ep), b'')) >= self.limit * RECORD_BYTES)
+
+    def schedule(self, batch, endpoints, complete, missing):
+        if not self.kept and (complete or missing or len(endpoints) < 2 or
+                not any(15 in raw[8::RECORD_BYTES] for _, raw in batch.inputs)):
+            return
+        incoming = {id(e): raw for e, raw in batch.inputs}
+        rows = [(ep, self.kept.pop(id(ep), b'') + incoming.get(id(ep), b''))
+                for ep in endpoints]
+        # Never delay a caught-up decision or cross a disconnected cut.
+        if complete or missing:
+            batch.inputs = [(e, raw) for e, raw in rows if raw]
+            return
+        debts = [len(raw)//RECORD_BYTES + self.ends[id(ep)] - ep.cursor
+                 for ep, raw in rows]
+        depth = max(debts)
+        self.rounds += 1
+        batch.inputs = []
+        for (ep, raw), debt in zip(rows, debts):
+            if not raw:
+                continue
+            # A sparse source makes progress too. A source with the largest
+            # backlog always gets a full page. Per source, at most two pages
+            # (one old suffix and one new response) survive until next poll.
+            quota = max(min(128, self.limit),
+                        (self.limit*debt + depth-1)//depth)
+            cut = quota * RECORD_BYTES
+            batch.inputs.append((ep, raw[:cut]))
+            if len(raw) > cut:
+                self.kept[id(ep)] = raw[cut:]
+        self.peak = max(self.peak, self.size())
+
+    def size(self):
+        return sum(map(len, self.kept.values()))//RECORD_BYTES
+
+
+
+
+# Idle budget detects dead agents; a shrinking, sealed backlog gets a
+# separate bounded drain. Advancing wall time alone never certifies coverage.
+class _FinalDrain:
+    def __init__(self, now, idle=10., maximum=90.):
+        self.idle, self.stall, self.limit = idle, now+idle, now+maximum
+        self.fence = None
+        self.remaining = None
+
+    def observe(self, now, endpoints, results, healthy, known_ends=None):
+        if healthy:
+            if self.fence is None:
+                self.fence = tuple(known_ends[id(e)] for e in endpoints) if known_ends else tuple(
+                    r.end for r in results)
+            left = sum(max(0, bound-e.cursor) for bound, e in zip(self.fence, endpoints))
+            # Never renew a lease with unrelated new traffic or retries.
+            if self.remaining is not None and left < self.remaining:
+                self.stall = now+self.idle
+            self.remaining = left
+        return now >= min(self.stall, self.limit)
 
 
 async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, streams):
@@ -807,12 +901,24 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
     peak_pending = peak_node_pending = polls = prefetches = 0
     fetch_s = route_s = decide_s = 0.
     ahead = None
+    balance = _IngressBalance() if (type(analysis) is LiveAnalysis and
+                                      not getattr(analysis, 'capture', None)) else None
     def fetch():
-        return asyncio.gather(*(pull(e.host, e.port, token, e.cursor, timeout, connection=stream)
+        return asyncio.gather(*(asyncio.sleep(0, result=None) if balance and balance.hold(e)
+                                else pull(e.host, e.port, token, e.cursor, timeout, connection=stream)
                                 for e, stream in zip(endpoints, streams)), return_exceptions=True)
 
     def report(pending):
-        print('CCLD_PULL_STATS', json.dumps(dict(polls=polls, peak_pending=peak_pending,
+        book = getattr(analysis, 'exchanges', None)
+        print('CCLD_PULL_STATS', json.dumps(dict(
+              packed_exchange_records=getattr(book, 'packed_records', 0),
+              packed_exchange_seals=getattr(book, 'packed_seals', 0),
+              packed_exchange_fallbacks=getattr(book, 'packed_fallbacks', 0),
+              balance_rounds=balance.rounds if balance else 0,
+              deferred_reads=balance.deferred_reads if balance else 0,
+              peak_buffered=balance.peak if balance else 0,
+              current_buffered=balance.size() if balance else 0,
+              polls=polls, peak_pending=peak_pending,
               peak_node_pending=peak_node_pending, final_pending=pending,
               records=sum(e.cursor for e in endpoints), overlapping_pulls=prefetches,
               fetch_wait_s=fetch_s, dispatch_s=route_s, decision_s=decide_s,
@@ -821,7 +927,7 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
 
     while True:
         if stop.is_set() and shutdown_deadline is None:
-            shutdown_deadline = time.monotonic() + 10
+            shutdown_deadline = _FinalDrain(time.monotonic())
         tick_start = time.monotonic()
         results = await (ahead if ahead is not None else fetch())
         ahead = None
@@ -831,7 +937,18 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
         pending = 0
         polls += 1
         batch = _PullRound()
+        local_only = False
         for endpoint, result in zip(endpoints, results):
+            if result is None and balance and balance.hold(endpoint):
+                # No new network response. Cursors were validated when the
+                # bytes entered the FIFO. This cut cannot finalize a hang.
+                local_only = True
+                complete = False
+                balance.deferred_reads += 1
+                left = balance.ends[id(endpoint)] - endpoint.cursor
+                pending += left
+                peak_node_pending = max(peak_node_pending, left)
+                continue
             if isinstance(result, (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError)):
                 unreachable.append(f'{endpoint.host}:{endpoint.port}')
                 continue
@@ -843,12 +960,27 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
                 report(None)
                 raise
             active += result.active
+            if balance:
+                balance.ends[id(endpoint)] = result.end
             left = result.end - endpoint.cursor
             pending += left
             peak_node_pending = max(peak_node_pending, left)
+        if balance:
+            balance.schedule(batch, endpoints, complete, unreachable)
         try:
-            batch.dispatch(analysis)
-        except ValueError:
+            if (pending and not unreachable and type(analysis) is LiveAnalysis
+                    and shutdown_deadline is None and not stop.is_set()
+                    and not getattr(analysis, "capture", None)
+                    and any(15 in raw[8::RECORD_BYTES] for _,raw in batch.inputs)):
+                ahead = fetch()
+                prefetches += 1
+                await batch.overlap(analysis, ahead)
+            else:
+                batch.dispatch(analysis)
+        except BaseException:
+            if ahead is not None:
+                ahead.cancel()
+                await asyncio.gather(ahead, return_exceptions=True)
             report(None)
             raise
         peak_pending = max(peak_pending, pending)
@@ -866,7 +998,7 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
         # cannot update any cursor or influence this cut's proof.
         dispatched = time.monotonic()
         route_s += dispatched - loaded
-        if (pending and not unreachable and hasattr(analysis, 'shared_bytes')
+        if (ahead is None and pending and not unreachable and hasattr(analysis, 'shared_bytes')
                 and not stop.is_set() and shutdown_deadline is None):
             ahead = fetch()
             prefetches += 1
@@ -891,7 +1023,10 @@ async def monitor_streams(endpoints, token, analysis, poll_s, timeout, stop, str
                 report(pending)
                 return
         if (not ready and time.monotonic() > startup_deadline) or (
-                shutdown_deadline is not None and time.monotonic() > shutdown_deadline):
+                shutdown_deadline is not None and shutdown_deadline.observe(
+                    time.monotonic(), endpoints, results, not unreachable,
+                balance.ends if local_only else None)):
+            report(pending)
             pending = ', '.join(unreachable) if unreachable else 'undrained rank streams'
             raise ValueError(f'could not establish complete telemetry from {pending}')
         delay = poll_s if unreachable or complete else 0

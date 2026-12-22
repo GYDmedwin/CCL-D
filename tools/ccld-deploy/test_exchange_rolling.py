@@ -101,3 +101,25 @@ class ExchangeStorage(unittest.TestCase):
             gap = dict(category='exchange',exchange_status='incomplete',plan_coverage='incomplete')
             log.write_text(json.dumps(gap)+'\n'+json.dumps(summary))
             self.assertFalse(summary_ok(path,1))
+
+    def test_only_matching_checked_completion_retires_pending(self):
+        import json
+        from ccld_run import summary_ok
+        provisional = dict(category="exchange", comm_hash="abc", op_count=3, op="AllToAllv",
+                           provisional=True, kind="H1", exchange_status="pending",
+                           plan_coverage="pending", evidence_scope="peer_progress")
+        end = dict(provisional, provisional=False, kind="undetermined", exchange_status="consistent",
+                   plan_coverage="remote_plans_observed", peer_coverage="complete",
+                   observed_directions=12, expected_directions=12, mismatch_count=0, unknown_edges=0)
+        summary = dict(category="summary",nodes=1,events={"comm_init":4,"exchange":45},
+                       incomplete_communicators=0,communicators_with_gaps=0,completed_operations={"AllToAllv":4})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            for follow,ok in (([],False),([end],True),([dict(end,op_count=4)],False),
+                              ([dict(end,comm_hash="other")],False),([dict(end,unknown_edges=1)],False),
+                              ([dict(end,observed_directions=11)],False),
+                              ([dict(end,mismatch_count=1)],False),([dict(end,op="AllToAll")],False),
+                              ([dict(end,exchange_status="incomplete"),end],False)):
+                rows=[provisional,*follow,summary]
+                (path/"analysis.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
+                self.assertEqual(summary_ok(path,1),ok)

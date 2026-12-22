@@ -293,6 +293,11 @@ def decode_event(e, raw, allow_fragment=False):
             result.update(start_mono_ns=e.startNs, duration_ns=e.nowNs - e.startNs)
     elif e.type == 2:
         result.update(op=text(e.op), count=e.count, bytes=e.bytes, datatype=text(e.datatype))
+        if e.reason == b'seqSPv1' and not e.nChannels and e.seq and 0 <= e.rank < e.nranks:
+            kind = {b'AllGather': 1, b'ReduceScatter': 2}.get(e.op)
+            expected = (e.seq, e.hash, e.nowNs, e.rank, e.nranks, e.count, kind)
+            if kind and struct.unpack_from('<7Q', raw, 240) == expected:
+                result['_sequence_scope'] = 'SP'
         if e.reason == b'hipInV1' and result['op'].lower() == 'allreduce' and not e.nChannels:
             begin, release, cpu, api, seq, comm, start = struct.unpack_from('<7Q', raw, 240)
             if (api in (1, 2, 3) and (seq, comm, start) == (e.seq, e.hash, e.nowNs)
@@ -316,7 +321,8 @@ def decode_event(e, raw, allow_fragment=False):
             if not e.startNs <= first_progress < e.nowNs:
                 raise ValueError('first progress is outside the observed operation')
             result['first_progress_observed_mono_ns'] = first_progress
-        if (e.type == 4 and e.reason == b'ring_wait_v1' and e.op == b'AllReduce'
+        if (e.type == 4 and e.reason == b'ring_wait_v1' and
+                e.op.lower() in (b'allreduce', b'allgather', b'reducescatter')
                 and e.algorithm.lower()==b'ring' and raw[248:256] in (b'hipWv1\0\0', b'hipPv1\0\0', b'hipWv2R\0', b'hipWv2B\0')):
             link, q, h, p, r = struct.unpack_from('<5Q', raw, 256)
             if (link == (e.seq ^ e.hash ^ e.startNs) and 0 < e.startNs <= h <= r <= e.nowNs

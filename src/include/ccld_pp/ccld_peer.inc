@@ -6,7 +6,7 @@ static CcldLogEvent ccldPeerReport(CcldState* s, const CcldPpJournal::Batch& bat
                                     const CcldPpEndpoint& e, bool final, uint64_t now) {
   auto out = ccldExchangeFence(s, e, final ? 6 : 5, now);
   out.frameChannels = std::min(32u, unsigned(s->nranks)-out.frameBytes);
-  auto* cells = static_cast<const CcldPeerCell*>(s->pp->samples.host);
+  auto* cells = batch.host;
   uint64_t mask = 0;
   for (const auto& it : batch.peers) {
     if (it.seq != e.sequence || it.peer < e.ordinal || it.peer >= e.ordinal+32) continue;
