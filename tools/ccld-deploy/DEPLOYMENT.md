@@ -686,6 +686,8 @@ python3 -m ccld.analyzer.ccld_analyze "$DST" \
 - 持续存储压力超过预算时，检查 `unread_pressure_evictions`、`source_drops`、`coverage_ok` 和 `gapped_domains`。已确认回收不代表原始证据可无限期回放。数据库本身的写入或共享文件系统不可用仍会影响采集。
 - `rank_exit` 表示经证实的进程退出影响了集合通信。退出前有未写出的尾部记录时，只有其余成员在同一通信域连续完成、随后出现同机成员在退出后的等待快照，才可跨过这段记录。此时 `first_unconfirmed_op` 标明最早未获完整记录的操作，`completed_by_survivors_through` 是其余成员完成的末次操作，`op_count` 是实际观察到受阻的操作。缺失记录仍然计入覆盖风险，不能用作健康基线或 H1 定责。
 - 当 `evidence_scope=repeated_directional_wait` 时，连续独立调用中有同方向等待，扣除前驱重叠后的最短服务时间也偏离健康历史，但未越过整次通信告警门槛。可通过 `global_communication_candidates` 和 `supporting_ops` 排查。该记录不参与正式定责或其他告警投票。
+- Ring AllReduce 开启 `--ring-wait-phases` 和动态基线后，`evidence_scope=post_ready_service` 表示全员输入就绪后，前驱仍在等额度、后继仍在等数据。同一发送方至少连续三次通过同一种复核，才独立确认持续弱 S2。时长复核用就绪后服务时间的下界，对照健康时从最后提交到最早完成的时长上界。开启 `--single-operation-proof` 时还可用就绪后的双侧等待增量，对照同拓扑历史峰值与本次其他发送方的整次等待上界。两种复核分别使用原慢速倍率，票数不混用。`supporting_ops` 列出依据，`confirmed_prior_ops` 列出本次追认的操作，请勿重复计数。
+- `input_origin=stream_backlog` 表示对端已在等待时，本地提交流还未就绪。若只掌握本地边界，`common_service_upper_ms` 给出共同通信阶段的时长上界。上界在健康范围内时，该次排队不参与通信故障确认。仅凭排队不能认定某个计算核故障。
 - 当 `evidence_scope=local_admission_skew` 时，重复出现的入场偏差仍在整次通信告警门槛内。若 `rank_mapping_status=verified`，请用 `global_compute_candidates` 和 `supporting_ops` 核对对应的训练进程和调用。候选不会自动写入 `roots`。
 - 混合异常下，某个 Rank 在本机上一操作结束后长时间未提交，仍有可能早于其他节点入场。`local_entry_outliers` 仅供排查。仅当确有晚到和独立通信停滞的证据时，才可确认相应调用的混合异常。若出现 `confirmed_at_op`，它是补足证据的调用号，`op_count` 才是发生故障的调用号。
 

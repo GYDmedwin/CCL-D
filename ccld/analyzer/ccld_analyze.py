@@ -26,7 +26,7 @@ if __package__:
                            fresh_arrivals, fresh_cohort, vote_horizon_ns, AdmissionSupport, EntrySkew)
     from .entry_proof import direct_admission
     from .single_operation import prove_once
-    from .async_input import explain as stream_explain, upper as stream_upper
+    from .async_input import explain as stream_explain, upper as stream_upper, pending_ceiling
     from .phase_reference import split_review, reconcile, paired_peak
     from .ring_roles import RoleRun, ServiceSignal, _local_residuals
     from .ring_wait import graph_wait_scores, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries, local_service_split, confirm_local_split, FirstSendHistory, confirm_first_send
@@ -40,7 +40,7 @@ else:
                            fresh_arrivals, fresh_cohort, vote_horizon_ns, AdmissionSupport, EntrySkew)
     from entry_proof import direct_admission
     from single_operation import prove_once
-    from async_input import explain as stream_explain, upper as stream_upper
+    from async_input import explain as stream_explain, upper as stream_upper, pending_ceiling
     from phase_reference import split_review, reconcile, paired_peak
     from ring_roles import RoleRun, ServiceSignal, _local_residuals
     from ring_wait import graph_wait_scores, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries, local_service_split, confirm_local_split, FirstSendHistory, confirm_first_send
@@ -1030,12 +1030,14 @@ class SlowWindows:
         phase_candidate = {}
         duration_bounds = None
         direct = reference and ring_probe and cross_host and world > 2 and self.cfg.rolling_baseline
-        if (direct and profile.ready is not None and when > profile.ready
-                and prev_entry and prev_entry[0] == op - 1 and len(profile.entry_refs) == 3):
-            # Reuse the normal duration scan. A separated supplier must
-            # complete at least one typical service duration faster.
-            durations = [e['duration_ns'] for e in states.values()]
-            duration_bounds = min(durations), max(durations)
+        # Keep device readiness separate from host admission. The latter
+        # has a different estimator for same-host calls, the former does not.
+        local_input = (reference and ring_probe and world > 2 and not multiple_hosts
+                       and self.cfg.rolling_baseline and self.cfg.single_operation_proof
+                       and ('_stream_span' in states[0] or profile.stream_history))
+        calibrated = ((direct or local_input) and profile.ready is not None and when > profile.ready
+                      and prev_entry and prev_entry[0] == op - 1 and len(profile.entry_refs) == 3)
+        if calibrated:
             normal = sorted(a[0] for a in profile.entry_refs)[1]
             if self.cfg.single_operation_proof and profile.stream_history:
                 stream = stream_explain(op, states, rank_hosts, prev_entry[1], snapshots,
@@ -1045,6 +1047,13 @@ class SlowWindows:
                     item.update(stream, window=int(window), baseline='dynamic',
                                 operation_profile=dict(zip(PROFILE_FIELDS, key)))
                     self.emit(item)
+                    if not direct and stream['service_status'] == 'within_reference':
+                        if profile.service is not None:
+                            profile.service.invalidate()
+                        return
+        if direct and calibrated:
+            durations = [e['duration_ns'] for e in states.values()]
+            duration_bounds = min(durations), max(durations)
             # A blocked consumer explains post-submit time only. Close
             # the service path independently of the earlier host interval.
             service_closed = stream and stream['service_status'] == 'within_reference'
@@ -1202,11 +1211,26 @@ class SlowWindows:
                     return
                 self.emit_admission(profile, key, op, states, reference_ms, evidence, detail=detail)
                 return
+        # Screen before learning. A persistent directional outlier can
+        # otherwise move the duration median before the service vote closes.
+        # A whole-call peak only holds this sample out of training. The
+        # decision still needs a fresh, bounded increment after readiness.
+        pressure = None
+        if (calibrated and self.cfg.single_operation_proof and not stream
+                and len(profile.paired_history) == len(profile.entry_refs)
+                and normal > 0 and all(e['duration_ns'] > normal for e in states.values())):
+            now = paired_peak(states)
+            history = profile.paired_history
+            if (now and all(v and v[1] == now[1] and i == anchor[0]
+                            for (i, v), (_, anchor) in zip(history, profile.entry_refs))):
+                peak = max(v[0] for _, v in history)
+                if peak > 0 and now[0] > peak * (1 + self.cfg.slow_threshold):
+                    pressure = (peak, tuple(v[1] for v in profile.entry_refs), now[2])
         previous_count = profile.count
         accepted = profile.rolling.accepted
         base, source = profile.observe(when, states, self.cfg, track_admission,
-                                       duration_bounds, learn=not (split_pending or independent or stream))
-        if direct and (profile.count > previous_count or profile.rolling.accepted > accepted):
+                                       duration_bounds, learn=not (split_pending or independent or stream or pressure))
+        if (direct or local_input) and (profile.count > previous_count or profile.rolling.accepted > accepted):
             longest = duration_bounds[1] if duration_bounds else max(e['duration_ns'] for e in states.values())
             profile.entry_refs.append((longest, reference))
             if self.cfg.single_operation_proof:
@@ -1214,7 +1238,7 @@ class SlowWindows:
                     if profile.stream_history is None:
                         profile.stream_history = deque(maxlen=3)
                     profile.stream_history.append((op, stream_upper(states)))
-                if '_input_scope' in states[0]:
+                if direct and '_input_scope' in states[0]:
                     if profile.input_history is None:
                         profile.input_history = deque(maxlen=profile.entry_refs.maxlen)
                     profile.input_history.append((op, {r: e.get('_input_scope') for r, e in states.items()}))
@@ -1225,7 +1249,7 @@ class SlowWindows:
                         profile.input_history.popleft()
                     if not profile.input_history:
                         profile.input_history = None
-            if clocks is not None:
+            if local_input or (direct and clocks is not None):
                 sample = paired_peak(states)
                 last = profile.paired_history[-1][1] if profile.paired_history else None
                 if sample and last and sample[1] == last[1]:
@@ -1394,13 +1418,39 @@ class SlowWindows:
                 and world > 2 and previous and rank_hosts and len(states) == world
                 and source == 'dynamic' and base > 0 and self.cfg.rolling_baseline
                 and all(operation_profile(e) == key for e in states.values())):
+            # A queued consumer can show reciprocal pressure on every
+            # channel over many calls. Repetition is not an independent
+            # service witness. Stop before any whole-call vote or fallback.
+            ceiling = pending_ceiling(states, base * (1 + self.cfg.slow_threshold) * 1e6)
+            if ceiling and not independent:
+                if profile.service is not None:
+                    profile.service.invalidate()
+                if not stream:
+                    note = result_common(self.comm, op, 'observation')
+                    note.update(ceiling, kind='undetermined', roots=[], group='ring-service',
+                                method='input_boundary', evidence_scope='common_service_bound',
+                                t_base_ms=base, operation_profile=dict(zip(PROFILE_FIELDS, key)),
+                                reason='input not ready; no independent common service excess')
+                    self.emit(note)
+                return
             if profile.service_signal is None:
                 profile.service_signal = ServiceSignal()
-            signal = profile.service_signal.observe(states, rank_hosts, previous, base, op, self.cfg)
+            signal = profile.service_signal.observe(
+                states, rank_hosts, previous, base, op, self.cfg, reference=reference,
+                transition=transition, snapshots=snapshots, clocks=clocks, pressure=pressure,
+                allow_proof=not (independent or idle or waiting_entry or split or split_pending
+                                 or phase_candidate or stream or input_note
+                                 or admission and (admission.delayed_rank is not None
+                                                   or admission.confirmed_rank is not None)))
             if signal and not independent:
-                note = result_common(self.comm, op, 'observation')
+                confirmed = signal.get('service_confirmed') is True
+                note = result_common(self.comm, op, 'slow' if confirmed else 'observation')
                 note.update(signal, operation_profile=dict(zip(PROFILE_FIELDS, key)))
                 self.emit(note)
+                if confirmed:
+                    if profile.service is not None:
+                        profile.service.invalidate()
+                    return
         # Preserve bilateral per-operation evidence before reducing to one
         # window representative. Only an independently stalled service can vote.
         # Local to this operation. Service and role evaluation consume the
