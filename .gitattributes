@@ -1,0 +1,3 @@
+# Bash reads CR as part of the token, including in generated scripts.
+*.sh text eol=lf
+*.sh.in text eol=lf
