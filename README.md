@@ -1,5 +1,7 @@
 # CCL-D for RCCL 2.27.7 · DTK 26.10
 
+> [连续慢通信的诊断与升级](tools/ccld-deploy/DEPLOYMENT.md#连续慢通信的诊断与升级)　单机和多机使用相同的前驱等待扣除逻辑。升级时请重新编译 RCCL，并同步更新采集和分析工具。
+
 > [64 卡验收范围与限制](tools/ccld-deploy/VALIDATION.md)涵盖健康训练步时、计划槽回收、Watch 恢复和两类交换的六类故障。
 
 > **MoE 与滚动分析更新**　[计划槽自动扩缩与在线配置](tools/ccld-deploy/DEPLOYMENT.md#moe-高并发下的计划槽)已纳入本分支，启用逐对端采集后无需手调槽数。[常驻 Watch](tools/ccld-deploy/DEPLOYMENT.md#watch-遇到文件锁时如何处理) 在滚动库暂时锁定时保留游标并重试。升级请重新编译 RCCL，整套替换分析器与部署工具，并重建选用的原生解码模块。

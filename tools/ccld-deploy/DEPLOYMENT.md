@@ -1,9 +1,19 @@
 # CCL-D 在线与离线部署手册
-RCCL 2.27.7 · DTK 26.10 · `rccl-dtk2610` · 2026-12-21
+RCCL 2.27.7 · DTK 26.10 · `rccl-dtk2610` · 2026-12-22
 
 [配套 PDF](CCL-D-RCCL-Deployment.pdf) · [在线输入证据接入](NATIVE_INPUT.md) · [验证范围](VALIDATION.md)
 
 > 原有命令可继续使用。需要判断提交前晚到与设备排队时，请先按[在线输入证据接入](NATIVE_INPUT.md)构建，再按本文第 4 节配置节点。附录中使用独立构建目录，请保留对应的 `CCLD_LIB` 路径。
+
+## 连续慢通信的诊断与升级
+
+1. 停止旧作业后，在当前分支按原构建步骤重新编译 RCCL。新作业的所有节点统一加载更新后的 `librccl.so.1`，同步更新节点采集器、Watch 与分析器。请保留原作业的采集目录，给新作业使用独立目录。
+2. 原有训练代码、启动命令与存储参数可沿用。保持 Ring 等待采集开启（`NCCL_CCLD_WAIT_ENABLE=1`）。沿用部署工具已有的阶段证据配置。跨机启用时钟界限时，请确保节点间校时服务可达。此更新无需新增环境变量。
+3. 分析器比较每个 Rank 上一次完成至本次提交的间隔，排除由前序通信继承的晚到，再用输入就绪后的方向等待判断通信阻塞。S1 表示独立的输入晚到，S2 表示通信侧阻塞，S3 需要两类独立证据。同一 Rank 可以同时出现在两类根因中。
+4. 优先查看 `kind` 和 `global_roots`，用 `global_compute_roots` 和 `global_communication_roots` 区分角色。全局编号以 `rank_mapping_status=verified` 为准。`detected`、`undetermined` 和候选集合仅供复核。当输入排队与通信耗时无法分开时，结果保留候选。`confirmed_prior_ops` 仅列出后续证据能明确追认的操作。
+
+旧采集记录可供新版分析器复查。已经缺失的阶段计数无法事后补录。
+
 
 使用 MoE 专家交换时，请同时阅读[AlltoAll 和 AlltoAllv 的配置与核对方法](../../ccld/ALLTOALL.md)。
 

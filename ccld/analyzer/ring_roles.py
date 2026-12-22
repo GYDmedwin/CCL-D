@@ -253,8 +253,9 @@ def release_cohort(states, previous, hosts, anchors, base, transitions=()):
     """Compare local release-to-next-submit gaps, never raw host timestamps.
 
     A skew in prior releases is inherited when each member does the same
-    work after its own completion. Require a stationary, positive cadence in
-    consecutive healthy references. A queued or ambiguous call cannot vote.
+    work after its own completion. Compare spread *within* each transition:
+    a common change between iterations is not an outlier at any rank.
+    Require a positive, observed idle interval. Queued calls cannot vote.
     An outlier only nominates a producer: a waiting receiver must prove it.
     """
     if len(anchors) < 3 or not previous or previous.keys() != states.keys() or not base > 0:
@@ -263,35 +264,75 @@ def release_cohort(states, previous, hosts, anchors, base, transitions=()):
     # Healthy service anchors need not be consecutive. Never subtract
     # times across a missing ordinal: each stored gap was measured against
     # the immediately preceding completion, before service filtering.
-    if transitions and tuple(x[0] for x in transitions) == tuple(x[0] for x in anchors):
-        lo = min(x[1] for x in transitions)
-        hi = max(x[2] for x in transitions)
+    n = len(anchors)
+    recent = tuple(transitions)[-(2*n + 1):]
+    calibrated = False
+    if recent and tuple(x[0] for x in recent[-n:]) == tuple(x[0] for x in anchors):
+        # A transition is indexed by its destination. Its oldest entry
+        # starts outside the window; N anchors bound N-1 internal gaps.
+        ranges = [(low, high) for _, low, high in recent[1-n:]]
+        if any(high - low > limit for low, high in ranges):
+            # Service calibration and admission calibration are distinct.
+            # A completed, fast service can follow a noisy release. Require
+            # a strict majority of concordant, *measured* idle intervals
+            # within a contiguous history. Neither queued calls nor holes
+            # can be turned into a comparable sample. Never widen the
+            # cadence envelope using a discordant observation.
+            if any(b[0] != a[0] + 1 for a, b in zip(recent, recent[1:])):
+                return
+            window = [(low, high) for _, low, high in recent[1:]]
+            if any(low <= limit or high < low for low, high in window):
+                return
+            stable = [(a, b) for a, b in window if b - a <= limit]
+            if (len(stable) < n or 2 * len(stable) <= len(window)
+                    or not any(b - a <= limit for a, b in ranges)):
+                return
+            # Agreement within a transition and changes of common pace
+            # between transitions are independent. Require each retained
+            # reference to be corroborated by a different observation.
+            # Keep the union of their supports, not the convex hull.
+            if any(not any(i != j and max(a, c) - min(b, d) <= limit
+                           for j, (c, d) in enumerate(stable))
+                   for i, (a, b) in enumerate(stable)):
+                return
+            ranges = stable
+            calibrated = True
     else:
-        lo, hi = float('inf'), 0
+        ranges = []
         for (seq, a), (following, b) in zip(anchors, anchors[1:]):
             if following != seq + 1 or a.keys() != states.keys() or b.keys() != states.keys():
                 return
+            intervals = []
             for r in states:
                 if not hosts.get(r) or a[r][2] != hosts[r] or b[r][2] != hosts[r]:
                     return
-                delta = b[r][0] - a[r][1]
-                lo, hi = min(lo, delta), max(hi, delta)
-    if lo <= limit or hi - lo > limit:
+                intervals.append(b[r][0] - a[r][1])
+            ranges.append((min(intervals), max(intervals)))
+    if any(low <= limit or high < low or high - low > limit for low, high in ranges):
         return
+    lo, hi = min(x[0] for x in ranges), max(x[1] for x in ranges)
     gaps = {r: e['start_mono_ns'] - previous[r][1] for r, e in states.items()}
-    if min(gaps.values()) <= 0 or min(gaps.values()) < lo - limit:
+    if min(gaps.values()) <= limit or min(gaps.values()) < lo - limit:
         return
-    late = tuple(sorted(r for r, gap in gaps.items() if gap > hi + limit))
+    common = median(gaps.values())
+    if calibrated:
+        matched = [(a, b) for a, b in ranges if a - limit <= common <= b + limit]
+        if not matched:
+            return
+        lo, hi = min(a for a, _ in matched), max(b for _, b in matched)
+        if min(gaps.values()) < lo - limit:
+            return
+    late = tuple(sorted(r for r, gap in gaps.items() if gap - common > limit))
     if len(late) * 2 >= len(gaps):
         return
     early = [v for r, v in gaps.items() if r not in late]
     spread = max(early) - min(early)
     if spread > limit:
         return
-    gap = min((gaps[r] - max(early) for r in late), default=0)
+    gap = min(gaps[r] for r in late) - max(early) if late else 0
     if late and (gap <= limit or late != independent_idle(states, previous, base)):
         return
-    return late, dict(release_reference_ms=[lo / 1e6, hi / 1e6],
+    return late, dict(release_common_ms=common / 1e6, release_reference_ms=[lo / 1e6, hi / 1e6],
                       release_spread_ms=spread / 1e6, release_excess_ms=gap / 1e6)
 
 
@@ -715,8 +756,9 @@ def _joint_ready(states, hosts, previous, anchors, clocks, *, admission_only=Fal
     for r, e in states.items():
         h = hosts[r]
         launch[h] = max(launch.get(h, 0), e['start_mono_ns'], previous[r][1])
-    if len(launch) < 2:
-        return
+    if len(launch) == 1:
+        # entry_bounds already used the latest local entry and predecessor.
+        return proof[1]
     frontier = dict(proof[1])
     for seq, group in anchors:
         local = {}
@@ -837,6 +879,28 @@ def _service_suffix(states, hosts, previous, anchors, snapshots, clocks, base, s
                                          validate_tail=True, complement=complementary) != senders):
         return
     return ready, local_span, drained, tail
+
+
+def _shared_owner(states, hosts, previous, anchors, snapshots, clocks, base, senders, cfg, detail):
+    """Two non-overlapping intervals, one owner. Missing evidence vetoes the proof."""
+    if __package__:
+        from .async_input import interval
+    else:
+        from async_input import interval
+    if detail['release_excess_ms'] <= base * (1 + cfg.slow_threshold):
+        return
+    observed = {}
+    for r, e in states.items():
+        mark = interval(e)
+        if not mark:
+            return
+        observed[r] = previous[r][0], max(previous[r][1], mark[3])
+    # Move each local lower boundary for counting waits to the last
+    # possible ready time before deriving a common service frontier.
+    suffix = _service_suffix(states, hosts, observed, anchors, snapshots, clocks,
+                             base, senders, cfg)
+    if suffix:
+        return dict(detail, min_post_admission_service_ms=suffix[3] / 1e6)
 
 
 def _bounded_queued_readiness(states, hosts, previous, anchors, snapshots, clocks, base, senders, cfg):
@@ -1216,8 +1280,14 @@ class RoleRun:
                     limit = recent
                     nomination = 'independent_idle_recent'
         senders = tuple(row.get('communication_candidates') or row.get('communication_roots', ()))
+        # Shared identity requires two disjoint observations on this
+        # very call. Never resolve it from recurrence of the same suspect.
+        shared = bool(set(producers).intersection(senders))
+        if shared and (len(producers) != 1 or producers != senders or split is not None
+                       or row.get('roots') or nomination != 'independent_idle'
+                       or row.get('evidence_scope') != 'post_ready_service'):
+            return
         if (not producers or not senders or 2 * len(producers) >= len(states)
-                or set(producers).intersection(senders)
                 or set(row.get('compute_candidates', ())) - set(producers)):
             return
         # Diagnose the global order and the local edge independently.
@@ -1308,6 +1378,23 @@ class RoleRun:
                 if not seen:
                     return
             evidence.extend((r, *w) for w in seen)
+        if shared:
+            # The reciprocal wait above must have started before the
+            # producer submitted. Only count new waits after *all*
+            # participating streams were independently observed ready.
+            if calibrated is not None:
+                return
+            row.update(kind='S3', roots=list(senders), compute_roots=list(producers),
+                       communication_roots=list(senders), service_confirmed=True,
+                       data_wait_observers=sorted({w[2] for w in evidence}),
+                       min_observed_lead_ms=min(w[3] for w in evidence) / 1e6,
+                       entry_scope='direct_ring_dependency', service_scope='post_ready_ring_direction',
+                       evidence_scope='disjoint_same_rank_phases', detections=1,
+                       supporting_ops=[row['op_count']])
+            for field in ('reason', 'communication_candidates', 'compute_candidates',
+                          'local_entry_outliers'):
+                row.pop(field, None)
+            return
         dominance = None
         if split is None:
             bounds = entry_bounds(states, hosts, previous, anchors, (), clocks)
@@ -1493,8 +1580,11 @@ class RoleRun:
         """
         prior, self.release = getattr(self, 'release', None), None
         self.release_seed = None
-        if (not snapshots or not senders
-                or not cfg.rolling_baseline or len(set(hosts.values())) < 2):
+        # A completion may carry a bounded counter prefix. The suffix
+        # verifier must still certify a post-entry cut and pending work.
+        if (not senders or not cfg.rolling_baseline
+                or (not snapshots and not any(e['channels'] and
+                    'wait_cut_age_ns' in e['channels'][0] for e in states.values()))):
             return
         fresh = release_cohort(states, previous, hosts, anchors, base,
                                getattr(self, 'transitions', ()))
@@ -1502,7 +1592,24 @@ class RoleRun:
             return
         producers, detail = fresh
         if set(producers).intersection(senders):
-            return
+            # Local entry order may have no minority when an entire host
+            # inherits a skew. Nominate using the release-relative gap,
+            # then require an independent, live reciprocal edge below.
+            if (not cfg.single_operation_proof or len(senders) != 1 or producers != senders
+                    or getattr(self, 'release_boundary', None) != op
+                    or set(contenders) - set(senders)):
+                return
+            proof = _shared_owner(states, hosts, previous, anchors, snapshots, clocks,
+                                  base, senders, cfg, detail)
+            if not proof:
+                return
+            return dict(proof, group='ring-service', method='paired_ring_roles',
+                        admission_reference='previous_completion', kind='undetermined', roots=[],
+                        compute_candidates=list(producers), communication_candidates=list(senders),
+                        min_fresh_service_ms=min(residuals.values()) / 1e6,
+                        evidence_scope='post_ready_service', admission_limit_ms=base,
+                        detections=0, supporting_ops=[],
+                        reason='same owner requires a direct pre-entry wait')
         completion = None
         if not producers:
             # A wait deficit only nominates an endpoint. Require equal
@@ -1515,6 +1622,12 @@ class RoleRun:
                     senders = expanded
                     completion = dict(eligible=set(whole['verified']), verified={})
         if set(contenders) - set(senders):
+            return
+        # A known asynchronous queue is independent of host admission.
+        # Never remove an input stall by crediting the preceding call.
+        if any(e.get('_stream_span') and (not isinstance(e['_stream_span'], tuple)
+               or len(e['_stream_span']) != 4 or e['_stream_span'][0] or e['_stream_span'][2])
+               for e in states.values()):
             return
         cut = _service_suffix(states, hosts, previous, anchors, snapshots, clocks, base, senders, cfg,
                               complementary=completion)
@@ -1535,7 +1648,11 @@ class RoleRun:
         # profile. Its service need not have been healthy. Only later,
         # consecutive proofs can confirm the new run. Nothing before a
         # gap, topology change or ownership change contributes to it.
-        if not linked and getattr(self, 'release_boundary', None) != op:
+        # The first vote must match a known cadence. After a continuous
+        # seed the whole cohort can change pace together. An independent
+        # excess or a missing counter prefix still breaks the pure run.
+        if not linked and (getattr(self, 'release_boundary', None) != op
+                           or detail['release_common_ms'] > detail['release_reference_ms'][1] + base):
             return
         count, ops = (prior[4] + 1, prior[5]) if linked else (1, deque(maxlen=self.ops.maxlen))
         ops.append(op)
@@ -1594,7 +1711,7 @@ class RoleRun:
         cross = len({hosts[r] for r in states}) > 1
         contenders = tuple(r for r in score['forced_top_ranks']
                            if score['scores'][str(r)] >= cfg.ring_wait_gap)
-        if cross:
+        if cross or getattr(self, 'release_boundary', None) == op:
             vote = self._release_vote(states, hosts, previous, anchors, snapshots, clocks,
                                       base, op, cfg, senders, contenders, residuals)
             if vote is not None:
