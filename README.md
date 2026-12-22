@@ -1,6 +1,6 @@
 # CCL-D for RCCL
 
-> [连续慢通信的诊断与升级](tools/ccld-deploy/DEPLOYMENT.md#连续慢通信的诊断与升级)　单机和多机使用相同的前驱等待扣除逻辑。升级时请重新编译 RCCL，并同步更新采集和分析工具。
+> [连续慢通信的诊断与升级](tools/ccld-deploy/DEPLOYMENT.md#连续慢通信的诊断与升级)　Ring AllReduce 连续慢诊断会检查输入就绪后是否仍有独立通信等待。已使用上一版配套采集库时，本次只需更新分析器。
 
 > [64 卡验收范围与限制](tools/ccld-deploy/VALIDATION.md)涵盖健康训练步时、计划槽回收、Watch 恢复和两类交换的六类故障。
 
