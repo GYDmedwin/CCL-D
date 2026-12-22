@@ -7,7 +7,7 @@
   },
   "rccl": {
     "branch": "rccl",
-    "commit": "9abe0dcb257c93978556bae713f626651e1234ea",
+    "commit": "a28d6458d24699ba5ea3fc817712522a8fd76fc2",
     "version": "2.22.3-1",
     "native_sha256": "5880b5e1c9ffa4dc6066c653f7dbeb376ae92f53764279be46a93fce163eb9eb"
   }
