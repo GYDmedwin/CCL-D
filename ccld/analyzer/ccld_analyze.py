@@ -846,7 +846,9 @@ class SlowProfile:
         self.paired_history = deque(maxlen=self.entry_refs.maxlen)
         self.anchors = deque(maxlen=3)
         self.service_anchors = deque(maxlen=3)
-        self.release_transitions = deque(maxlen=self.service_anchors.maxlen)
+        # Keep two calibration windows of observed adjacent transitions
+        # plus their left boundary. Store endpoints, never rank vectors.
+        self.release_transitions = deque(maxlen=2 * self.service_anchors.maxlen + 1)
         self.release_op = None
         self.idle = None
         self.detections = defaultdict(int)
@@ -987,11 +989,15 @@ class SlowWindows:
         track_admission = bool(tree_probe or (ring_probe and cross_host))
         # The release anchor and the service vote inspect this same complete
         # operation. Validate every member once, never cache across operations.
-        ring_consistent = (key and key[0] == 'allreduce' and key[3] == 'ring'
-                           and world >= 2 and len(states) == world and rank_hosts
-                           and len(set(rank_hosts.values())) > 1
+        ring_call = (key and key[0] == 'allreduce' and key[3] == 'ring'
+                     and world >= 2 and len(states) == world and rank_hosts)
+        multiple_hosts = ring_call and len(set(rank_hosts.values())) > 1
+        ring_consistent = (ring_call and (multiple_hosts or
+                                         (ring_probe and world > 2 and self.cfg.rolling_baseline))
                            and all(operation_profile(e) == key for e in states.values()))
-        if ring_consistent and ring_probe and cross_host and self.cfg.rolling_baseline:
+        # A release interval is rank-local. Retain it on one host as well
+        # as across hosts, without enabling the cross-clock S1 estimator.
+        if ring_consistent and ring_probe and self.cfg.rolling_baseline:
             # A conflicting terminal or loss of a phase is an evidence
             # gap, even if a different member supplied the window winner.
             if any(v.get('_phase_capacity_lost') or v.get('_terminal_conflict')
@@ -1006,7 +1012,7 @@ class SlowWindows:
                     return
         reference = release_anchor(op, states, rank_hosts) if ring_consistent and key[1] > 0 else None
         transition = None
-        if reference and ring_probe and cross_host and self.cfg.rolling_baseline:
+        if reference and ring_probe and self.cfg.rolling_baseline:
             if (getattr(profile, 'release_op', None) == op - 1 and prev_entry
                     and prev_entry[0] == op - 1 and prev_entry[1].keys() == states.keys()):
                 # Store two scalars, not a second per-rank history. The
@@ -1282,8 +1288,9 @@ class SlowWindows:
             if profile.branch_refs is None:
                 profile.branch_refs = deque(maxlen=3)
             profile.branch_refs.append((op, states))
-        if local_idle and all(operation_profile(e) == key for e in states.values()):
-            reference = release_anchor(op, states, rank_hosts)
+        if local_idle and (ring_consistent or all(operation_profile(e) == key for e in states.values())):
+            if not ring_consistent:
+                reference = release_anchor(op, states, rank_hosts)
             if reference is not None:
                 if profile.idle is None:
                     profile.idle = IdleEntry()
@@ -1296,7 +1303,7 @@ class SlowWindows:
         if ring_consistent and reference is not None:
             if profile.idle is None:
                 profile.idle = IdleEntry()
-            if world > 2 and self.cfg.rolling_baseline:
+            if multiple_hosts and world > 2 and self.cfg.rolling_baseline:
                 idle = profile.idle.observe(reference, states, rank_hosts, base, source, self.cfg)
             if source == 'dynamic':
                 if max(e['duration_ns'] for e in states.values()) <= base * 1e6:
@@ -1311,7 +1318,7 @@ class SlowWindows:
                         <= base * (1 + self.cfg.slow_threshold) * 1e6)):
                 profile.service_anchors.append(reference)
                 if not hasattr(profile, 'release_transitions'):
-                    profile.release_transitions = deque(maxlen=profile.service_anchors.maxlen)
+                    profile.release_transitions = deque(maxlen=2 * profile.service_anchors.maxlen + 1)
                 if transition is not None:
                     profile.release_transitions.append(transition)
                 else:
