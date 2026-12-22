@@ -7,7 +7,7 @@ RCCL 2.27.7 · DTK 26.10 · `rccl-dtk2610` · 2026-12-22
 
 ## 连续慢通信的诊断与升级
 
-1. 停止旧作业后，在当前分支按原构建步骤重新编译 RCCL。新作业的所有节点统一加载更新后的 `librccl.so.1`，同步更新节点采集器、Watch 与分析器。请保留原作业的采集目录，给新作业使用独立目录。
+1. 若已在本分支使用上一版配套采集库，本次弱 S2 更新只需升级分析器及其启动工具。首次安装或从更早版本迁移时，请按下文编译 RCCL，并确保所有节点加载同一版本的 `librccl.so.1`。新作业请使用独立采集目录。
 2. 原有训练代码、启动命令与存储参数可沿用。保持 Ring 等待采集开启（`NCCL_CCLD_WAIT_ENABLE=1`）。沿用部署工具已有的阶段证据配置。跨机启用时钟界限时，请确保节点间校时服务可达。此更新无需新增环境变量。
 3. 分析器比较每个 Rank 上一次完成至本次提交的间隔，排除由前序通信继承的晚到，再用输入就绪后的方向等待判断通信阻塞。S1 表示独立的输入晚到，S2 表示通信侧阻塞，S3 需要两类独立证据。同一 Rank 可以同时出现在两类根因中。
 4. 优先查看 `kind` 和 `global_roots`，用 `global_compute_roots` 和 `global_communication_roots` 区分角色。全局编号以 `rank_mapping_status=verified` 为准。`detected`、`undetermined` 和候选集合仅供复核。当输入排队与通信耗时无法分开时，结果保留候选。`confirmed_prior_ops` 仅列出后续证据能明确追认的操作。
@@ -61,6 +61,16 @@ test -f tools/ccld-deploy/follow.py
 export CCLD_HOME="$PWD"
 ```
 无法访问仓库时，可使用交付方提供的同版源码目录。训练节点和分析主机使用同一版 Python 代码。只有训练节点需要加载新版 librccl.so。
+
+若 HIP 转换时 `add_unroll.sh` 提示 `$'\r': command not found` 或在 `fi` 处报语法错误，先从源码根目录检查换行。新检出的 Shell 脚本会使用 LF。已有工作目录拉取更新后可能还保留 CRLF，请在 Linux 构建环境中执行以下命令，然后重试原构建命令。
+
+```bash
+git ls-files --eol -- 'cmake/scripts/*.sh'
+sed -i 's/\r$//' cmake/scripts/*.sh
+for script in cmake/scripts/*.sh; do bash -n "$script" || exit 1; done
+```
+
+`w/crlf` 或 `w/mixed` 表示工作区含回车。若使用源码压缩包，可以跳过第一条命令。
 
 ### 2   在目标平台的构建环境执行一次
 
