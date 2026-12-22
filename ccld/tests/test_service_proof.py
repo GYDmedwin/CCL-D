@@ -190,3 +190,31 @@ class SustainedServiceTests(unittest.TestCase):
                              wait_cut_credit=c['wait_credit_spins'])
         self.assertFalse(claims(episode(edit=prefix_only, duration=3, single=True)))
         self.assertFalse(claims(episode(transient=2, duration=3, single=True)))
+
+    def test_counter_proof_survives_alternating_whole_call_gate(self):
+        # Healthy peak = 2 ms. The fastest participant stays at 8 ms,
+        # while one last completion crosses the 4x gate on alternate calls.
+        def alternate(op, states):
+            if op >= 9 and op % 2 == 0:
+                states[0]['mono_ns'] += MS//5
+                states[0]['duration_ns'] += MS//5
+
+        for repeats in (2, 4):
+            rows = episode(edit=alternate, duration=8, repeats=repeats, single=True)
+            n = max(3, repeats)
+            actual = claims(rows)
+            self.assertEqual([r['op_count'] for r in actual], list(range(8+n, 16)))
+            self.assertEqual(actual[0]['confirmed_prior_ops'], list(range(9, 8+n)))
+            self.assertTrue(all(r['service_reference'] == 'paired_wait'
+                                and r['communication_roots'] == [6] for r in actual))
+            self.assertEqual(len(actual), sum(bool(r.get('roots')) for r in rows))
+
+        def queued(op, states):
+            alternate(op, states)
+            if op == 10:
+                e = states[6]
+                t = e['start_mono_ns']
+                e['_stream_span'] = (0, t, t+7*MS, t+8*MS)
+        rows = episode(edit=queued, duration=8, single=True)
+        self.assertFalse(any(r.get('roots') and r['op_count'] <= 12 for r in rows))
+        self.assertEqual(claims(rows)[0]['supporting_ops'], [11, 12, 13])
