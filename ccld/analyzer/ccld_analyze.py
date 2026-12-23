@@ -525,6 +525,22 @@ def completed_mismatch(comm, op, states, world):
     return item
 
 
+def local_pair_gap(states, hosts, previous, base, cfg):
+    """Rank a new admission by the part no outstanding collective explains."""
+    if (not previous or not hosts or not hosts.get(0) or hosts.get(0) != hosts.get(1)
+            or set(previous) != {0, 1} or any(type(x[1]) is not int for x in previous.values())):
+        return 0
+    durations = {r: e['duration_ns'] / 1e6 for r, e in states.items()}
+    high, low = max(durations.values()), min(durations.values())
+    if high <= base * (1 + cfg.slow_threshold) or high - low <= cfg.beta * (high - base):
+        return 0
+    late, _, gap = late_entry_set(states, durations, hosts, base, cfg.slow_threshold, allow_single=True)
+    if gap is None or len(late) != 1:
+        return 0
+    fresh = states[late[0]]['start_mono_ns'] - max(x[1] for x in previous.values())
+    return min(fresh, gap * 1e6) if fresh > base * cfg.slow_threshold * 1e6 else 0
+
+
 def slow_decision(comm, op, states, label, window, members, cid, base, baseline, detections, cfg, rank_hosts=None, anchors=(), idle=None, predecessor=None):
     durs = {r: states[r]['duration_ns'] / 1e6 for r in members}
     tmax, tmin = max(durs.values()), min(durs.values())
@@ -622,6 +638,9 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
                 pair_issue = 'overlapping_predecessor'
             elif gap is not None:
                 gap = min(gap, fresh)
+                if check == 'verified_local_entry':
+                    early = min(e['start_mono_ns'] for e in states.values())
+                    entry_context = max(base * 1e6, early - prior)
     if pair_skew and not pair_issue:
         if tmin > base * (1 + cfg.slow_threshold):
             pair_issue = 'service_not_recovered'
@@ -652,8 +671,15 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
         unlike = ((before is None) != (entry_context is None) or
                   (before is not None and entry_context is not None and
                    max(before, entry_context) > (1+cfg.slow_threshold)*min(before, entry_context)))
-        if (not entry or unlike or detections.get('ring:entry_rank') != tuple(comp)
+        # A queued successor is neither a new vote nor a refutation of the
+        # first operation. A different entrant or a service stall still splits it.
+        inherited = (pair_issue == 'overlapping_predecessor' and
+                     rank_hosts and rank_hosts.get(0) and rank_hosts.get(0) == rank_hosts.get(1)
+                     and min(e['start_mono_ns'] for e in states.values()) <= detections.get('ring:entry_ns', -1)
+                     and tmin <= base * (1 + cfg.slow_threshold))
+        if ((not inherited and (not entry or unlike)) or detections.get('ring:entry_rank') != tuple(comp)
                 or separated or not 0 <= elapsed <= vote_horizon_ns(cfg)):
+            detections.pop('ring:entry_ops', None)
             detections.pop('ring:entry', None)
             detections.pop('ring:entry_ns', None)
             detections.pop('ring:entry_op', None)
@@ -666,6 +692,11 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
                 detections['ring:entry_context'] = entry_context
             detections['ring:entry_ns'] = now
             detections['ring:entry_op'] = op
+            if verify_pair and check == 'verified_local_entry':
+                history = detections.get('ring:entry_ops', ())
+                detections['ring:entry_ops'] = (history + (op,))[-cfg.repeats:]
+            else:
+                detections.pop('ring:entry_ops', None)
             detections.pop(label, None)
     detections[detection_key] += 1
     item = result_common(comm, op, 'slow')
@@ -706,6 +737,9 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
                 communication_roots=comm_roots, rate_metric=cfg.rate_metric, rate_scores=rates)
     if check and kind == 'S1':
         item['entry_check'] = check
+        support = detections.get('ring:entry_ops', ())
+        if verify_pair and len(support) >= 2 and support[-1] == op:
+            item['supporting_ops'] = list(support)
         if gap is not None:
             item.update(method='ring_late_entry_set', entry_gap_ms=gap,
                         evidence_scope='collective_admission')
@@ -1731,7 +1765,16 @@ class SlowWindows:
                 # skew from the queued suffix of that same window.
                 qualifies = verified is not None or max(durations) > base * (1 + self.cfg.slow_threshold) * 1e6
                 score = (qualifies, score)
-            if label not in profile.winners or score > profile.winners[label][0]:
+            slot = label
+            if (label == 'ring' and world == 2 and len(states) == 2 and source == 'dynamic' and key
+                    and key[0] in ('allreduce', 'allgather', 'reducescatter')
+                    and not dp_vote and max(durations) > base * (1 + self.cfg.slow_threshold) * 1e6):
+                fresh = local_pair_gap(states, rank_hosts, previous, base, self.cfg)
+                if fresh:
+                    # Reserve one independent admission slot. A genuine service
+                    # stall (including a bilateral vote) keeps its own winner.
+                    slot, score = 'ring-entry', (fresh, -op)
+            if slot not in profile.winners or score > profile.winners[slot][0]:
                 bounds = phase_boundaries(states, snapshots, rank_hosts or {}) if label == 'ring' and snapshots else None
                 if label == 'tree-mixed':
                     bounds = tree_bounds
@@ -1755,7 +1798,7 @@ class SlowWindows:
                 if local_shard and label == 'ring' and source == 'dynamic':
                     independent_suffix = local_service_split(
                         states, snapshots, rank_hosts, previous, admission, group_base, self.cfg)
-                profile.winners[label] = (score, op, states, members, channel, group_base,
+                profile.winners[slot] = (score, op, states, members, channel, group_base,
                                           source, bounds, admission, adjacent, vote, pair, rank_hosts,
                                           anchors, verified, predecessor, independent_suffix, first_proof)
 
@@ -1969,7 +2012,18 @@ class SlowWindows:
                     item = result_common(self.comm, op, 'slow')
                     item.update(fields, operation_profile=dict(zip(PROFILE_FIELDS, key)))
                     yield key, 'ring-service', states, item
-            for label, data in sorted(profile.winners.items()):
+            # A queued tail cannot corroborate the admission in this window.
+            # Keep both only when the other lane has independent service evidence.
+            winners = profile.winners
+            if 'ring-entry' in winners and 'ring' in winners:
+                other = winners['ring']
+                if not other[10] and min(e['duration_ns'] for e in other[2].values()) <= (
+                        1 + self.cfg.slow_threshold) * other[5] * 1e6:
+                    del winners['ring']
+            for label, data in sorted(winners.items(), key=lambda kv: (
+                    'ring' if kv[0] == 'ring-entry' else kv[0], kv[1][1])):
+                if label == 'ring-entry':
+                    label = 'ring'
                 _, op, states, members, channel, base, source, bounds, admission, adjacent, vote, pair, rank_hosts, anchors, verified, predecessor, independent_suffix, first_proof = data
                 item = None
                 if adjacent and label == 'ring' and source == 'dynamic':
@@ -2010,6 +2064,12 @@ class SlowWindows:
                         # Distinguish candidates from confirmed causes before fusion.
                         finalize_ring_roots(item)
                         item = confirm_first_send(item, first_proof)
+                    if (label == 'ring' and len(states) == 2 and item.get('entry_check') == 'verified_local_entry'
+                            and predecessor and rank_hosts and getattr(self, 'capture_admission', False)):
+                        item['_wait'] = dict(host=rank_hosts[0],
+                            start=max(min(e['start_mono_ns'] for e in states.values()), max(predecessor.values())),
+                            end=max(e['start_mono_ns'] for e in states.values()),
+                            release=min(e['mono_ns'] for e in states.values()))
                     if pair and item.get('roots'):
                         item['pair_entry_ns'] = [states[r].get('start_mono_ns') for r in (0, 1)]
                     if self.cadence and self.cadence.enabled:

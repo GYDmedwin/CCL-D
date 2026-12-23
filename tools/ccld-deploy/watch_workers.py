@@ -55,6 +55,7 @@ def _owner(pipe, cfg, nodes, floors, anchors, bindings=(), lanes=(), send=None):
 
     rows = []
     engine = LiveAnalysis(cfg, rows.append)
+    engine.rolling_pairs = True
     history = attach_clocks(engine, bindings)
     decoders = [Endpoint("rolling", i).decoder for i in range(nodes)]
     excluded = set()
@@ -220,7 +221,7 @@ class Placement:
                 self.ingest_ns[i] += ingest
                 self.evaluate_ns[i] += evaluate
                 self.recent[i] = (self.recent[i] + ingest + evaluate) / 2
-                active.update(int(c,16) for c in live)
+                active.update(int(c.partition('/')[0], 16) for c in live)
                 if isinstance(live, dict):
                     frontiers.update((c, n) for c, n in live.items() if n is not None)
         engine.replay_frontiers = frontiers
