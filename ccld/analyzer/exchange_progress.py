@@ -533,6 +533,10 @@ class ExchangeTracker:
         recent[src] = stamps[-self.repeats:]
         current['fresh'] = recent
         if len(stamps) < self.repeats:
+            # A receiver quorum establishes who arrived late, independently
+            # of how often the slowdown must repeat before it is actionable.
+            current.setdefault('receiver_ballots', {})[str(src)] = dict(
+                receivers=sorted(votes), positive_peers=eligible, fresh_excess_ns=int(residual))
             uncertain[src] = residual
             return
         late[src] = residual
@@ -739,6 +743,13 @@ class ExchangeTracker:
         if uncertain:
             # Keep the observation, but do not teach a disputed excursion as
             # normal, advance its propagation chain or assign a rank as root.
+            if current.get('receiver_ballots'):
+                return dict(kind='undetermined', roots=[], candidate_kind='S1',
+                            candidate_ranks=sorted(uncertain), entry_scope='fresh_admission',
+                            receiver_ballots=current['receiver_ballots'],
+                            admission_reference_count=len(support_values),
+                            entry_excess_ms={str(r):v/1e6 for r,v in uncertain.items()},
+                            admission_bounds=ambiguous, reason='waiting for independent admission repetitions')
             return dict(kind='undetermined', roots=[], candidate_kind='S1',
                         candidate_ranks=sorted(uncertain),
                         admission_reference_count=len(support_values),

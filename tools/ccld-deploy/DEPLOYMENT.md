@@ -1,13 +1,35 @@
 # CCL-D 在线与离线部署手册
-RCCL 2.22.3-1 · DTK 26.04 · `rccl` · 2026-12-23
+RCCL 2.22.3-1 · DTK 26.04 · `rccl` · 2026-12-24
 
 [配套 PDF](CCL-D-RCCL-Deployment.pdf) · [在线输入证据接入](NATIVE_INPUT.md) · [验证范围](VALIDATION.md)
 
 > 原有命令可继续使用。需要判断提交前晚到与设备排队时，请先按[在线输入证据接入](NATIVE_INPUT.md)构建，再按本文第 4 节配置节点。附录中使用独立构建目录，请保留对应的 `CCLD_LIB` 路径。
 
+## 如何读取根因与晚到记录
+
+**从上一个版本升级。** 如果当前训练库来自 `rccl` 的 `c64d495`，可以继续使用原来的 `librccl.so.1`。在下次作业前，将该分支的 `ccld/` 和 `tools/ccld-deploy/` 一起更新到每台运行分析器、Watch 或启动工具的主机。无需改训练代码、重编 RCCL 或增加参数。不要在运行中的作业目录内替换脚本。
+
+**先看结论，再决定是否告警。** 仅在 `rank_mapping_status=verified` 时采用全局编号。`roots` 是组内编号，`global_roots` 是作业全局编号。`kind` 保留原始事件，`root_kind` 若存在则给出该根因对应的异常类别。`provisional=true` 表示仍待复核。
+
+| 现场表现 | 如何处理 |
+|---|---|
+| `attribution_status=inferred` | 多数独立证据指向 `global_roots`。排查时先查它，参考 `inference` 的依据和反例。与正式确认分列统计。 |
+| `attribution_status=observed_late_only` | `global_observed_late_ranks` 指出这次晚到的成员。只留证，暂不发故障告警。 |
+| `kind=rank_exit` 且 `root_kind=H1` | 进程退出及仍在等待的对端共同支持归因。另查覆盖告警，保留原始库。 |
+| `kind=resolved` | 表示此前的等待已经解除。记录可带已验证的迟到成员，不要重复发起告警。 |
+| `kind=S3` | 分别查看 `global_compute_roots` 和 `global_communication_roots`，两种原因可落在不同成员上。 |
+
+**提前排查 S2。** 在 `inference.roles.communication` 中，`basis=bilateral_channels` 表示多数通道的双侧等待与同工作量对照指向同一成员，`post_admission_operations` 表示排除入场影响后，多个操作的通信证据一致。两者均保留原始 `kind`，用 `root_kind=S2` 和 `global_roots` 提示排查对象。不要据此直接认定网络或硬件故障。
+
+**统计一段连续慢通信。** `op_count` 标识本条判定的操作。`attributed_ops` 只列同域内可逐个核实的操作，`attribution_at_op` 说明在哪次操作得到这些依据。例如在第 15 次操作看到 `[12,15]`，可以追认第 12 次，不能补入第 13、14 次。按通信域、操作序号、根因角色和全局编号去重，报告实时检出率时只计算本次定位，另列追认。
+
+**接入告警系统。** 不要仅按 `global_roots` 非空触发报警。先排除临时、已恢复和仅晚到的记录，按 `kind` 与 `attribution_status` 将正式结果与推定分开。计算侧晚到可能来自正常调度，不能仅凭它判定硬件故障。缺少映射、冲突无多数或存在采集缺口时，检查候选、时序和覆盖记录。
+
+**回查旧作业。** 对保留完整声明、时序与方向性等待的滚动库，可使用本文的“封存后并行回放”命令，指定全新的输出目录。仅重新格式化旧 JSONL 无法补齐原先没有写出的证据。
+
 ## 跨机专家并行
 
-**这次需要重编训练库。** 按第 2 节构建本分支的 `librccl.so.1`，替换每台训练节点上的库，成套更新 `ccld`、`tools/ccld-deploy` 和分析主机上的批量解码扩展。使用新的作业目录。单独升级分析器无法补回旧文件里未采集的分片。
+**旧版采集库缺少跨机分片能力时才需要重编。** 按第 2 节构建本分支的 `librccl.so.1`，替换每台训练节点上的库，成套更新 `ccld`、`tools/ccld-deploy` 和分析主机上的批量解码扩展。使用新的作业目录。单独升级分析器无法补回旧文件里未采集的分片。
 
 保留原来的训练和 Watch 命令，在启动训练前启用原生交换观测。若此前只是为规避覆盖缺口指定了每对端通道数，可移除该设置。
 
@@ -22,7 +44,7 @@ unset NCCL_NCHANNELS_PER_PEER
 **如何阅读结果**
 
 - **H1 退出**　确认只有一个成员缺席、该进程已退出、前序操作连续且退出后仍有同机接收方等它发送非空数据时，查看 `global_roots`。此时 `interrupted_by=rank_exit`。进程退出会中断采集，局部根因可确认，全局覆盖仍可能不完整。仅采集连接中断不能确认 H1。
-- **H2 长度冲突**　先读 `rank_conclusion`。例如 `global_priority_ranks=[10]`、`global_roots=[]` 表示优先核查全局 rank 10。它在单点出错假设下可解释全部冲突。若只有一对冲突，需核对发送方和接收方。对 AllToAllv 检查双方的计数、数据类型及组内下标。优先核查对象不能自动当作正式根因。
+- **H2 长度冲突**　H2 声明冲突先看 `rank_conclusion` 和 `global_roots`。只要冲突的共同端点唯一，或过半不同对端的冲突唯一指向该成员，分析器可给出推定根因。只有一条冲突时，按同组其他成员的发送或接收总量作对照。仅在有可比多数且修正方向明确时推定。若路由允许自然不等总量，应对照路由表和双方计数。平票、两侧证据矛盾或映射缺失时保留候选。
 - **S1 连续晚到**　核对前序释放、同机提交时序和实际接收等待。跨机交换按各主机独立取证，不直接相减不同主机的时间戳。重复观察同一段排队不会增加独立证据次数。证据不足时可能只有候选。
 
 训练结束后核对 `finished.json` 和 `watch-status.json`。若发现覆盖缺口，保留各节点的 `recent.sqlite` 和日志。不能仅用告警数或退出码判断所有通信都已正确归因。
@@ -507,7 +529,7 @@ brief 去掉中间判定，保留未决结果与覆盖缺口。groups 按通信�
 | rank_mapping_status | verified 表示组内映射完整且一致。unresolved 或 conflict 时勿猜测全局编号。 |
 | kind / provisional | S1 晚入场，S2 通信变慢，S3 混合。H1 未入场，H2 签名或完成不一致，H3 进度停滞。provisional 表示暂定。 |
 
-> 假设组内顺序对应全局 [1, 3, 5, 7]，则 roots 为 [0, 2] 时 global_roots 为 [1, 5]。空列表表示没有列出已确认根因，null 表示映射不可用。候选和 detected 不等于最终定责。
+> 假设组内顺序对应全局 [1, 3, 5, 7]，则 roots 为 [0, 2] 时 global_roots 为 [1, 5]。空列表表示无可发布的根因，null 表示映射不可用。推定另有 `inferred` 标记，`detected` 可含推定信息。
 
 ### 4   区分候选、确认和恢复
 
@@ -743,7 +765,7 @@ python3 -m ccld.analyzer.ccld_analyze "$DST" \
 - 当 `evidence_scope=repeated_directional_wait` 时，连续独立调用中有同方向等待，扣除前驱重叠后的最短服务时间也偏离健康历史，但未越过整次通信告警门槛。可通过 `global_communication_candidates` 和 `supporting_ops` 排查。该记录不参与正式定责或其他告警投票。
 - Ring AllReduce 开启 `--ring-wait-phases` 和动态基线后，`evidence_scope=post_ready_service` 表示全员输入就绪后，前驱仍在等额度、后继仍在等数据。同一发送方至少连续三次通过同一种复核，才独立确认持续弱 S2。时长复核用就绪后服务时间的下界，对照健康时从最后提交到最早完成的时长上界。开启 `--single-operation-proof` 时还可用就绪后的双侧等待增量，对照同拓扑历史峰值与本次其他发送方的整次等待上界。两种复核分别使用原慢速倍率，票数不混用。`supporting_ops` 列出依据，`confirmed_prior_ops` 列出本次追认的操作，请勿重复计数。
 - `input_origin=stream_backlog` 表示对端已在等待时，本地提交流还未就绪。若只掌握本地边界，`common_service_upper_ms` 给出共同通信阶段的时长上界。上界在健康范围内时，该次排队不参与通信故障确认。仅凭排队不能认定某个计算核故障。
-- 当 `evidence_scope=local_admission_skew` 时，重复出现的入场偏差仍在整次通信告警门槛内。若 `rank_mapping_status=verified`，请用 `global_compute_candidates` 和 `supporting_ops` 核对对应的训练进程和调用。候选不会自动写入 `roots`。
+- 当 `evidence_scope=local_admission_skew` 时，重复出现的入场偏差仍在整次通信告警门槛内。若 `rank_mapping_status=verified`，请用 `global_compute_candidates` 和 `supporting_ops` 核对对应的训练进程和调用。当多次独立证据支持同一参与者时，输出推定根因并保留候选依据。
 - 混合异常下，某个 Rank 在本机上一操作结束后长时间未提交，仍有可能早于其他节点入场。`local_entry_outliers` 仅供排查。仅当确有晚到和独立通信停滞的证据时，才可确认相应调用的混合异常。若出现 `confirmed_at_op`，它是补足证据的调用号，`op_count` 才是发生故障的调用号。
 
 ## Ring 混合故障的证据范围

@@ -670,6 +670,8 @@ class Journal:
                 self.gapped.add(row["comm_hash"])
         if self.rebuilding and row.get("category") != "coverage_gap":
             return
+        from ccld.analyzer.results import report_roots
+        row = report_roots(row)
         if self.uncommitted and key(row) in self.uncommitted:
             self.uncommitted.remove(key(row))
             return

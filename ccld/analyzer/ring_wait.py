@@ -802,6 +802,26 @@ class UniformRingRun:
                     reason='consecutive Ring operations agree across confirmed slow windows')
 
 
+def _service_ballots(states, gap):
+    """Each valid channel contributes at most one directional observation."""
+    maps = {r: {c['id']: c for c in event.get('channels', ())} for r,event in states.items()}
+    ids = set(maps[0])
+    if not ids or any(set(m) != ids or len(states[r]['channels']) != len(m) for r,m in maps.items()):
+        return {}
+    result = {}
+    for cid in sorted(ids):
+        channel = {r: dict(wait_probe=states[r].get('wait_probe'), channels=[m[cid]])
+                   for r,m in maps.items()}
+        try:
+            score = graph_wait_scores(channel)
+        except ValueError:
+            continue
+        candidates = score['forced_top_ranks']
+        if len(candidates)==1 and score['top_gap'] >= gap:
+            result[str(cid)] = candidates[0]
+    return result
+
+
 class ServiceWindows:
     """Independent, bounded history for all-member Ring service stalls.
 
@@ -904,6 +924,15 @@ class ServiceWindows:
         proof = entry_bounds(states, hosts, previous, anchors, others, clocks) if others else None
         ambiguous = (sender in others or bool(others and (not proof or proof[0] <= skew_limit))
                      or (not others and hi - lo > max(skew_limit, base * cfg.slow_threshold)))
+        self.drained_candidate = bool(previous and states.keys()==previous.keys() and all(
+            isinstance(previous[r], (tuple,list)) and len(previous[r])>=2 and
+            type(previous[r][1]) is int and type(e.get('start_mono_ns')) is int and
+            0 < previous[r][1] <= e['start_mono_ns'] and
+            not (e.get('_phase_capacity_lost') or e.get('_terminal_conflict')) and
+            (not e.get('_stream_span') or
+             (isinstance(e['_stream_span'], tuple) and len(e['_stream_span'])==4
+              and not e['_stream_span'][0] and not e['_stream_span'][2]))
+            for r,e in states.items())) if ambiguous or len(others)>1 else False
         self.pending = (lo, hi, op, states, base, sender, others, skew_limit, entry, ambiguous)
         return True
 
@@ -924,6 +953,14 @@ class ServiceWindows:
         if states[0].get('_phase_capacity_lost'):
             data['phase_coverage'] = 'phase_budget_exhausted'
         if ambiguous or len(others) > 1:
+            # Separately report the direction of a persistent service delay.
+            # No claim about compute order, and no vote for a queueing delay.
+            if (sender not in others and lo - max(entry.values()) > base * (1 + cfg.slow_threshold)
+                    and getattr(self, 'drained_candidate', False)):
+                ballots = _service_ballots(states, cfg.ring_wait_gap)
+                if ballots:
+                    data.update(service_ballots=ballots, service_basis='whole_group_direction',
+                                admission_status='unresolved')
             data.update(kind='undetermined', roots=[], compute_candidates=list(others),
                         communication_candidates=[sender], reason='unresolved collective entry order')
         elif self.support.count < max(3, cfg.repeats):

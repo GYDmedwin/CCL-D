@@ -1,5 +1,5 @@
 """Reconcile native exchange declarations, independent of Dense operation order."""
-from collections import OrderedDict
+from collections import OrderedDict, Counter
 from array import array
 from bisect import insort
 from itertools import groupby
@@ -140,6 +140,64 @@ class _Operation:
         return (self.gaps or self.directions == 2*self.n*(self.n-1)
                 or (self.op == 'AllToAll' and all(not any(row) for row in self.rows.values())))
 
+
+
+def _attach_majority(x, row, mapping):
+    """Use complete declarations only. Run only on a new native H2 discrepancy."""
+    if not (x.n>=3 and x.complete_rows() and not x.unknown and not x.conflict
+            and row.get('rank_mapping_status')=='verified' and x.cover is not None):
+        return
+    if not x.cover and row.get('mismatch_edges_omitted'):
+        # The human-readable list is truncated. Count each distinct partner
+        # once from the complete declarations, without materializing a graph.
+        counts, links = Counter(), 0
+        for (i, base), values in x.rows.items():
+            for pos in range(0, len(values), 2):
+                j = base + pos // 2
+                if j <= i:
+                    continue
+                other, off = x.rows[j, i//112*112], 2*(i%112)
+                if values[pos] != other[off+1] or values[pos+1] != other[off]:
+                    counts[i] += 1
+                    counts[j] += 1
+                    links += 1
+        leaders = counts.most_common(2)
+        if (len(leaders)==2 and leaders[0][1]>leaders[1][1] and 2*leaders[0][1]>links):
+            actor, n = leaders[0]
+            row['inference'] = dict(method='conflict_incidence', local=actor, member=mapping[actor],
+                                    support=n, total=links, runner_up=leaders[1][1])
+        return
+    if len(x.cover)==1:
+        culprit,=x.cover
+        row['inference'] = dict(method='single_common_endpoint', conflicts=x.mismatches,
+                                local=culprit, member=mapping[culprit])
+        return
+    if x.mismatches!=1 or len(x.examples)!=1:
+        return
+    src,dst,sent,expected=x.examples[0]
+    votes=[]
+    for side,(actor,current,other) in enumerate(((src,sent,expected),(dst,expected,sent))):
+        totals=[0]*x.n
+        for (r,base),values in x.rows.items():
+            totals[r]+=sum(values[side::2])
+        amount,count=Counter(a for i,a in enumerate(totals) if i!=actor).most_common(1)[0]
+        if count<2 or 2*count<=x.n-1 or amount==0:
+            continue
+        amended=totals[actor]-current+other
+        if amended==amount:
+            vote=actor
+        elif totals[actor]==amount:
+            vote=(dst,src)[side]
+        else:
+            continue
+        votes.append(dict(axis=('send','receive')[side], voter=actor, suspect=vote,
+                          peer_count=count, compared=x.n-1, target_bytes=amount,
+                          original_bytes=totals[actor], repaired_bytes=amended))
+    choices={v['suspect'] for v in votes}
+    if len(choices)==1:
+        culprit,=choices
+        row['inference']=dict(method='peer_total_majority', local=culprit,
+                              member=mapping[culprit], votes=votes)
 
 class ExchangeBook:
     """One per analysis run. Evidence loss cannot create a mismatch or a root."""
@@ -351,6 +409,8 @@ class ExchangeBook:
                 row['global_single_rank_cover'] = ([mapping[r] for r in row['single_rank_cover']]
                                                     if valid else None)
             row['reason'] = 'sender and receiver declared different byte counts'
+            if comm not in self.loss:
+                _attach_majority(x, row, mapping)
         self.emit(exchange_advice(row))
 
     def _expand(self, key, x):
