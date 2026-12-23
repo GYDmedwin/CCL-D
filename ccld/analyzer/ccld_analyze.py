@@ -17,6 +17,7 @@ from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 if __package__:
@@ -542,19 +543,35 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
     pair_skew = (label == 'ring' and baseline == 'dynamic' and p > cfg.beta
                  and len(members) == len(states) == 2)
     verify_pair = pair_skew and cfg.baseline_scope == 'signature'
+    entry_context = None
+    verify_local = False
     if (label == 'ring' and baseline == 'dynamic' and p > cfg.beta and (len(members) > 2 or verify_pair)
             and len(states) == len(members) and len(comp) < len(members)):
         profile = operation_profile(states[members[0]])
         if (profile and profile[0] in ('allreduce', 'allgather', 'reducescatter')
                 and all(operation_profile(states[r]) == profile for r in members)):
+            # In a local group the peers can directly witness admission.
+            # Do not combine a long, shared computation interval and a
+            # queued suffix as two confirmations of the same late input.
+            verify_local = (len(members) > 2 and cfg.baseline_scope == 'signature'
+                            and idle is None and len(comp) == 1 and rank_hosts
+                            and rank_hosts.get(members[0])
+                            and len({rank_hosts.get(r) for r in members}) == 1
+                            and all(type(e.get('start_mono_ns')) is int for e in states.values()))
             cohort, check, gap = late_entry_set(states, durs, rank_hosts or {}, base, cfg.slow_threshold,
-                                                allow_single=verify_pair)
+                                                allow_single=bool(verify_pair or verify_local))
             if check == 'no_local_observer' and profile[0] == 'allreduce':
                 gap = bracket_late_entries(states, rank_hosts, cohort, anchors, base, cfg.slow_threshold)
                 if gap is not None:
                     check = 'verified_collective_bounds'
             if gap is not None:
                 comp = cohort
+    if verify_local and len(comp) == 1:
+        if gap is None:
+            check = check or 'unverified_local_entry'
+        elif predecessor and all(type(predecessor.get(r)) is int for r in members):
+            idle_ns = [states[r]['start_mono_ns'] - predecessor[r] for r in members if r != comp[0]]
+            entry_context = max(base * 1e6, median(idle_ns))
     if idle is not None:
         _, comp, gap, anchors = idle
         check = 'verified_collective_bounds'
@@ -603,7 +620,7 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
             pair_issue = 'service_not_recovered'
         elif verify_pair and gap is None:
             pair_issue = check or 'unverified_admission'
-    unverified = bool(pair_issue or check in ('inconsistent_entry_or_completion', 'no_local_observer',
+    unverified = bool(pair_issue or check in ('unverified_local_entry', 'inconsistent_entry_or_completion', 'no_local_observer',
                                               'ambiguous_duration_split'))
     detection_key = f'{label}:uniform' if uniform_tree_slow else label
     if label == 'ring':
@@ -624,15 +641,22 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
         # An intervening operation in which even the fastest member
         # stalled starts a different episode. A normal call does not.
         separated = detections.get('ring:entry_op', op) < detections.get('ring:service_op', -1) < op
-        if (not entry or detections.get('ring:entry_rank') != tuple(comp)
+        before = detections.get('ring:entry_context')
+        unlike = ((before is None) != (entry_context is None) or
+                  (before is not None and entry_context is not None and
+                   max(before, entry_context) > (1+cfg.slow_threshold)*min(before, entry_context)))
+        if (not entry or unlike or detections.get('ring:entry_rank') != tuple(comp)
                 or separated or not 0 <= elapsed <= vote_horizon_ns(cfg)):
             detections.pop('ring:entry', None)
             detections.pop('ring:entry_ns', None)
             detections.pop('ring:entry_op', None)
             detections.pop('ring:entry_rank', None)
+            detections.pop('ring:entry_context', None)
         if entry:
             detection_key = 'ring:entry'
             detections['ring:entry_rank'] = tuple(comp)
+            if entry_context is not None:
+                detections['ring:entry_context'] = entry_context
             detections['ring:entry_ns'] = now
             detections['ring:entry_op'] = op
             detections.pop(label, None)

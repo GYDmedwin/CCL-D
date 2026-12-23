@@ -58,6 +58,7 @@ struct CcldPpJournal {
   std::array<uint64_t,maximum/64> pins{};
   hsa_agent_t agent{};
   hsa_amd_memory_pool_t pool{};
+  unsigned peerLimit = 0;
   unsigned limit = 0, top = 0, ceiling = first, quietLimit = 8;
   unsigned occupied = 0, peak = 0, peakCapacity = first, recent = 0, quiet = 0;
   unsigned grows = 0, trims = 0, failures = 0;
@@ -81,7 +82,16 @@ struct CcldPpJournal {
   // the submission or polling path, even under severe capacity pressure.
   bool initialize(ncclComm* comm, bool exchange, unsigned upper, unsigned windows) {
     if (exchange) {
-      limit=4*std::max(8u,std::min(512u,unsigned(comm->nRanks)));
+      // One scheduled pair binds at most two descriptors, but needs
+      // two device cells PER PART. The adaptive planner can change its
+      // per-peer width after registration, up to the communicator ceiling.
+      // Keep descriptors independent of channel width and charge both pools.
+      const unsigned fanout = std::max(8u, std::min(512u, unsigned(comm->nRanks)));
+      const unsigned width = unsigned(std::max(1, comm->autoPerPeerOn
+                                                 ? comm->p2pnChannels
+                                                 : comm->p2pnChannelsPerPeer));
+      peerLimit = 4u * fanout;
+      limit = 2u * fanout * std::max(2u, width);
       ceiling=upper;
       quietLimit=windows;
       if (upper>first && comm->validHsaAgent &&
@@ -103,16 +113,16 @@ struct CcldPpJournal {
   }
 
   uint64_t bytes(unsigned n) const {
-    return uint64_t(n)*(sizeof(Batch)+uint64_t(limit)*(sizeof(Peer)+sizeof(CcldPeerCell)));
+    return uint64_t(n)*(sizeof(Batch)+uint64_t(peerLimit)*sizeof(Peer)+uint64_t(limit)*sizeof(CcldPeerCell));
   }
   // Only the registration thread or the single grower touches an unpublished page.
   bool prepare(Page& page,unsigned n,bool hsa) {
     if (!page.slots) {
-      if (!page.meta.claim(ccldProcessBudget(),uint64_t(n)*(sizeof(Batch)+limit*sizeof(Peer)))) return false;
+      if (!page.meta.claim(ccldProcessBudget(),uint64_t(n)*(sizeof(Batch)+peerLimit*sizeof(Peer)))) return false;
       std::unique_ptr<Batch[]> fresh;
       try {
         fresh.reset(new Batch[n]);
-        if (limit) for (unsigned j=0;j<n;++j) fresh[j].peers.reserve(limit);
+        if (peerLimit) for (unsigned j=0;j<n;++j) fresh[j].peers.reserve(peerLimit);
       } catch (const std::bad_alloc&) { page.meta.clear();return false; }
       page.slots=std::move(fresh);
       page.n=n;

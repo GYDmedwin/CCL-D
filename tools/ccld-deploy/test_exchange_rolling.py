@@ -11,6 +11,22 @@ import follow
 import rolling
 
 
+class ExchangePacing(unittest.TestCase):
+    def test_only_throttle_leading_nodes_with_backlogged_peers(self):
+        from types import SimpleNamespace
+        pace = follow.ExchangePace()
+        readers = [SimpleNamespace(pos=2) for _ in range(3)]
+        def observe(rows):
+            pace.observe([(None,None,None,b,None,None) for b in rows])
+        observe([[('a/1/a2a', 150, b'')], [('a/2/a2a', 60, b'')], [('b/1',1,b'')]])
+        self.assertEqual(pace.pause(readers, [3,3,3], set()), {0})
+        self.assertEqual(pace.pause(readers, [3,2,3], set()), set())
+        self.assertEqual(pace.pause(readers, [3,3,3], {1}), {1})
+        # One node leads in A but trails in B, so both owners must advance.
+        observe([[('b/0/a2a', 5, b'')], [('b/1/a2a', 10, b'')], []])
+        self.assertEqual(pace.pause(readers, [3,3,3], set()), set())
+
+
 class ExchangeStorage(unittest.TestCase):
     def test_frontiers_and_partial_progress(self):
         with tempfile.TemporaryDirectory() as tmp:

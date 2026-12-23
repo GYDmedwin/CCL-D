@@ -9,13 +9,116 @@ from collections import Counter, OrderedDict
 from functools import lru_cache
 from pathlib import Path
 
-RANK_LISTS = ('roots', 'upstream_roots', 'overlap_ranks', 'observed_overlap_ranks', 'compute_roots', 'communication_roots', 'compute_candidates',
+RANK_LISTS = ('roots', 'exit_witness_ranks', 'upstream_roots', 'overlap_ranks', 'observed_overlap_ranks', 'compute_roots', 'communication_roots', 'compute_candidates',
               'communication_candidates', 'candidate_ranks', 'single_rank_cover', 'missing_ranks', 'unknown_ranks', 'late_entry_ranks', 'confirmed_input_ranks', 'admission_unobserved_ranks', 'local_entry_outliers',
               'data_wait_observers', 'progress_tie')
-HEAD = ('kind', 'global_roots', 'roots', 'comm_hash', 'op_count', 'category',
+ADVICE = ('global_priority_ranks', 'attribution_status', 'rank_conclusion', 'priority_ranks')
+HEAD = ('kind', 'global_roots', *ADVICE, 'roots', 'comm_hash', 'op_count', 'category',
         'parallel_domain', 'domain_source', 'domain_candidates', 'parallel_operation', 'operation_source',
         'sequence_members', 'sequence_status', 'observed_operation', 'rank_mapping_status', 'rank_scope', 'group', 'candidate_kind', 'rank', 'global_rank')
 INTERMEDIATE = {'detected', 'group_candidate', 'skipped', 'resolved', 'overlapping_wait'}
+
+
+def _reported_cover(row):
+    """Some older reports kept only global IDs and an extract of the conflicting edges.
+    Use the IDs already in the report only if *all* edges independently agree.
+    This does not verify a communicator map or establish a root.
+    """
+    edges = row.get('mismatch_edges')
+    mapped = row.get('global_single_rank_cover')
+    if (not isinstance(mapped, list) or not isinstance(edges, list) or not edges
+            or row.get('mismatch_count') != len(edges)
+            or row.get('unknown_edges') or row.get('mismatch_edges_omitted')):
+        return None
+    names, cover = {}, None
+    for e in edges:
+        if (not isinstance(e, dict) or any(type(e.get(k)) != int or e[k] < 0
+                                          for k in ('send_bytes', 'recv_bytes'))
+                or e['send_bytes'] == e['recv_bytes']):
+            return None
+        pair = set()
+        for end in ('src', 'dst'):
+            local, global_id = e.get(end), e.get('global_' + end)
+            if (not valid_rank(local) or not valid_rank(global_id)
+                    or names.setdefault(local, global_id) != global_id):
+                return None
+            pair.add(local)
+        cover = pair if cover is None else cover & pair
+    ranks = sorted(cover)
+    if (len(set(names.values())) == len(names) and all(map(valid_rank, mapped))
+            and [names[r] for r in ranks] == mapped):
+        return ranks
+
+
+def _conflict_example(row, mapped):
+    edges = row.get('mismatch_edges')
+    if not isinstance(edges, list) or not edges or not isinstance(edges[0], dict):
+        return ''
+    e = edges[0]
+    src, dst = e.get('src'), e.get('dst')
+    sent, expected = e.get('send_bytes'), e.get('recv_bytes')
+    if (not valid_rank(src) or not valid_rank(dst) or type(sent) != int
+            or type(expected) != int or min(sent, expected) < 0 or sent == expected):
+        return ''
+    a, b = e.get('global_src'), e.get('global_dst')
+    route = (f'全局 rank {a} → {b}' if mapped and valid_rank(a) and valid_rank(b)
+             else f'组内 rank {src} → {dst}')
+    check = (f'发送端 sendcounts[{dst}] 和接收端 recvcounts[{src}]（下标为组内编号）'
+             if row.get('op') == 'AllToAllv' else '收发两端的单对端 count 和数据类型')
+    return f'{route}，声明发送 {sent} B，预期接收 {expected} B。请核对{check}。'
+
+
+def exchange_advice(item):
+    """Refresh the actionable answer only after checking the current rank map."""
+    if (item.get('category') != 'exchange' or item.get('kind') != 'H2'
+            or item.get('exchange_status') != 'byte_mismatch'):
+        return item
+    row = dict(item)
+    for key in ('priority_ranks', 'global_priority_ranks', 'rank_conclusion', 'attribution_status'):
+        row.pop(key, None)
+    cover = row.get('single_rank_cover')
+    mapped = row.get('global_single_rank_cover')
+    identified = row.get('rank_mapping_status') == 'verified'
+    if cover is None and not row.get('rank_mapping_status') and mapped is not None:
+        cover = _reported_cover(row)
+        identified = cover is not None
+    row['priority_ranks'] = []
+    row['global_priority_ranks'] = []
+    if row.get('roots') or row.get('global_roots'):
+        return row
+    if cover is None or row.get('unknown_edges'):
+        status = 'incomplete'
+        text = '部分字节声明缺失。请先核对各端发送量与接收量，暂不能缩小排查范围。'
+    elif len(cover) == 1:
+        row['priority_ranks'] = list(cover)
+        if (identified and isinstance(mapped, list)
+                and len(mapped) == 1 and valid_rank(mapped[0])):
+            row['global_priority_ranks'] = list(mapped)
+            target = f'全局 rank {mapped[0]}（组内 rank {cover[0]}）'
+        else:
+            target = f'组内 rank {cover[0]}（全局编号待核实）'
+        status = 'conditional_single_rank'
+        count = row.get('mismatch_count')
+        amount = f'{count} 条' if type(count) == int and count > 0 else '所有'
+        text = (f'优先排查{target}。{amount}收发长度冲突都涉及该成员，且只有它满足这一条件。'
+                '若仅一个成员配置有误，可定位到该成员。多端出错也可能产生相同现象。')
+    elif cover:
+        status = 'ambiguous_endpoints'
+        row['priority_ranks'] = list(cover)
+        if (identified and isinstance(mapped, list)
+                and len(mapped) == len(cover) and all(valid_rank(r) for r in mapped)):
+            row['global_priority_ranks'] = list(mapped)
+            target = f'全局 rank {mapped}'
+        else:
+            target = f'组内 rank {cover}（全局编号待核实）'
+        text = f'请同时核对{target}。冲突两端都可能填错，仅凭字节声明无法确定哪一端。'
+    else:
+        status = 'no_single_rank_explanation'
+        text = '没有单个成员能解释全部冲突。请按冲突边逐对核对收发字节数。'
+    if status in ('conditional_single_rank', 'ambiguous_endpoints'):
+        text += _conflict_example(row, identified) or '请核对收发字节数。'
+    row.update(attribution_status=status, rank_conclusion=text)
+    return {**{k: row[k] for k in HEAD if k in row}, **row}
 
 
 def valid_rank(value):
@@ -193,6 +296,9 @@ class RankMaps:
         return 'verified', m
 
     def enrich(self, item):
+        return exchange_advice(self._enrich(item))
+
+    def _enrich(self, item):
         if (item.get('rank_scope', 'communicator') != 'communicator' or 'comm_hash' not in item
                 or not any(k in item for k in RANK_LISTS + ('rank',))):
             return item
@@ -203,6 +309,11 @@ class RankMaps:
             if 'parallel_domain' not in item:
                 item = dict(item, **parallel_domain(item, c, None, None))
             return {**{k: item[k] for k in HEAD if k in item}, **item}
+        if (c not in self.size and 'rank_mapping_status' not in item
+                and 'single_rank_cover' not in item and item.get('global_single_rank_cover') is not None
+                and item.get('category') == 'exchange' and item.get('kind') == 'H2'
+                and item.get('exchange_status') == 'byte_mismatch'):
+            return item
         status, mapping = self.resolve(c)
         fields = {k: item[k] for k in RANK_LISTS if k in item}
         if any(not isinstance(rs, list) for rs in fields.values()):
@@ -254,7 +365,8 @@ def compact(row):
     if row.get('category') == 'exchange':
         for k in ('exchange_status', 'op', 'plan_coverage', 'peer_coverage', 'stalled_edges',
                   'upstream_op_count', 'upstream_roots', 'global_upstream_roots', 'chain', 'chain_truncated', 'mismatch_edges', 'mismatch_count',
-                  'mismatch_edges_omitted', 'single_rank_cover', 'global_single_rank_cover', 'missing_records', 'first_unobserved'):
+                  'mismatch_edges_omitted', 'single_rank_cover', 'global_single_rank_cover', 'missing_records', 'first_unobserved',
+                  'interrupted_by', 'exit_witness_ranks', 'global_exit_witness_ranks'):
             if k in row:
                 header[k] = row[k]
     for k in ('reason', 'baseline_warning', 'entry_check', 'evidence_scope', 'method', 'provisional', 'confirmation_basis', 'input_origin', 'input_boundary', 'service_status',
@@ -300,7 +412,9 @@ def format_rows(rows, maps, args):
             key = (row.get('comm_hash'), row.get('category'), row.get('kind'), row.get('group'),
                    json.dumps(profile, sort_keys=True), row.get('rank_mapping_status'),
                    bool(row.get('provisional')), exchange_op, row.get('parallel_domain'),
-                   row.get('domain_source'), row.get('parallel_operation'), tuple(row.get('domain_candidates', ())))
+                   row.get('domain_source'), row.get('parallel_operation'), tuple(row.get('domain_candidates', ())),
+                   row.get('attribution_status'), tuple(row.get('priority_ranks') or ()),
+                   tuple(row.get('global_priority_ranks') or ()))
             header, counts = groups.setdefault(key, (
                 {k: row[k] for k in HEAD if k in row and k not in
                  ('global_roots', 'roots', 'op_count', 'rank', 'global_rank', 'candidate_kind')}, Counter()))
@@ -313,7 +427,7 @@ def format_rows(rows, maps, args):
             counts[tuple(row.get('roots', ())), tuple(row.get('global_roots') or ())] += 1
         elif args.report:
             first = {k: v for k, v in compact(row).items()
-                     if k in ('kind', 'global_roots', 'roots', 'comm_hash', 'op_count', 'op',
+                     if k in ('kind', 'global_roots', *ADVICE, 'roots', 'comm_hash', 'op_count', 'op',
                               'rank_mapping_status', 'candidate_kind', 'category', 'provisional',
                               'confirmed_at_op', 'confirmed_kind', 'verified_condition')}
             detail = {k: v for k, v in row.items() if k not in first}

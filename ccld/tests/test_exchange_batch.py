@@ -169,6 +169,38 @@ class ExchangeBatchTests(unittest.TestCase):
         self.compare(a[:-2]+[first,queued,last]+a[-2:])
         self.compare(a[:-1]+[queued,first,last])
 
+    def test_poll_after_hang_keeps_native_owner_until_close(self):
+        if not native() or not native().vector_ingest:
+            self.skipTest("vector extension unavailable")
+        output = []
+        live = LiveAnalysis(Config(hang_s=.01), output.append)
+        ep = SimpleNamespace(decoder=WaitDecoder(defer_channels=True))
+        book = live.exchanges
+        live.receive(ep,b''.join(self.frames))
+        wave = list(fixture(7, duration=100))
+        live.receive(ep,b''.join(wire(e) for e in wave
+                                 if e['phase']=='declared' and e['rank']!=4))
+        key, = book.pending
+        owner = book.pending[key]
+        for tick in (1,15,25,45):
+            for row in wave:
+                if row['phase']=='declared' or row['rank']==4:
+                    continue
+                samples = [[i,int(i==9),parts,0,tick*100 if i==9 else 0,0]
+                           for i,stage,parts,done,delay,ticks in row['peer_progress']]
+                stamp = row['start_mono_ns']+tick*10**6
+                live.receive(ep,change(wire(dict(row,mono_ns=stamp,peer_progress=samples)),
+                                       88,5,'I'))
+            book.poll()
+            self.assertIs(book.pending[key],owner)
+        self.assertEqual(book.packed_fallbacks,0)
+        self.assertEqual([(r['kind'],r['roots']) for r in output if r.get('provisional')],
+                         [('H1',[4])])
+        live.receive(ep,b''.join(wire(e) for e in wave if e['phase']!='declared' or e['rank']==4))
+        book.close()
+        self.assertEqual(sum(r.get('earlier_provisional')==['H1'] for r in output),1)
+        self.assertEqual(book.cells,0)
+
     def test_pure_python_fallback(self):
         from unittest.mock import patch
         with patch('ccld.analyzer.exchange_batch.native', return_value=None):

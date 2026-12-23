@@ -134,7 +134,11 @@ void ccldBindPeerWork(ncclComm* comm, ncclKernelPlan* plan, ncclDevWorkP2p* work
   // Like the rest of the planner, this batch has one producer until Commit.
   auto& batch = pp.batches[plan->ccldReserved - 1];
   const unsigned n = 2u*std::max(work->nSendChannels, work->nRecvChannels);
-  if (!n || !batch.host || batch.used + n > pp.limit) return;
+  const unsigned descriptors =
+      unsigned(send && send->peer == -1 && send->sequence && work->nSendChannels) +
+      unsigned(recv && recv->peer == -1 && recv->sequence && work->nRecvChannels);
+  if (!n || !batch.host || batch.used + n > pp.limit ||
+      batch.peers.size() + descriptors > pp.peerLimit) return;
   const unsigned base = batch.used;
   const auto ptr = reinterpret_cast<uintptr_t>(batch.device + base);
   work->ccldPeerLo = uint32_t(ptr);
