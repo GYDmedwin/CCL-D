@@ -5,9 +5,11 @@ from bisect import insort
 from itertools import groupby
 
 if __package__:
+    from .results import exchange_advice
     from .exchange_batch import Packed, decode_record
     from .exchange_progress import Observations, ExchangeTracker, validate
 else:
+    from results import exchange_advice
     Packed = ()
     from exchange_progress import Observations, ExchangeTracker, validate
 
@@ -149,6 +151,7 @@ class ExchangeBook:
         self.ready = set()
         self.maps, self.ends, self.world, self.invalid = {}, {}, {}, set()
         self.cells = 0
+        self.hosts, self.exits = {}, {}
         self.global_world = {}
         self.cfg = cfg
         self.trackers = {}
@@ -158,6 +161,7 @@ class ExchangeBook:
     def _tracker(self, comm):
         if comm not in self.trackers:
             self.trackers[comm] = ExchangeTracker(self.cfg)
+        self.trackers[comm].hosts = self.hosts.get(comm,{})
         return self.trackers[comm]
 
     def _diagnosis(self, comm, n, row):
@@ -173,25 +177,79 @@ class ExchangeBook:
                         global_dst=mapping[edge['dst']] if ok else None)
         self.emit(row)
 
+    def _exit_verdict(self, comm, x):
+        """Join a verified death to exactly one interrupted exchange.
+
+        A stream carries multiple ordinal spaces. Neither the last Dense
+        ordinal nor socket EOF establishes which native exchange stopped.
+        Require a contiguous completed predecessor, a unique missing row,
+        and positive receiver evidence from the SAME monotonic clock.
+        """
+        if (comm not in self.exits or comm in self.invalid or comm in self.loss
+                or x.op == 'GroupedP2P' or x.gaps or x.conflict or x.probe.bad_clock
+                or x.mismatches or x.unknown or x.n < 2 or x.seq is None
+                or len(x.starts) != x.n-1 or len(x.probe.previous) != x.n-1
+                or len(x.rows) != (x.n-1)*((x.n+111)//112)):
+            return
+        missing = set(range(x.n)) - x.starts.keys()
+        if len(missing) != 1:
+            return
+        r, = missing
+        lost = self.exits[comm].get(r)
+        hosts = self.hosts.get(comm, {})
+        mp = self.maps.get(comm, {})
+        if (not lost or not lost.get('host') or hosts.get(r) != lost['host']
+                or len(mp) != x.n or len(set(mp.values())) != x.n
+                or (x.seq != 1 and x.seq-1 not in self._tracker(comm).predecessors)):
+            return
+        witnesses = []
+        for (peer, idx), (done, first, last, w0, w1) in x.probe.pending.items():
+            if (idx != 2*r+1 or peer == r or (peer,idx) in x.probe.terminal
+                    or hosts.get(peer) != lost['host'] or last <= lost['mono_ns']
+                    or last <= first or w1 <= w0):
+                continue
+            base = r//112*112
+            expected = x.rows[peer,base][2*(r-base)+1]
+            if expected != UNKNOWN and done < expected:
+                witnesses.append(peer)
+        if not witnesses:
+            return
+        return dict(kind='H1',roots=[r],compute_roots=[],communication_roots=[],
+                    interrupted_by='rank_exit',provisional=False,
+                    exit_witness_ranks=sorted(witnesses),
+                    global_exit_witness_ranks=sorted(mp[p] for p in witnesses),
+                    confirmation_basis='verified_process_exit_and_surviving_receivers',
+                    reason='absent participant exited while peers still waited for its data',
+                    evidence_scope='rank_liveness_and_peer_progress')
+
     def poll(self):
         # Called only after a caught-up round. No decisions from fetch latency.
         for (comm,seq,local),x in self.pending.items():
             if local is not None or comm in self.loss or comm in self.invalid or (comm, seq, local) in self.ready:
                 continue
-            if hasattr(x,'may_hang'):
-                if not x.may_hang(self._tracker(comm).hang):
-                    continue
-                x = self._expand((comm,seq,local),x)
-            if not x.probe.pending or x.reported:
+            if x.reported:
                 continue
             tracker = self._tracker(comm)
+            owner = x
             if isinstance(x, Packed):
-                # No endpoint can be held before a pair of measurements
-                # spans the hang lease. For a possible hang use the full
-                # original directed matrix and its original clocks.
-                if not any(q[2]-q[1]>=tracker.hang for q in x.probe.pending.values()):
+                if x.sealed:
                     continue
-                x = self._expand((comm,seq,local),x)
+                if comm not in self.exits:
+                    if hasattr(x, 'may_hang'):
+                        if not x.may_hang(tracker.hang):
+                            continue
+                    elif not any(q[2]-q[1] >= tracker.hang for q in x.probe.pending.values()):
+                        continue
+                # Validate a point-in-time view. Polling a possible hang must
+                # not permanently turn subsequent snapshots into per-edge
+                # Python events. The owner keeps the FIFO and announcement set.
+                x = owner.unpack(_Operation, _row)
+            if comm in self.exits and self._exit_verdict(comm, x):
+                self._result((comm,seq,local),x,'verified exit')
+                owner.reported = True
+                continue
+            if not x.probe.pending:
+                continue
             result = tracker.in_flight(x)
             if result:
                 self._diagnosis(comm,x.n,dict(result,category='exchange',comm_hash=comm,
@@ -257,6 +315,12 @@ class ExchangeBook:
             # complete. Always close the cut explicitly, even if no final
             # root was proven. Closure does not upgrade a provisional root.
             row['earlier_provisional'] = sorted(x.probe.announced)
+        if status == 'incomplete' and why != 'exchange evidence capacity exceeded':
+            exit_proof = self._exit_verdict(comm, x)
+            if exit_proof:
+                row.update(exit_proof)
+                self._diagnosis(comm,n,row)
+                return
         if evidence != 'unavailable':
             row['peer_coverage'] = evidence
         if verdict:
@@ -287,7 +351,7 @@ class ExchangeBook:
                 row['global_single_rank_cover'] = ([mapping[r] for r in row['single_rank_cover']]
                                                     if valid else None)
             row['reason'] = 'sender and receiver declared different byte counts'
-        self.emit(row)
+        self.emit(exchange_advice(row))
 
     def _expand(self, key, x):
         if hasattr(self,'router'):
@@ -387,18 +451,25 @@ class ExchangeBook:
             if type(r) is not int or not 0 <= r < n:
                 self.invalid.add(comm)
                 return
+            if e.get('host'):
+                if self.hosts.setdefault(comm,{}).setdefault(r,e['host']) != e['host']:
+                    self.invalid.add(comm)
             if g is not None:
                 mp = self.maps.setdefault(comm, {})
                 gw = e.get('global_world_size')
                 if (type(g) is not int or type(gw) is not int or not 0 <= g < gw or n > gw
                         or self.global_world.setdefault(comm,gw) != gw or mp.setdefault(r,g) != g):
                     self.invalid.add(comm)
-        elif event in ('comm_end','rank_stream_lost'):
+        elif event == 'rank_stream_lost':
+            if (e.get('process_exited') is True and not e.get('partial_record')
+                    and type(e.get('mono_ns')) is int and e['mono_ns'] > 0):
+                self.exits.setdefault(comm,{}).setdefault(r,e)
+        if event in ('comm_end','rank_stream_lost'):
             closed = self.ends.setdefault(comm, set())
             closed.add(r)
-            if len(closed) == n:
+            if len(closed) == n and not getattr(self, "_ordered_replay", False):
                 self.close(comm)
-        else:
+        elif event == 'exchange':
             if e['phase'] == 'source_loss':
                 self.loss.add(comm)
                 self.emit(dict(comm_hash=comm, category='exchange', rank=r, kind='undetermined',
@@ -430,6 +501,8 @@ class ExchangeBook:
                 self._finish(key, 'end of available evidence')
         for c in list(self.world) if comm is None else [comm]:
             self.maps.pop(c,None)
+            self.hosts.pop(c,None)
+            self.exits.pop(c,None)
             self.ends.pop(c,None)
             self.world.pop(c,None)
             self.trackers.pop(c,None)
@@ -446,6 +519,8 @@ def _replay_key(e):
     # The native serial, grouped-local serial and loss counter never alias.
     if e['event'] == 'comm_init':
         return (e['comm_hash'], 0, 0, -1)
+    if e['event'] == 'rank_stream_lost':
+        return (e['comm_hash'], 1, 0, e['rank'])
     if e.get('phase') == 'source_loss':
         return (e['comm_hash'], 1, e['op_count'], e['rank'])
     local = e['rank'] if e['op'] == 'GroupedP2P' else -1
@@ -459,6 +534,7 @@ def _reconcile_ordered(events, emit, include_normal, cfg=None):
     whole training run. Only live ingestion should use arrival-order eviction.
     """
     book = ExchangeBook(emit, include_normal=include_normal, cfg=cfg)
+    book._ordered_replay = True
     for comm, records in groupby(events, key=lambda e: e['comm_hash']):
         for (_, kind, seq, local), batch in groupby(records, key=_replay_key):
             if kind != 2:
@@ -482,7 +558,7 @@ def _reconcile_ordered(events, emit, include_normal, cfg=None):
 
 def replay(records, emit, *, include_normal=False, cfg=None):
     """Use the caller's in-memory archive without copying any payloads."""
-    selected = (e for e in records if e['event'] in ('comm_init', 'exchange'))
+    selected = (e for e in records if e['event'] in ('comm_init', 'exchange', 'rank_stream_lost'))
     _reconcile_ordered(sorted(selected, key=_replay_key), emit, include_normal, cfg)
 
 
@@ -498,7 +574,7 @@ def _archive_order(events):
         db.execute('CREATE TABLE audit(c TEXT, k INTEGER, seq INTEGER, r INTEGER, data TEXT)')
         db.executemany('INSERT INTO audit VALUES (?,?,?,?,?)',
                        ((*_replay_key(e), json.dumps(e, separators=(',', ':')))
-                        for e in events if e['event'] in ('comm_init', 'exchange')))
+                        for e in events if e['event'] in ('comm_init', 'exchange', 'rank_stream_lost')))
         for (data,) in db.execute('SELECT data FROM audit ORDER BY c, k, seq, r'):
             yield json.loads(data)
 

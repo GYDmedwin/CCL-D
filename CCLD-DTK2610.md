@@ -1,6 +1,6 @@
 # CCL-D 与海光 RCCL 2.27.7
 
-> [稀疏 AllToAllv 的晚到诊断](tools/ccld-deploy/DEPLOYMENT.md#稀疏交换的晚到诊断)。已使用本分支 `397dcad5` 配套库时可直接沿用，更新分析端即可。性能复测在原厂和监控组都设置了 `RCCL_P2P_BATCH_ENABLE=0`。这是测试配置，正常接入可沿用自己的调度设置。
+> **跨机专家并行**　[升级与结果解读](tools/ccld-deploy/DEPLOYMENT.md#跨机专家并行)。请在下一次训练前重新编译同分支的 RCCL 采集库，更新节点工具和分析器。使用逐对端采集时，保留 RCCL 默认通道设置即可。H2 结果行会直接给出优先核查的 Rank 和冲突字节数。
 
 > [RCCL AlltoAll 和 AlltoAllv 对账](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
 

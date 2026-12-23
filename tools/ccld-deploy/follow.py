@@ -224,10 +224,18 @@ class Reader:
                     rows = self.db.execute(
                         "SELECT part,k,lo,op FROM parts "
                         "WHERE part>? AND part<=? ORDER BY part", (self.pos, end))
-                    initial = None
+                    initial = exchange_part = None
                     for part, k, lo, hi in rows:
                         if initial is None:
                             initial = part
+                        # One transaction can contain a full matrix for many
+                        # ordinals. Never read several such waves from the
+                        # same node before checking the other participants.
+                        if k.endswith("/a2a"):
+                            if exchange_part is not None and part != exchange_part:
+                                end = part - 1
+                                break
+                            exchange_part = part
                         if k.endswith(rolling.AUX_STREAMS):
                             continue
                         comm = k.partition("/")[0]
@@ -270,6 +278,41 @@ class Reader:
 
 class Overrun(Exception):
     pass
+
+
+class ExchangePace:
+    """Schedule already committed work by exchange sequence, not file size.
+
+    Each node packs a different number of ranks/operations per SQLite part.
+    Only slow down a leader when a lagging source actually has unread work.
+    A caught-up peer is never a reason to suppress pending Hang evidence.
+    A node needed by another domain always gets priority. Cursor management
+    and recovery stay in the existing all-node barrier.
+    """
+    def __init__(self):
+        self.fronts = {}
+
+    def observe(self, batches):
+        for i, (_, _, _, rows, _, _) in enumerate(batches):
+            for key, top, _ in rows:
+                if key.endswith('/a2a'):
+                    comm = key.partition('/')[0]
+                    seen = self.fronts.setdefault(comm, {})
+                    seen[i] = max(seen.get(i, 0), top)
+
+    def pause(self, readers, heads, blocked):
+        unread = {i for i,r in enumerate(readers) if i not in blocked and r.pos < heads[i]}
+        if len(unread) < 2:
+            return blocked
+        ahead, needed = set(), set()
+        for seen in self.fronts.values():
+            pending = unread.intersection(seen)
+            if len(pending) < 2:
+                continue
+            low = min(seen[i] for i in pending)
+            for i in pending:
+                (ahead if seen[i] > low else needed).add(i)
+        return blocked | (ahead - needed)
 
 
 def leading_readers(engine, count, exhausted):
@@ -315,7 +358,7 @@ def _apply(engine, event, source, floors, anchors):
             if not engine.cfg.slow_warmup_ops and key in anchors:
                 state.window.first = anchors[key]
 
-def _decode(decoder, meta, parts, floors, excluded, emit, templates=None, *, owned_add=None):
+def _decode(decoder, meta, parts, floors, excluded, emit, templates=None, *, owned_add=None, exchange=None):
     """One decoder owns the partial wait pairs and fragments for one source."""
     from ccld.tools.decode_async_wait import SnapshotTemplate, WaitDecoder, batch_events, batch_index
     count = 0
@@ -357,6 +400,20 @@ def _decode(decoder, meta, parts, floors, excluded, emit, templates=None, *, own
         wait = stream = None
         skip = k.partition("/")[0] in excluded
         data = rolling.inflate(blob)
+        if exchange is not None and k.endswith('/a2a') and not skip:
+            # Preserve stream identity, retention floor and exact bytes before
+            # passing this one stream to the same validator as the live reader.
+            records = []
+            for raw in rolling.unpack_data(data):
+                _, _, kind, comm, seq, _, rank, _ = HEAD.unpack_from(raw)
+                require(kind == 15 and rolling.tag_for(comm,rank) + rolling.stream_suffix(kind,seq,raw) == k
+                        and seq <= top, "Damaged communication key")
+                if seq > floor:
+                    records.append(raw)
+            if records:
+                exchange(b''.join(records))
+                count += len(records)
+            continue
         batch = batch_index(decoder, data, True) if can_pair and not skip else None
         if batch:
             comm, rank, low, high, nrows, items = batch
@@ -432,7 +489,14 @@ def consume(engine, decoder, meta, parts, floors, anchors, source=0, excluded=()
             _apply(engine, event, source, floors, anchors)
         else:
             add(event)
-    return _decode(decoder, meta, parts, floors, excluded, feed, owned_add=add)
+    batch = None
+    if parts and any(k.endswith('/a2a') for k,_,_ in parts) and hasattr(engine, 'exchanges'):
+        from ccld.analyzer.exchange_batch import dispatch, native
+        if native() is not None:
+            def batch(records):
+                if not dispatch(engine, decoder, records, engine._ordinary):
+                    engine._ordinary(decoder,records)
+    return _decode(decoder, meta, parts, floors, excluded, feed, owned_add=add, exchange=batch)
 
 
 def _decoded_blocks(blocks):
@@ -466,6 +530,7 @@ def consume_ordered(engine, decoders, blocks, floors, anchors, excluded, executo
     # Stream these directly; preserve the same source order and cut.
     parts = sum(len(p) for _, p in blocks)
     if (executor is None or parts < 4 or
+            any(k.endswith('/a2a') for _, p in blocks for k,_,_ in p) or
             sum(len(b) for _, rows in blocks for _, _, b in rows) < parts * 1024):
         return sum(consume(engine, decoders[i], m, p, floors, anchors, i, excluded)
                    for i, (m, p) in enumerate(blocks))
@@ -945,6 +1010,7 @@ def monitor(base, readers, log, cfg, period, stopped):
                 print("CCLD_WATCH_READY", base / "watch.jsonl", flush=True)
                 announced = True
             exhausted, excluded = set(), set()
+            pace = ExchangePace()
 
             def flush_pending():
                 nonlocal total
@@ -963,6 +1029,10 @@ def monitor(base, readers, log, cfg, period, stopped):
                     return 130
                 try:
                     paused = pool.paused if pool else leading_readers(engine, len(readers), exhausted)
+                    if pace.fronts:
+                        # Recovery targets the saved cut. A reader already at
+                        # that cut cannot catch up until the barrier reopens.
+                        paused = pace.pause(readers, prior if log.rebuilding else heads, paused)
                     limits = prior if log.rebuilding else [None] * len(readers)
                     if pool and pool.pending:
                         # Keep the last submitted cursor intact if another read
@@ -1000,6 +1070,7 @@ def monitor(base, readers, log, cfg, period, stopped):
                     if waits.pause(e, before):
                         log.save("waiting_for_lock", readers, heads, engine, total, True)
                     continue
+                pace.observe(batches)
                 heads = [b[1] for b in batches]
                 # Every communicator owner must see the same evidence from
                 # every node before any completion can trigger a decision.

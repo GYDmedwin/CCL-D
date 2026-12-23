@@ -13,7 +13,9 @@ from rolling import require
 def plan(parts, locked_owner=None):
     """Distribute independent source blocks. Preserve order on every lane."""
     owners = len(parts)
-    if owners < 2:
+    # The domain owner can consume validated peer matrices in native
+    # batches. Sending expanded per-edge objects back defeats this path.
+    if owners < 2 or any(k.endswith('/a2a') for rows in parts for _, blocks in rows for k,_,_ in blocks):
         return {}
     # No spare decoder on a saturated pool. Most normal TP/DP jobs exit here.
     idle = [j for j, rows in enumerate(parts) if not any(m or p for m, p in rows)]

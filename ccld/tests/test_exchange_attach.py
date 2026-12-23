@@ -66,7 +66,7 @@ struct Batch {
 struct Book {
     std::mutex mutex;
     std::array<Batch,2> batches{};
-    unsigned limit=4096;
+    unsigned limit=4096, peerLimit=4096;
     std::atomic<unsigned> trigger{32};
     unsigned occupied=0;
     unsigned acquire(){

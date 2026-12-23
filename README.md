@@ -1,8 +1,8 @@
 # CCL-D for RCCL 2.27.7 · DTK 26.10
 
-> **稀疏 MoE 交换**　[升级与核对方法](tools/ccld-deploy/DEPLOYMENT.md#稀疏交换的晚到诊断)。当轮缺少可比输入时，分析器会检查同一接收端的历史等待，每个接收端只计一次。已使用 `397dcad5` 配套库的作业可保留训练库。本次只需更新分析器。使用批量解码时重编中央扩展，现有启动命令不变。
+> **跨机专家并行**　[升级与结果解读](tools/ccld-deploy/DEPLOYMENT.md#跨机专家并行)。请在下一次训练前重新编译同分支的 RCCL 采集库，更新节点工具和分析器。使用逐对端采集时，保留 RCCL 默认通道设置即可。H2 结果行会直接给出优先核查的 Rank 和冲突字节数。
 
-> [连续慢通信的诊断与升级](tools/ccld-deploy/DEPLOYMENT.md#连续慢通信的诊断与升级)　Ring AllReduce 连续慢诊断会检查输入就绪后是否仍有独立通信等待。已使用上一版配套采集库时，本次只需更新分析器。
+> [连续慢通信的诊断与升级](tools/ccld-deploy/DEPLOYMENT.md#连续慢通信的诊断与升级)　Ring AllReduce 连续慢诊断会检查输入就绪后是否仍有独立通信等待。
 
 > [64 卡验收范围与限制](tools/ccld-deploy/VALIDATION.md)涵盖健康训练步时、计划槽回收、Watch 恢复和两类交换的六类故障。
 

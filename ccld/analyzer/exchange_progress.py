@@ -101,6 +101,9 @@ def _history(values, floor=0):
     return max(fence, q3 + 3*(q3-q1))
 
 
+_MIN_SUPPORT = 5  # inclusive Q3 must not touch the largest replacement
+
+
 def _admission_support(values):
     """Upper bound on the outer quartile fence under one replacement.
 
@@ -111,7 +114,7 @@ def _admission_support(values):
     With at most four samples the inclusive Q3 can still touch that sample.
     Compute the bound only for a prospective attribution.
     """
-    if len(values) <= 4:
+    if len(values) < _MIN_SUPPORT:
         return float('inf')
     ordered = sorted(values)
     low = quantiles([0]+ordered[:-1], n=4, method='inclusive')[0]
@@ -408,7 +411,13 @@ class ExchangeTracker:
         self.factor = 1 + getattr(cfg,'slow_threshold',3)
         self.floor = getattr(cfg,'baseline_ms',1)*1e6
         self.width = max(1,getattr(cfg,'baseline_rounds',100))
+        self.hosts = {}
+        self.repeats = max(2,getattr(cfg,"repeats",2))
         self.baselines = {}
+        # Service adaptation and the proof that tolerates one bad boundary
+        # have different minimum histories. Never turn a small user window
+        # into an impossible evidence requirement.
+        self.admission_history = {}
         self.receivers = {}
         # Different agents can seal q+1 before the final delivery for q.
         # Keep only unconsumed O(ranks) boundaries, never whole peer matrices.
@@ -438,6 +447,99 @@ class ExchangeTracker:
             o.announced.add(kind)
             return _row(kind,data,edges,'unchanged bytes and growing opposite data wait',provisional=True)
 
+
+    def _fresh_entry(self, x, prev, current, late, uncertain, local_proof, certificates):
+        """Compare *new* skew, not a queue's outstanding balance.
+
+        Only a single monotonic clock can directly bound the intersection of
+        the source's idle interval with demand from the other participants.
+        A repeat is a new demand episode, never a new poll of the same debt.
+        """
+        if not prev or x.n < 3 or len(self.hosts) != x.n:
+            return
+        recent = {r: stamps for r, stamps in prev.get('fresh', {}).items()
+                  if stamps[-1] > x.seq-self.width}
+        if recent:
+            current['fresh'] = recent
+        # Partition by registered clock domain, never by rank arithmetic.
+        # Nonlocal participants still contribute to the global service and
+        # predecessor checks. Only same-clock witnesses can certify overlap.
+        if not self.hosts.keys() == x.starts.keys() or not all(self.hosts.values()):
+            return
+        cohorts = {}
+        for r, host in self.hosts.items():
+            cohorts.setdefault(host, []).append(r)
+        for members in cohorts.values():
+            if len(members) >= 3:
+                self._cohort_entry(x, prev, current, late, uncertain, local_proof,
+                                   certificates, recent, members)
+
+    def _cohort_entry(self, x, prev, current, late, uncertain, local_proof,
+                      certificates, recent, members):
+        starts, end, old = x.starts, prev['ends'], prev['starts']
+        src = max(members, key=starts.get)
+        others = [r for r in members if r != src]
+        gate = self.factor*self.floor
+        t = starts[src]
+        # Relative launch intervals cancel an inherited offset. A full
+        # drain provides an independent reference even for periodic delays.
+        if t - max(end[src], max(starts[r] for r in others)) <= gate and not late:
+            return
+        def fresh(r, peers):
+            cadence = [starts[j]-old[j] for j in peers]
+            advance = starts[r]-old[r]-_cut(cadence)
+            # Once every local predecessor has completed before the
+            # first new launch, the overlap [last peer launch, r launch)
+            # excludes both the entire old queue and the common idle time.
+            # In particular, never subtract two poll-to-launch gaps with
+            # independently jittering poll timestamps.
+            first = min(starts[j] for j in peers)
+            last = max(starts[j] for j in peers)
+            release = max(end[j] for j in members)
+            # Keep the same robust cohort fence, but take it over the
+            # current submissions, which share a single clock and boundary.
+            drained = 0
+            if first-release > self.factor*(last-first):
+                drained = starts[r]-max(last, _cut([starts[j] for j in peers]))
+            return max(advance,drained)
+        gain = fresh(src,others)
+        for r in list(late):
+            if r not in members or late[r] >= self.hang:
+                continue
+            delta = gain if r == src else fresh(r,[j for j in members if j != r])
+            if delta <= gate:
+                uncertain[r] = late.pop(r)
+                local_proof.pop(str(r),None)
+                certificates.pop(str(r),None)
+        residual = min(gain, t-max(end[src], max(starts[r] for r in others)))
+        if residual <= gate or src in late:
+            return
+        obs = x.probe
+        votes, eligible = [], 0
+        for r in others:
+            size, wait, _, parts = obs.terminal[r,2*src+1]
+            if not size:
+                continue
+            eligible += 1
+            if obs.ends[r] < t or t-end[r] <= gate:
+                continue
+            controls = [w for j in others if j != r
+                        for b,w,_,k in (obs.terminal[r,2*j+1],) if b and k == parts]
+            if len(controls) >= 2 and wait > self.factor*max(controls):
+                votes.append(r)
+        if len(votes) < 2 or 2*len(votes) <= eligible:
+            return
+        stamps = [q for q in recent.get(src,()) if x.seq-q < self.width] + [x.seq]
+        recent[src] = stamps[-self.repeats:]
+        current['fresh'] = recent
+        if len(stamps) < self.repeats:
+            uncertain[src] = residual
+            return
+        late[src] = residual
+        uncertain.pop(src,None)
+        local_proof[str(src)] = dict(basis='fresh_admission_and_receiver_contrast',
+                                     receivers=sorted(votes), operations=recent[src],
+                                     positive_peers=eligible, fresh_excess_ns=int(residual))
 
     def finish(self, x):
         n, obs = x.n, x.probe
@@ -476,7 +578,9 @@ class ExchangeTracker:
         # sample. Its other measurements remain usable.
         admission = max(excess.values(),default=None) if len(gaps) == n else None
         profile = (duration,tails,admission,max(queue.values(),default=0))
+        support_history = self.admission_history.setdefault(x.op, deque(maxlen=max(self.width, _MIN_SUPPORT)))
         if not baseline:
+            support_history.append(admission)
             baseline.append(profile)
             self.receivers[x.op] = _ReceiverHistory(self.width)
             self.receivers[x.op].remember(x.seq, obs)
@@ -485,6 +589,7 @@ class ExchangeTracker:
         # Otherwise one deeply queued consumer hides independent sender stalls.
         typical = [_history([z[1][i] for z in baseline]) for i in range(3)]
         admissions = [v[2] for v in baseline if v[2] is not None]
+        support_values = [v for v in support_history if v is not None]
         entry = self.factor*_history(admissions,self.floor) if admissions else float('inf')
         def exceptional(value,i):
             return value > self.factor*typical[i] and value > 0
@@ -558,7 +663,7 @@ class ExchangeTracker:
         uncertain = {}
         ambiguous = {}
         if late:
-            support = self.factor*_admission_support(admissions)
+            support = self.factor*_admission_support(support_values)
             for r in list(late):
                 cert = certificates.get(str(r))
                 # For an interval-derived candidate, compare like with like:
@@ -572,6 +677,7 @@ class ExchangeTracker:
                         ambiguous[str(r)] = certificates.pop(str(r))
                     else:
                         certificates.pop(str(r), None)
+        self._fresh_entry(x,prev,current,late,uncertain,local_proof,certificates)
         # Only a separately established late entrant opens this check.
         # Never use terminal delay alone to establish a second cause.
         paired = _paired_outlier(obs, late, self.factor) if late and not edges else {}
@@ -605,7 +711,7 @@ class ExchangeTracker:
             result['entry_excess_ms'] = {str(k):v/1e6 for k,v in late.items()}
             if uncertain:
                 result.update(candidate_ranks=sorted(uncertain), candidate_kind='S1',
-                              admission_reference_count=len(admissions))
+                              admission_reference_count=len(support_values))
             current.update(path=[x.seq],roots=result['roots'])
             return result
         if prev and prev['path']:
@@ -635,11 +741,12 @@ class ExchangeTracker:
             # normal, advance its propagation chain or assign a rank as root.
             return dict(kind='undetermined', roots=[], candidate_kind='S1',
                         candidate_ranks=sorted(uncertain),
-                        admission_reference_count=len(admissions),
+                        admission_reference_count=len(support_values),
                         entry_excess_ms={str(r):v/1e6 for r,v in uncertain.items()},
                         admission_bounds=ambiguous,
                         reason=('residual admission is not separated from release uncertainty'
                                 if ambiguous else 'admission history does not support a stable quartile fence'))
+        support_history.append(admission)
         baseline.append(profile)
         if x.op in self.receivers:
             self.receivers[x.op].remember(x.seq, obs)
