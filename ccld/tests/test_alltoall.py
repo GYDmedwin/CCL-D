@@ -38,6 +38,10 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(one['roots'],[])
         self.assertEqual(one['single_rank_cover'],[9])
         self.assertEqual(one['global_single_rank_cover'],[14])
+        self.assertEqual(one['global_priority_ranks'],[14])
+        self.assertEqual(one['global_roots'],[])
+        self.assertEqual(one['attribution_status'],'conditional_single_rank')
+        self.assertIn('全局 rank 14',one['rank_conclusion'])
         self.assertEqual(one['mismatch_edges_omitted'],14)
         self.assertEqual(len(one['mismatch_edges']),16)
         self.assertEqual(one,two)
@@ -47,6 +51,7 @@ class ExchangeTests(unittest.TestCase):
         rows[0]['pairs'][2][0]+=1
         a, = review(rows)
         self.assertEqual(a['single_rank_cover'],[0,2])
+        self.assertEqual(a['global_priority_ranks'],[])
         self.assertEqual(a['roots'],[])
         rows[3]['pairs'][1][0]+=1
         b, = review(rows)
@@ -73,12 +78,42 @@ class ExchangeTests(unittest.TestCase):
             return list(format_rows(rows,maps,args))
         self.assertTrue(output('text',[hit])[0].startswith('kind='))
         compact=json.loads(output('summary',[hit])[0])
+        self.assertEqual(hit['global_priority_ranks'],[])
+        self.assertEqual(compact['global_priority_ranks'],[10])
+        self.assertEqual(compact['global_roots'],[])
+        self.assertIn('全局 rank 10',output('text',[hit])[0])
+        self.assertEqual(json.loads(output('group',[hit])[0])['global_priority_ranks'],[10])
         self.assertEqual(compact['global_single_rank_cover'],[10])
         self.assertEqual(compact['global_candidate_ranks'],[10,11,12])
         groups=output('group',[hit,dict(hit,op='AllToAll')])
         self.assertEqual(len(groups),2)
         self.assertEqual({json.loads(s)['op'] for s in groups},{'AllToAll','AllToAllv'})
 
+
+    def test_old_report_can_recover_a_hint_without_promoting_identity(self):
+        from ccld.analyzer.results import RankMaps
+        edges = [dict(src=0,dst=i,global_src=16,global_dst=i+16,
+                      send_bytes=31,recv_bytes=33) for i in (1,2)]
+        extract = dict(category='exchange',op='AllToAllv',kind='H2',comm_hash='c',
+                       exchange_status='byte_mismatch',roots=[],global_roots=[],
+                       global_single_rank_cover=[16],mismatch_count=2,mismatch_edges=edges)
+        enrich = RankMaps().enrich
+        r = enrich(extract)
+        self.assertEqual(r['global_priority_ranks'], [16])
+        self.assertEqual(r['global_roots'], [])
+        self.assertNotEqual(r.get('rank_mapping_status'), 'verified')
+        for text in ('全局 rank 16', '31 B', '33 B', 'sendcounts[1]', 'recvcounts[0]'):
+            self.assertIn(text, r['rank_conclusion'])
+        for patch in (dict(mismatch_edges=edges[:1]),dict(mismatch_count=3),
+                      dict(global_single_rank_cover=[17]),dict(rank_mapping_status='conflict'),
+                      dict(mismatch_edges=[edges[0],dict(edges[1],global_src=27)]),
+                      dict(unknown_edges=1),dict(mismatch_edges_omitted=1)):
+            self.assertEqual(enrich(dict(extract, **patch))['global_priority_ranks'], [])
+        both = enrich(dict(extract, mismatch_edges=edges[:1], mismatch_count=1,
+                           global_single_rank_cover=[16,17]))
+        self.assertEqual(both['global_priority_ranks'],[16,17])
+        self.assertEqual(both['attribution_status'],'ambiguous_endpoints')
+        self.assertEqual(both['roots'],[])
 
     def test_block_permutations(self):
         events = [row(i,113,b) for i in range(113) for b in (0,112)]

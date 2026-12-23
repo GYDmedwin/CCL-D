@@ -94,6 +94,7 @@ class Packed:
 
     def unpack(self, factory, validate):
         ordinary = factory(self.n, self.op)
+        ordinary.reported = self.reported
         for data in self.raw:
             row = decode_record(data)
             ordinary.add(row, validate(row))
@@ -326,6 +327,9 @@ class _Vector(Packed):
 
     def unpack(self, factory, validate):
         self._materialize()
+        # A live probe may inspect the same FIFO again before it seals.
+        # Rebuild from the current prefix exactly once per inspection.
+        self.raw.clear()
         meta, ptr = self.info, self.addr
         for (idx,) in struct.iter_unpack('<I',C.string_at(ptr[2],4*meta[4])):
             addr = ptr[3]+idx*RECORD_BYTES if idx<self.n else ptr[4]+(idx-self.n)*RECORD_BYTES
