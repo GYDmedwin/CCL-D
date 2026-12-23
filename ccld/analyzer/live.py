@@ -517,6 +517,17 @@ class Communicator:
                     self.mark_gap(self.next_op, 'closed rank streams lack this operation',
                                   missing_trace_ranks=sorted(self.ended.difference(states)))
                     return
+                # A final replay batch can contain both the conflicting API
+                # entries and subsequent process deaths. Keep the independent
+                # signature finding and continue reporting the coverage gap.
+                if (self.rank_losses and (allow_partial_hang or len(self.ended) == self.world)
+                        and self.unobserved_collective is None and self.admission_reported != self.next_op
+                        and not (self.last_hang and self.last_hang[:2] == (self.next_op, 'H2'))):
+                    mismatch = admission_mismatch(self.comm, self.next_op, states, self.world,
+                                                  on_stream_loss=True)
+                    if mismatch and mismatch['kind'] == 'H2':
+                        self.admission_reported = self.next_op
+                        self.emit(mismatch)
                 if (allow_partial_hang and not self.rank_losses and not lifecycle_only
                         and not kinds.intersection(('skipped', 'dropped'))):
                     if self.unobserved_collective is not None:
@@ -1061,6 +1072,8 @@ def address(value):
 
 
 def emit(item):
+    from .results import report_roots
+    item = report_roots(item)
     now = time.monotonic_ns()
     if item.get('category') in ('rank_liveness', 'hang', 'slow', 'cross_domain', 'collective_mismatch'):
         from ..tools.trace_agent import notify

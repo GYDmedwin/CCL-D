@@ -69,7 +69,7 @@ python3 -m ccld.analyzer.alltoall "$TRACE_DIR" > "$RUN_DIR/exchanges.jsonl"
 ## 如何读结果
 
 - `exchange_status=consistent` 表示完整声明中所有的 `send[i,j]` 均等于 `recv[j,i]`，按字节比较，包含自发自收。零字节是有效声明。它不证明收发缓冲区地址、位移、数据类型或数据内容正确。
-- `byte_mismatch` 归入一致性异常 H2。即使通信未完成，只要所有原生声明已齐，就可报告矛盾边。每条边展示两边的字节数。有可靠注册时附全局 rank。按源、目标编号稳定展示最多 16 条边，`mismatch_count` 为总数，`mismatch_edges_omitted` 为省略的样例数。`candidate_ranks` 包含全部冲突涉及的成员。双方均为核对对象，`roots` 留空。
+- `byte_mismatch` 归入一致性异常 H2。即使通信未完成，只要所有原生声明已齐，就可报告矛盾边。每条边展示两边的字节数。有可靠注册时附全局 rank。按源、目标编号稳定展示最多 16 条边，`mismatch_count` 为总数，`mismatch_edges_omitted` 为省略的样例数。`candidate_ranks` 包含全部冲突涉及的成员。有可验证的多数时在结果中给出推定根因，并保留冲突双方。
 - 在全部字节均可核对时，`single_rank_cover` 给出出现在每一条冲突边上的成员。如果假定只有一名成员填错声明，它必须在这个集合内。空集表示一名成员解释不了全部冲突。即使只剩一个成员，也不能排除多端同时填错。已验证映射时同步输出 `global_candidate_ranks` 和 `global_single_rank_cover`。
 - `plan_coverage=remote_plans_observed` 表示每个非自身方向均有已完成的 RCCL 执行计划作为证据。同一计划可能包含多个端点。不能把它解释为逐条网络传输完成时间，不能仅凭这一项诊断 RDMA 拥塞。相同声明重复回放、相同计划位重复出现都只计一次。
 - 缺行、身份冲突、遥测溢出和未观测到完成时，输出不完整或未确定。MSCCL、Pivot、图捕获等路径若没有可追踪的 P2P 子任务，仅可获得声明。混合组、单对 PP 和重复方向不会被当作可配对的原生交换。
@@ -77,8 +77,9 @@ python3 -m ccld.analyzer.alltoall "$TRACE_DIR" > "$RUN_DIR/exchanges.jsonl"
 
 ## 先看诊断结果
 
-- 先看 `kind`、`global_roots` 和 `provisional`。对 H2 字节不匹配，再看同一行的 `rank_conclusion`、`global_priority_ranks` 和 `attribution_status`。例如 `global_roots=[]`、`global_priority_ranks=[10]`、`conditional_single_rank` 表示全局 rank 10 是能单独解释全部冲突的唯一成员。优先核对它的收发长度。多端都能填错时，不能据此定责。
-- `ambiguous_endpoints` 会同时列出需要核对的两端。没有共同端点时输出 `no_single_rank_explanation`。证据不全时输出 `incomplete`。没有可信的全局映射时只提示组内编号。
+- `kind` 表示事件状态。用 `root_kind` 读取根因类型，缺省时沿用 `kind`。确认全局映射为 `verified` 后查看 `global_roots`。`attribution_status=inferred` 表示多数推定，原始证据见 `inference`。不把推定结果当作其他操作的新证据。
+- H2 声明冲突先看 `rank_conclusion` 和 `global_roots`。只要冲突的共同端点唯一，或过半不同对端的冲突唯一指向该成员，分析器可给出推定根因。只有一条冲突时，按同组其他成员的发送或接收总量作对照。仅在有可比多数且修正方向明确时推定。若路由允许自然不等总量，应对照路由表和双方计数。平票、两侧证据矛盾或映射缺失时保留候选。
+- 当多个接收方只能证明同一次交换晚到时，`observed_late_only` 仅给出 `global_observed_late_ranks`。新的独立入场和对端等待再次满足要求后，查看 `attributed_ops` 与 `attribution_at_op`。仅追认列出的操作，不补齐中间序号。避免把重复快照和恢复事件当作多起故障。
 - 进程意外退出时，即使未达到挂起时限，唯一缺席、已验证的进程退出、连续操作边界及退出后同机接收端持续等待的非零数据可以共同确认 H1。此时 `interrupted_by=rank_exit`，`global_exit_witness_ranks` 是佐证成员。保留 `exchange_status=incomplete` 和覆盖警告。仅断开采集连接无法证明进程退出。
 - 跨机和同机交换都可按主机划分时钟域。各域内的弱 S1 可由多次独立入场偏差和接收端方向性等待共同支持。先核对上轮释放边界和本轮入场间隔，排除延续的积压。此路径至少需要两次证据，受 `--repeats` 与 `--baseline-rounds` 约束。不跨主机直接相减时钟。
 - `NCCL_NCHANNELS_PER_PEER` 是 RCCL 的通道参数。CCL-D 使用通信域可调度的宽度为每个计划预留双向分片位置。实际分片数仍由 RCCL 决定。核对 `plan_coverage`、`peer_coverage` 和首个缺失方向，不能把单独的声明计作完整观测。升级采集容量需要重新编译并加载 RCCL，历史缺失的分片不能通过复算恢复。

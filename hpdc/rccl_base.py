@@ -38,7 +38,7 @@ COMMON = tuple(
         ("tests", (
             "test_tail_and_placement",
             "test_single_operation", "test_async_input", "test_incidents",
-            "test_alltoall", "test_exchange_boundaries", "test_exchange_proof", "test_native_input", "test_joint_input", "test_tree_wait", "test_tree_plateau",
+            "test_alltoall", "test_root_vote", "test_exchange_boundaries", "test_exchange_proof", "test_native_input", "test_joint_input", "test_tree_wait", "test_tree_plateau",
             "test_pull_inflate",
             "test_parallel_witnesses",
             "test_live_pairs",

@@ -12,7 +12,7 @@ from pathlib import Path
 RANK_LISTS = ('roots', 'exit_witness_ranks', 'upstream_roots', 'overlap_ranks', 'observed_overlap_ranks', 'compute_roots', 'communication_roots', 'compute_candidates',
               'communication_candidates', 'candidate_ranks', 'single_rank_cover', 'missing_ranks', 'unknown_ranks', 'late_entry_ranks', 'confirmed_input_ranks', 'admission_unobserved_ranks', 'local_entry_outliers',
               'data_wait_observers', 'progress_tie')
-ADVICE = ('global_priority_ranks', 'attribution_status', 'rank_conclusion', 'priority_ranks')
+ADVICE = ('root_kind', 'attributed_ops', 'attribution_at_op', 'global_observed_late_ranks', 'global_priority_ranks', 'attribution_status', 'rank_conclusion', 'priority_ranks')
 HEAD = ('kind', 'global_roots', *ADVICE, 'roots', 'comm_hash', 'op_count', 'category',
         'parallel_domain', 'domain_source', 'domain_candidates', 'parallel_operation', 'operation_source',
         'sequence_members', 'sequence_status', 'observed_operation', 'rank_mapping_status', 'rank_scope', 'group', 'candidate_kind', 'rank', 'global_rank')
@@ -68,12 +68,52 @@ def _conflict_example(row, mapped):
     return f'{route}，声明发送 {sent} B，预期接收 {expected} B。请核对{check}。'
 
 
+def with_inferred_root(item):
+    """Reporting only. Never feed these estimates back into the diagnostic graph."""
+    row = dict(item)
+    evidence = row.get('inference') or {}
+    if (row.get('kind')!='H2' or row.get('category')!='exchange'
+            or row.get('exchange_status')!='byte_mismatch'
+            or row.get('roots') or row.get('global_roots')
+            or row.get('rank_mapping_status')!='verified' or row.get('unknown_edges')
+            or row.get('provisional') or not evidence):
+        return row
+    local,member=evidence['local'],evidence['member']
+    if evidence.get('method')=='conflict_incidence':
+        n, total = evidence['support'], evidence['total']
+        if (n <= evidence['runner_up'] or 2*n <= total or _rank_pairs(row).get(local)!=member):
+            return row
+        row.update(roots=[local], global_roots=[member], attribution_status='inferred',
+                   priority_ranks=[local], global_priority_ranks=[member],
+                   rank_conclusion=f'{n}/{total} 对冲突指向全局 rank {member}（组内 rank {local}）。')
+        return row
+    candidates=row.get('single_rank_cover') or []
+    mapped=row.get('global_single_rank_cover') or []
+    if (len(candidates)!=len(mapped) or dict(zip(candidates,mapped)).get(local)!=member):
+        return row
+    if evidence['method']=='peer_total_majority':
+        vote=evidence['votes'][0]
+        axis='发送' if vote['axis']=='send' else '接收'
+        basis=f"{vote['peer_count']}/{vote['compared']} 个对照成员的{axis}总量相同，只有一种修正符合多数。"
+    elif evidence['method']=='single_common_endpoint':
+        basis=f"{evidence['conflicts']} 条冲突共同指向该成员。"
+    else:
+        return row
+    row.update(roots=[local], global_roots=[member], attribution_status='inferred',
+               priority_ranks=[local], global_priority_ranks=[member],
+               rank_conclusion=f'推定根因是全局 rank {member}（组内 rank {local}）。'+basis)
+    return row
+
+
 def exchange_advice(item):
     """Refresh the actionable answer only after checking the current rank map."""
     if (item.get('category') != 'exchange' or item.get('kind') != 'H2'
             or item.get('exchange_status') != 'byte_mismatch'):
         return item
     row = dict(item)
+    if (row.get('attribution_status') == 'inferred' and row.get('roots')
+            and row.get('rank_mapping_status') == 'verified' and row.get('global_roots')):
+        return row
     for key in ('priority_ranks', 'global_priority_ranks', 'rank_conclusion', 'attribution_status'):
         row.pop(key, None)
     cover = row.get('single_rank_cover')
@@ -124,6 +164,291 @@ def exchange_advice(item):
 def valid_rank(value):
     return type(value) is int and 0 <= value < 2147483647
 
+
+
+def _majority(ballots):
+    """A witness has one ballot per role. An ambiguous ballot cannot break a tie."""
+    by_source = {}
+    for witness, choice in ballots:
+        if not valid_rank(choice):
+            continue
+        if by_source.setdefault(witness, choice) != choice:
+            by_source[witness] = None
+    counts = Counter(c for c in by_source.values() if c is not None)
+    if not counts:
+        return
+    rank, support = counts.most_common(1)[0]
+    total = len(by_source)
+    if support >= 2 and support * 2 > total:
+        return dict(local=rank, support=support, total=total,
+                    alternatives={str(k): v for k, v in counts.items() if k != rank},
+                    split=total-sum(counts.values()))
+
+
+def _decisions(row, kind):
+    """One operation only. Do not pool compute and communication votes in S3."""
+    votes = {'compute': [], 'communication': [], 'participant': []}
+    comp, comm, rank = votes.values()
+    if kind == 'H1':
+        for target, peer in (row.get('admission_witnesses') or {}).items():
+            if valid_rank(peer) and int(target) != peer:
+                comp.append((('peer', peer), int(target)))
+                if (row.get('verified_condition') == 'late_entry_timeout'
+                        and int(target) in (row.get('late_entry_ranks') or [])):
+                    comp.append((('late', int(target)), int(target)))
+        for target, peers in (row.get('exit_witnesses') or {}).items():
+            comp.extend((('peer', p), int(target)) for p in peers
+                        if valid_rank(p) and p != int(target))
+    if kind == 'H2':
+        groups = row.get('operation_signature_groups') or []
+        if len(groups) == 2 and not row.get('unknown_ranks') and not row.get('missing_ranks'):
+            a, b = sorted((set(g['ranks']) for g in groups), key=len)
+            if len(a) == 1 and a.isdisjoint(b):
+                rank.extend((('signature', i), next(iter(a))) for i in b)
+        # Each divergent link supports its two possible endpoints. A unique
+        # strict majority must also beat the runner-up. Reversed pairs vote once.
+        edges = row.get('mismatch_edges') or []
+        if (edges and not row.get('unknown_edges') and not row.get('mismatch_edges_omitted')
+                and len(edges) == row.get('mismatch_count')):
+            links = {tuple(sorted((e['src'], e['dst']))) for e in edges
+                     if e['src'] != e['dst'] and e['send_bytes'] != e['recv_bytes']}
+            counts = Counter(i for link in links for i in link)
+            if counts:
+                (w, n), *rest = counts.most_common()
+                if n >= 2 and 2*n > len(links) and (not rest or rest[0][1] < n):
+                    yield 'participant', dict(local=w, support=n, total=len(links),
+                          alternatives={str(k):v for k,v in rest}, split=0, basis='conflict_incidence')
+                    return
+    if kind == 'S1' and row.get('entry_check') == 'verified_local_entry':
+        for peer, target in (row.get('entry_ballots') or {}).items():
+            if int(peer) != target and target in (row.get('compute_candidates') or ()):
+                comp.append((('peer', int(peer)), target))
+    if kind in ('H1','S1','S3'):
+        for target, proof in (row.get('receiver_ballots') or {}).items():
+            peers=set(proof.get('receivers') or [])
+            eligible=proof.get('positive_peers', 0)
+            src=int(target)
+            if (src in (row.get('candidate_ranks') or []) and src not in peers and
+                    all(map(valid_rank, peers)) and proof.get('fresh_excess_ns', 0)>0 and
+                    2 <= len(peers) <= eligible and 2*len(peers) > eligible):
+                comp.extend((('peer', p), src) for p in peers)
+        for target, proof in (row.get('matched_receivers') or {}).items():
+            comp.extend((('peer', p), int(target)) for p in proof.get('receivers', ())
+                        if valid_rank(p) and p != int(target))
+    if kind in ('H3','S2','S3'):
+        for channel, actor in (row.get('service_ballots') or {}).items():
+            comm.append((('channel', int(channel)), actor))
+        for e in row.get('stalled_edges') or ():
+            if valid_rank(e.get('dst')) and e['dst'] != e.get('src'):
+                comm.append((('peer', e['dst']), e['src']))
+    if kind == 'H3':
+        for c in row.get('progress_ballots') or row.get('comparisons') or ():
+            if len(c.get('roots', ())) == 1 and c.get('group') is not None:
+                comm.append((('progress', c['group'], c.get('channel_id')), c['roots'][0]))
+    if kind in ('S1','S2','S3'):
+        # The detector already resets supporting_ops when its evidence or
+        # ownership changes. A sample window is NOT one additional vote.
+        history = row.get('supporting_ops') or []
+        if (row.get('evidence_scope') == 'local_admission_skew' or
+                row.get('entry_check') == 'verified_local_entry' or
+                row.get('method') == 'paired_ring_roles'):
+            for role, ballot in (('compute', comp), ('communication', comm)):
+                actors = row.get(role+'_roots') or row.get(role+'_candidates') or []
+                if len(actors) == 1 and ((role=='compute' and kind!='S2')
+                        or (role=='communication' and kind!='S1' and row.get('method')=='paired_ring_roles')):
+                    ballot.extend((('operation', q), actors[0]) for q in history
+                                  if type(q) is int and 0 < q <= row['op_count'])
+    for role, ballot in votes.items():
+        result = _majority(ballot)
+        if result:
+            yield role, result
+
+
+def _rank_pairs(row):
+    mapping = {}
+    for k in RANK_LISTS:
+        local, mapped = row.get(k), row.get('global_'+k)
+        if not local or mapped is None:
+            continue
+        if not isinstance(mapped, list) or len(mapped) != len(local):
+            return {}
+        for a, b in zip(local, mapped):
+            if not (valid_rank(a) and valid_rank(b)) or mapping.setdefault(a,b) != b:
+                return {}
+    for key in ('mismatch_edges', 'stalled_edges'):
+        for e in row.get(key) or ():
+            for side in ('src','dst'):
+                a, b = e.get(side), e.get('global_'+side)
+                if b is None:
+                    continue
+                if not (valid_rank(a) and valid_rank(b)) or mapping.setdefault(a,b) != b:
+                    return {}
+    return mapping if len(set(mapping.values())) == len(mapping) else {}
+
+
+def _role_support(row):
+    # Decide only how to report an existing detector nomination. Never feed a
+    # reported rank back into baseline learning, alert timing or propagation.
+    if (row.get('category') != 'slow' or row.get('roots') or row.get('global_roots')
+            or row.get('compute_candidates') or row.get('service_ballots')
+            or row.get('method') != 'paired_ring_roles'
+            or row.get('max_overlap_ms') != 0 or row.get('local_entry_outliers')):
+        return
+    actors = row.get('communication_candidates') or []
+    if len(actors) != 1 or not valid_rank(actors[0]):
+        return
+    actor = actors[0]
+    if row.get('kind') == 'detected' and row.get('evidence_scope') == 'whole_call':
+        # bounded_wait_deficits already requires equal work and inward
+        # pressure from BOTH neighbors on each contributing channel.
+        counts = row.get('wait_deficit_support') or {}
+        total = (row.get('operation_profile') or {}).get('n_channels')
+        support = counts.get(str(actor))
+        if (len(counts) == 1 and type(total) is int and type(support) is int
+                and 2 <= support <= total and 2 * support > total):
+            return dict(local=actor, support=support, total=total, basis='bilateral_channels')
+    if (row.get('kind') == 'undetermined' and row.get('evidence_scope') == 'release_relative'
+            and row.get('admission_status') == 'bounded'
+            and row.get('service_scope') == 'after_admission'):
+        ops = row.get('service_supporting_ops') or []
+        if (len(ops) >= 2 and ops == row.get('supporting_ops')
+                and all(type(q) is int and q > 0 for q in ops)
+                and ops == sorted(set(ops)) and ops[-1] == row.get('op_count')):
+            return dict(local=actor, support=len(ops), total=len(ops), basis='post_admission_operations')
+
+
+def _report_roots(item):
+    """Emit majority roots after diagnosis. Never use them to explain another operation."""
+    if (item.get('rank_mapping_status') != 'verified' or item.get('provisional')
+            or item.get('category') == 'coverage_gap' or item.get('attribution_status') == 'inferred'):
+        return item
+    try:
+        paired = _role_support(item)
+    except (TypeError, AttributeError, ValueError):
+        return item
+    kind = item.get('kind')
+    if paired:
+        kind = 'S2'
+    elif kind == 'resolved' and item.get('verified_condition') == 'late_entry_timeout':
+        kind = item.get('confirmed_kind')
+    elif (kind == 'undetermined' and item.get('service_basis')=='whole_group_direction'
+            and item.get('method')=='ring_service_and_local_admission' and item.get('service_ballots')):
+        kind='S2'
+    elif (kind == 'undetermined' and item.get('candidate_kind')=='S1'
+            and item.get('entry_scope')=='fresh_admission' and item.get('receiver_ballots')
+            and item.get('peer_coverage')=='complete' and item.get('exchange_status')=='consistent'):
+        # Receivers agree on a late arrival. They all witnessed the same
+        # episode, so do not promote this alone to a repeated anomaly.
+        votes = dict(_decisions(item, 'S1')).get('compute')
+        if not votes:
+            return item
+        member = _rank_pairs(item).get(votes['local'])
+        if member is None:
+            return item
+        return dict(item, attribution_status='observed_late_only',
+                    global_observed_late_ranks=[member],
+                    rank_conclusion=f'全局 rank {member} 本次晚到，等待独立操作佐证。')
+    elif kind == 'detected':
+        kind = item.get('candidate_kind')
+        if not kind and item.get('method') == 'paired_ring_roles':
+            kind = 'S3' if item.get('compute_candidates') else 'S2'
+    elif kind == 'rank_exit' and item.get('evidence_scope')=='process_exit_and_surviving_collective':
+        kind = 'H1'
+    if kind not in ('H1','H2','H3','S1','S2','S3'):
+        return item
+    if kind == 'H2' and item.get('category') == 'exchange':
+        if item.get('exchange_status')!='byte_mismatch' or item.get('unknown_edges'):
+            return item
+        if item.get('inference'):
+            selected = with_inferred_root(item)
+            if selected.get('attribution_status')=='inferred':
+                return dict(selected, root_kind=kind)
+    # A prior verdict is not another vote. Keep it for audit when the
+    # majority of distinct witnesses points to a different participant.
+    fallback = item
+    if (item.get('roots') and len(item['roots']) == 1 and item.get('global_roots')
+            and item.get('kind') != kind):
+        fallback = dict(item, root_kind=kind)
+    try:
+        decisions = {'communication': paired} if paired else dict(_decisions(item, kind))
+        if not decisions:
+            return fallback
+        if item.get('service_ballots'):
+            service = decisions.get('communication', {}).get('local')
+            if service not in (item.get('communication_candidates') or ()) or service in (item.get('compute_candidates') or ()):
+                return fallback
+        mapping = _rank_pairs(item)
+        if not mapping or any(x['local'] not in mapping for x in decisions.values()):
+            return fallback
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return fallback
+    row = dict(item)
+    selected = set()
+    for role in ('compute','communication','participant'):
+        v = decisions.get(role)
+        explicit = item.get(role+'_roots') or []
+        if v is not None:
+            v['member'] = mapping[v['local']]
+            actors = [v['local']]
+            if role!='participant':
+                row[role+'_roots'] = actors
+                row['global_'+role+'_roots'] = [v['member']]
+        else:
+            actors = explicit
+        selected.update(actors)
+    if kind == 'S3' and not (row.get('compute_roots') and row.get('communication_roots')):
+        return fallback
+    if (not selected or not selected.issubset(mapping)
+            or (set(item.get('roots') or []) == selected and
+                (kind != 'S3' or all(item.get(k) == row.get(k)
+                                     for k in ('compute_roots', 'communication_roots'))))):
+        return fallback
+    roots = sorted(selected)
+    members = [mapping[x] for x in roots]
+    before = {k:item[k] for k in ('roots','global_roots','compute_roots','global_compute_roots',
+                                   'communication_roots','global_communication_roots') if k in item}
+    row.update(roots=roots, global_roots=members, root_kind=kind, attribution_status='inferred',
+               priority_ranks=roots, global_priority_ranks=members,
+               inference=dict(method='evidence_majority', roles=decisions, before=before),
+               rank_conclusion='多数证据推定全局 rank '+', '.join(map(str, members))+'。')
+    return row
+
+
+
+def report_roots(item):
+    """Expose supported occurrences without inventing earlier alerts or timestamps."""
+    row = _report_roots(item)
+    kind = row.get('root_kind', row.get('kind'))
+    if (kind not in ('S1', 'S2') or row.get('provisional') or
+            row.get('rank_mapping_status') != 'verified' or
+            len(row.get('roots') or ()) != 1 or len(row.get('global_roots') or ()) != 1):
+        return row
+    op = row.get('op_count')
+    if type(op) is not int:
+        return row
+    rank = row['roots'][0]
+    if row.get('category') == 'exchange':
+        proof = (row.get('matched_receivers') or {}).get(str(rank), {})
+        if kind != 'S1' or proof.get('basis') != 'fresh_admission_and_receiver_contrast':
+            return row
+        ops = proof.get('operations')
+    elif (kind == 'S1' and (row.get('entry_check') == 'verified_local_entry' or
+                             row.get('evidence_scope') == 'local_admission_skew') and
+          row.get('compute_roots') == [rank] and not row.get('communication_candidates')):
+        ops = row.get('supporting_ops')
+    elif (kind == 'S2' and row.get('method') == 'paired_ring_roles'
+          and row.get('communication_roots') == [rank] and not row.get('compute_candidates')
+          and not row.get('compute_roots')):
+        ops = row.get('service_supporting_ops') or row.get('supporting_ops')
+    else:
+        return row
+    # These lists come from the detector's identity-checked vote history.
+    # Never fill gaps or assign a prior operation just because it is nearby.
+    if (not isinstance(ops, (list,tuple)) or len(ops) < 2 or ops[-1] != op
+            or any(type(q) is not int or q <= 0 for q in ops)
+            or any(p >= q for p,q in zip(ops,ops[1:]))):
+        return row
+    return dict(row, attributed_ops=list(ops), attribution_at_op=op)
 
 def unique_pairs(pairs):
     result = {}
@@ -365,11 +690,11 @@ def compact(row):
     if row.get('category') == 'exchange':
         for k in ('exchange_status', 'op', 'plan_coverage', 'peer_coverage', 'stalled_edges',
                   'upstream_op_count', 'upstream_roots', 'global_upstream_roots', 'chain', 'chain_truncated', 'mismatch_edges', 'mismatch_count',
-                  'mismatch_edges_omitted', 'single_rank_cover', 'global_single_rank_cover', 'missing_records', 'first_unobserved',
+                  'mismatch_edges_omitted', 'inference', 'single_rank_cover', 'global_single_rank_cover', 'missing_records', 'first_unobserved',
                   'interrupted_by', 'exit_witness_ranks', 'global_exit_witness_ranks'):
             if k in row:
                 header[k] = row[k]
-    for k in ('reason', 'baseline_warning', 'entry_check', 'evidence_scope', 'method', 'provisional', 'confirmation_basis', 'input_origin', 'input_boundary', 'service_status',
+    for k in ('inference', 'reason', 'baseline_warning', 'entry_check', 'evidence_scope', 'method', 'provisional', 'confirmation_basis', 'input_origin', 'input_boundary', 'service_status',
               'verified_condition', 'confirmed_kind', 'confirmed_at_op', 'corroborates_op', 'confirmed_prior_ops',
               'entry_scope', 'service_scope', 'service_confirmed', 'admission_status',
               'admission_proof', 'detection_scope'):
@@ -402,10 +727,10 @@ def add_output_arguments(parser):
 def format_rows(rows, maps, args):
     groups = {}
     for original in rows:
-        if ((args.summary_only or args.group_summary) and original.get('kind') in INTERMEDIATE
+        row = report_roots(maps.enrich(original))
+        if ((args.summary_only or args.group_summary) and original.get('kind') in INTERMEDIATE and not row.get('root_kind')
                 and not (args.summary_only and original.get('verified_condition'))):
             continue
-        row = maps.enrich(original)
         if args.group_summary:
             profile = row.get('operation_profile')
             exchange_op = row.get('op') if row.get('category') == 'exchange' else None
@@ -413,11 +738,14 @@ def format_rows(rows, maps, args):
                    json.dumps(profile, sort_keys=True), row.get('rank_mapping_status'),
                    bool(row.get('provisional')), exchange_op, row.get('parallel_domain'),
                    row.get('domain_source'), row.get('parallel_operation'), tuple(row.get('domain_candidates', ())),
-                   row.get('attribution_status'), tuple(row.get('priority_ranks') or ()),
+                   row.get('attribution_status'), row.get('root_kind'),
+                   tuple(row.get('global_observed_late_ranks') or ()),
+                   tuple(row.get('priority_ranks') or ()),
                    tuple(row.get('global_priority_ranks') or ()))
             header, counts = groups.setdefault(key, (
                 {k: row[k] for k in HEAD if k in row and k not in
-                 ('global_roots', 'roots', 'op_count', 'rank', 'global_rank', 'candidate_kind')}, Counter()))
+                 ('global_roots', 'roots', 'op_count', 'rank', 'global_rank',
+                  'candidate_kind', 'attributed_ops', 'attribution_at_op')}, Counter()))
             if row.get('provisional'):
                 header['provisional'] = True
             if exchange_op:
