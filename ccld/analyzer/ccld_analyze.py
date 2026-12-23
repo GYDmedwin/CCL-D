@@ -30,7 +30,7 @@ if __package__:
     from .async_input import explain as stream_explain, upper as stream_upper, pending_ceiling
     from .phase_reference import split_review, reconcile, paired_peak
     from .ring_roles import RoleRun, ServiceSignal, _local_residuals
-    from .ring_wait import graph_wait_scores, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries, local_service_split, confirm_local_split, FirstSendHistory, confirm_first_send
+    from .ring_wait import graph_wait_scores, _service_ballots, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries, local_service_split, confirm_local_split, FirstSendHistory, confirm_first_send
     from .tree_hang import tree_hang
     from .hang_evidence import admission_phase, interrupted_after_prefix, exit_witnesses, with_exit_witnesses, ProgressHistory, stalled_interval, witnessed_admission
     from .tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown, service_episode, branch_owner
@@ -44,7 +44,7 @@ else:
     from async_input import explain as stream_explain, upper as stream_upper, pending_ceiling
     from phase_reference import split_review, reconcile, paired_peak
     from ring_roles import RoleRun, ServiceSignal, _local_residuals
-    from ring_wait import graph_wait_scores, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries, local_service_split, confirm_local_split, FirstSendHistory, confirm_first_send
+    from ring_wait import graph_wait_scores, _service_ballots, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries, local_service_split, confirm_local_split, FirstSendHistory, confirm_first_send
     from tree_hang import tree_hang
     from hang_evidence import admission_phase, interrupted_after_prefix, exit_witnesses, with_exit_witnesses, ProgressHistory, stalled_interval, witnessed_admission
     from tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown, service_episode, branch_owner
@@ -464,7 +464,7 @@ def result_common(comm: str, op_count: int | None, category: str) -> dict:
             'timing_note': 'offline input has no analyzer-side fault/arrival timestamps'}
 
 
-def admission_mismatch(comm, op, states, world):
+def admission_mismatch(comm, op, states, world, *, on_stream_loss=False):
     """An API count/type disagreement is observable before a watchdog or first GPU sample."""
     if len(states) != world or not states or any(
             e.get('event') not in ('entered', 'snapshot', 'complete') or
@@ -472,8 +472,15 @@ def admission_mismatch(comm, op, states, world):
             for e in states.values()):
         return None
     first = states.get(0, {})
-    if first.get('op') not in ('AllReduce', 'AllGather', 'ReduceScatter') or any(
-            e.get('op') != first['op'] for e in states.values()):
+    supported = ('AllReduce', 'AllGather', 'ReduceScatter')
+    if on_stream_loss:
+        # The cut may include later exits. Compare only the already witnessed
+        # entries at the same communicator ordinal, never the missing ranks.
+        if any(e.get('op') not in supported or e.get('rank') != r or
+               e.get('op_count') != op or e.get('comm_hash') != comm
+               for r, e in states.items()):
+            return None
+    elif first.get('op') not in supported or any(e.get('op') != first['op'] for e in states.values()):
         return None
     fields = signature_fields(states, ENTRY_FIELDS)
     if all(e is first or all(e.get(k) == first.get(k) for k in fields) for e in states.values()):
@@ -675,7 +682,7 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
     if detections[detection_key] < cfg.repeats:
         item.update(kind='detected', roots=[], reason='waiting for repetition threshold')
         if gap is not None:
-            item.update(candidate_kind='S1', compute_candidates=comp, entry_check=check)
+            item.update(candidate_kind='S1', compute_candidates=list(comp), entry_check=check)
         return item
     if label in ('tree-wait', 'tree-mixed', 'ring-mixed', 'ring-wait'):
         item.update(kind='S2' if label == 'ring-wait' else 'undetermined', roots=[],
@@ -707,7 +714,7 @@ def slow_decision(comm, op, states, label, window, members, cid, base, baseline,
                 item['entry_gap_is_lower_bound'] = True
         elif unverified or len(comp) > 1:
             item.update(kind='undetermined', roots=[], compute_roots=[], candidate_kind='S1',
-                        compute_candidates=cohort, reason='unverified multi-rank admission')
+                        compute_candidates=list(cohort), reason='unverified multi-rank admission')
         else:
             item['compute_candidates'] = sorted(set(cohort) - set(comp))
     if label == 'ring' and kind == 'S2' and not all(states[r].get('wait_probe') for r in members):
@@ -1424,7 +1431,25 @@ class SlowWindows:
             evidence = fresh_cohort(states, rank_hosts, previous, base, self.cfg)
             if evidence and all(operation_profile(event) == key for event in states.values()):
                 if not paired_review and not split_pending:
-                    self.emit_admission(profile, key, op, states, base, evidence,
+                    # Only discharged same-clock peers are independent entry
+                    # witnesses. Do not let inherited queue time vote for S1.
+                    ballots = {}
+                    if key[3] == 'ring' and len(evidence[0]) == 1:
+                        actor = evidence[0][0]
+                        at = states[actor]['start_mono_ns']
+                        peers = [r for r in states if r != actor and rank_hosts.get(actor)
+                                 and rank_hosts.get(r) == rank_hosts[actor]]
+                        if (len(peers) >= 2 and states[actor]['duration_ns'] <= base * 1e6
+                                and previous[actor][1] <= at):
+                            for r in peers:
+                                peer = states[r]
+                                if (type(previous[r][1]) is int and
+                                        previous[r][1] <= peer['start_mono_ns'] < at <= peer['mono_ns']
+                                        and peer['duration_ns'] - states[actor]['duration_ns'] > base * 1e6):
+                                    ballots[str(r)] = actor
+                            if len(ballots) * 2 <= len(peers):
+                                ballots.clear()
+                    self.emit_admission(profile, key, op, states, base, evidence, entry_ballots=ballots,
                                         tree_previous=previous if local_tree else None)
                     return
                 waiting_entry = evidence
@@ -1600,6 +1625,18 @@ class SlowWindows:
                 self.emit(earlier)
             profile.role_run.check_edges(item, states, rank_hosts, previous, bounds_history,
                                          snapshots, clocks, self.cfg, profile.paired_history)
+            if (item['kind'] == 'detected' and item.get('method') == 'paired_ring_roles'
+                    and item.get('evidence_scope') == 'whole_call' and not item.get('compute_candidates')
+                    and len(item.get('communication_candidates', ())) == 1 and not split and not phase_candidate
+                    and item.get('max_overlap_ms') == 0 and base > 0 and
+                    item.get('min_fresh_service_ms', 0) > base * (1 + self.cfg.slow_threshold)
+                    and previous and previous.keys() == states.keys() and
+                    all(type(previous[r][1]) is int and previous[r][1] <= e['start_mono_ns']
+                        and not (e.get('_phase_capacity_lost') or e.get('_terminal_conflict')
+                                 or e.get('_stream_span')) for r,e in states.items())):
+                ballots = _service_ballots(states, self.cfg.ring_wait_gap)
+                if len(ballots) * 2 > len(states[0].get('channels', ())):
+                    item.update(service_ballots=ballots, service_basis='whole_group_direction')
             self._emit_roles(profile, profile.role_run, item, split, phase_candidate, rank_hosts, score, earlier)
             return
         if key and source == 'initial':
@@ -1838,7 +1875,7 @@ class SlowWindows:
         return True
 
     def emit_admission(self, profile, key, op, states, base, evidence, *, drained=False, detail=None, independent=False,
-                       tree_previous=None):
+                       tree_previous=None, entry_ballots=None):
         started = time.perf_counter_ns()
         ranks, gap_ms = evidence
         # Keep one vote sequence per member of a continuous episode.
@@ -1870,6 +1907,8 @@ class SlowWindows:
                     entry_gap_ms=gap_ms, operation_profile=dict(zip(PROFILE_FIELDS, key)))
         if detail:
             item.update(detail)
+        if entry_ballots:
+            item['entry_ballots'] = entry_ballots
         # A late supplier is identifiable from the collective alone. Its
         # local reason is a separate claim, even when admission repeats.
         if self.cfg.single_operation_proof and key[3] == 'ring' and 'input_origin' not in item:
@@ -2022,6 +2061,21 @@ def _locate_progress(hang, states, world, tree_references, threshold_ns):
                                 and not any(ch.get('wait_data_spins') or ch.get('wait_credit_spins')
                                             for ch in states[r]['channels'])
                                 for r in candidates))
+        # Only compare like-for-like channels on a proper subset tie.
+        # Store the observations for the reporting stage, leave the engine's
+        # plateau, start and convergence checks in force.
+        if not unobserved and 1 < len(candidates) < world and same_channels and label == 'ring':
+            ballots = []
+            channels = {r: channel_map(states[r]) for r in candidates}
+            for k in sorted(channel_sets[0]):
+                sample = {r: count_score({'channels': [channels[r][k]]}, k) for r in candidates}
+                if any(v is None for v in sample.values()):
+                    continue
+                local = min_candidates(sample)
+                if len(local) == 1:
+                    ballots.append(dict(group='ring', channel_id=k, roots=local))
+            if ballots:
+                hang['progress_ballots'] = ballots
         if unobserved:
             hang.update(kind='undetermined', roots=[], candidate_kind='H3',
                         candidate_ranks=candidates, evidence_scope='progress_only',

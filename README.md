@@ -1,6 +1,8 @@
 # CCL-D for RCCL 2.27.7 · DTK 26.10
 
-> **跨机专家并行**　[升级与结果解读](tools/ccld-deploy/DEPLOYMENT.md#跨机专家并行)。请在下一次训练前重新编译同分支的 RCCL 采集库，更新节点工具和分析器。使用逐对端采集时，保留 RCCL 默认通道设置即可。H2 结果行会直接给出优先核查的 Rank 和冲突字节数。
+> **[如何读取根因与晚到记录](tools/ccld-deploy/DEPLOYMENT.md#如何读取根因与晚到记录)**　从 `66afa48` 升级时同步更新 `ccld/` 和 `tools/ccld-deploy/` 即可，训练库无需重编。 `global_roots` 给出全局根因，`root_kind` 补充异常类别，`inferred` 标记多数证据推定。Ring 可由多数通道的双侧等待或排除入场影响后的连续证据提前定位 S2。只获一次接收端多数佐证的 MoE 晚到记录到 `global_observed_late_ranks`。`attributed_ops` 列出后续证据能够追认的操作。
+
+> **跨机专家并行**　老版本若缺少通信计划分片采集，需升级并重新编译相应 RCCL 分支。支持分片的库可以沿用 RCCL 默认通道设置。
 
 > [连续慢通信的诊断与升级](tools/ccld-deploy/DEPLOYMENT.md#连续慢通信的诊断与升级)　Ring AllReduce 连续慢诊断会检查输入就绪后是否仍有独立通信等待。
 
