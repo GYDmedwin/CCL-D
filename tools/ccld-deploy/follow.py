@@ -578,6 +578,7 @@ def key(row):
         "candidate_ranks",
         "missing_ranks",
         "operation_counts",
+        "pair_ordinal", "send_local", "recv_local", "chain_id",
         "reason",
         "source",
         "target",
@@ -605,6 +606,14 @@ def replay_frontiers(engine, decoders=()):
             for _, op, _ in state.completed_by_time:
                 first = min(first, op)
             frontiers[c] = first
+            if hasattr(state, 'native_pairs'):
+                # Producer-local high-bit ordinals have independent retention
+                # floors. They must never advance the collective sequence.
+                for pair in state.native_pairs.pending.values():
+                    for rank, endpoint in pair.items():
+                        stream = f'{c}/{rank}/p2p'
+                        op = endpoint[1] & MAX_SEQ
+                        frontiers[stream] = min(frontiers.get(stream, op), op)
     for decoder in decoders:
         for table in (decoder.pending, decoder.fragments):
             for key in table:
@@ -634,6 +643,7 @@ class Journal:
         self.suffix = self.old.get("baseline_rebuilt_after_trim", False)
         self.skipped = self.old.get("resyncs", 0)
         self.at = 0
+        self.chains = None
         self.rebuilding = False
         self.uncommitted = set(self.old.get("pending_ids", []))
         offset = self.old.get("output_bytes", 0)
@@ -662,6 +672,11 @@ class Journal:
         self.durable = offset
 
     def emit(self, row):
+        if self.chains is not None:
+            if row.get("category") == "coverage_gap":
+                self.chains.discard(row.get("comm_hash"))
+            if "_wait" in row:
+                self.chains.observe(row)
         if not self.rebuilding and rolling.exchange_update(row, self.exchange_pending):
             self.ok = False
         if row.get("category") in ("coverage_gap", "rank_liveness"):
@@ -952,7 +967,10 @@ def monitor(base, readers, log, cfg, period, stopped):
     announced = False
     attempts = collections.deque()
     while True:
+        from ccld.analyzer.rolling_pairs import WaitChains
+        log.chains = WaitChains()
         engine = LiveAnalysis(cfg, log.emit)
+        engine.rolling_pairs = True
         engine.analysis_workers = count
         endpoints = [Endpoint("rolling", i) for i in range(len(readers))]
         engine.rolling_decoders = tuple(ep.decoder for ep in endpoints)
@@ -987,7 +1005,7 @@ def monitor(base, readers, log, cfg, period, stopped):
                     floors[c] = max(v, floors.get(c, 0))
             for comm, op in log.old.get("replay_frontiers", {}).items():
                 if floors.get(comm, 0) >= op:
-                    log.retired_input(comm, op, "unfinished analysis crossed common retention boundary")
+                    log.retired_input(comm.split('/')[0], op, "unfinished analysis crossed common retention boundary")
             for i, r in enumerate(readers):
                 r.recovery_floors = floors
                 r.recovery_head = heads[i]
@@ -1088,7 +1106,7 @@ def monitor(base, readers, log, cfg, period, stopped):
                 for r in readers:
                     if r.late:
                         for comm, op in r.late.items():
-                            log.retired_input(comm, op, "late source record below common retention boundary")
+                            log.retired_input(comm.split('/')[0], op, "late source record below common retention boundary")
                     for comm in sorted(r.unfinished.keys() - excluded):
                         excluded.add(comm)
                         if pool:
@@ -1133,6 +1151,9 @@ def monitor(base, readers, log, cfg, period, stopped):
                 for r in readers:
                     r.evaluated = r.pos
                 reads.stats["process_ms"] += (time.monotonic_ns() - fetched) / 1e6
+                if partial or final:
+                    for link in log.chains.decisions():
+                        log.emit(link)
                 if rebuilt:
                     log.rebuilding = False
                     exhausted.clear()

@@ -434,7 +434,12 @@ def report_roots(item):
         ops = proof.get('operations')
     elif (kind == 'S1' and (row.get('entry_check') == 'verified_local_entry' or
                              row.get('evidence_scope') == 'local_admission_skew') and
-          row.get('compute_roots') == [rank] and not row.get('communication_candidates')):
+          row.get('compute_roots') == [rank] and (
+              not row.get('communication_candidates') or
+              (row.get('entry_check') == 'verified_local_entry' and
+               row.get('method') == 'ring_late_entry_set' and
+               sorted(row['communication_candidates']) == [0, 1] and
+               len(row.get('rate_scores') or {}) == 2))):
         ops = row.get('supporting_ops')
     elif (kind == 'S2' and row.get('method') == 'paired_ring_roles'
           and row.get('communication_roots') == [rank] and not row.get('compute_candidates')

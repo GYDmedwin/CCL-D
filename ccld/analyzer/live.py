@@ -129,6 +129,25 @@ class Communicator:
         self.gap = False
 
     def emit(self, item):
+        if '_wait' in item:
+            _, mapping = self.rank_maps.resolve(self.comm)
+            owners = getattr(self, 'rolling_owners', {})
+            members = ((item['send_local'], item['recv_local']) if 'pair_ordinal' in item
+                       else (0, 1))
+            wait = item['_wait']
+            if (not mapping or owners.get(members[0]) is None or
+                    (not wait.get('aligned') and owners[members[0]] != owners.get(members[1]))):
+                item.pop('_wait')
+            else:
+                wait.update(node=owners[members[0]], members=[mapping[r] for r in members])
+                if not wait.get('aligned') and self.clocks:
+                    offsets = self.clocks.offset(wait['host'], wait['start'], wait['release'])
+                    if offsets:
+                        lo, hi = offsets
+                        wait.update(aligned=True, start=wait['start']+hi, end=wait['end']+lo,
+                                    end_hi=wait['end']+hi, release=wait['release']+hi)
+                if wait.get('aligned'):
+                    wait.update(host='reference', node=-1)
         self.output(self.rank_maps.enrich(item))
 
     def mark_gap(self, op, reason, **fields):
@@ -420,6 +439,13 @@ class Communicator:
                 key = key[0], 'pending_progress', key[2]
             if key != self.last_hang:
                 self.last_hang = key
+                if (getattr(self.window, 'capture_admission', False) and self.world == len(states) == 2
+                        and item['kind'] == 'H1' and item.get('verified_condition') == 'late_entry_timeout'
+                        and self.rank_hosts.get(0) and self.rank_hosts.get(0) == self.rank_hosts.get(1)
+                        and all(type(e.get('start_mono_ns')) is int for e in states.values())):
+                    starts = [e['start_mono_ns'] for e in states.values()]
+                    item['_wait'] = dict(host=self.rank_hosts[0], start=min(starts), end=max(starts),
+                                         release=min(e['mono_ns'] for e in states.values()))
                 if item['kind'] in ('H1', 'H2', 'H3'):
                     self.reported_stall = item['op_count']
                     if item['kind'] == 'H3':
@@ -623,6 +649,7 @@ class LiveAnalysis:
         self.pipeline = (PipelineLive(pipeline_layout, emit, pipeline_warmup_pairs)
                          if pipeline_layout is not None else None)
         self.cfg, self.emit = cfg, self.pipeline.annotate if self.pipeline is not None else emit
+        self.rolling_pairs = False
         self.comms = {}
         self.exchanges = ExchangeBook(emit, on_complete=self._exchange_complete, cfg=cfg)
         self.cross_domain = CrossDomainWaits()
@@ -651,6 +678,17 @@ class LiveAnalysis:
         if self.pipeline is not None:
             self.pipeline.add(event)
         if event.get('native_p2p'):
+            if self.rolling_pairs:
+                from .rolling_pairs import NativePairs
+                state = self.comms.get(event['comm_hash'])
+                if state is None:
+                    self.gaps += 1
+                    self.emit(dict(category='coverage_gap', kind='undetermined', roots=[],
+                                   comm_hash=event['comm_hash'], reason='native endpoint without registration'))
+                else:
+                    if not hasattr(state, 'native_pairs'):
+                        state.native_pairs = NativePairs()
+                    state.native_pairs.add(state, event)
             if kind == 'complete':
                 self.completed[event['op']] += 1
             return
@@ -668,6 +706,7 @@ class LiveAnalysis:
         comm = event['comm_hash']
         if comm not in self.comms:
             self.comms[comm] = Communicator(comm, event['world_size'], self.cfg, self.emit, self.clocks)
+            self.comms[comm].window.capture_admission = self.rolling_pairs
         self.comms[comm].add(event)
 
     def add_decoded(self, event):
@@ -722,6 +761,8 @@ class LiveAnalysis:
             self.pipeline.observe_tp(self.comms)
             self.pipeline.evaluate(now, poll=False)
         for comm, state in list(self.comms.items()):
+            if self.rolling_pairs and hasattr(state, 'native_pairs'):
+                state.native_pairs.evaluate(state, allow_partial_hang)
             state.evaluate(allow_partial_hang, observer_ns)
             if state.admission_reported is not None:
                 self.history.invalidate(comm, state.admission_reported)
