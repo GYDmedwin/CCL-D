@@ -126,6 +126,62 @@ def interrupted_after_prefix(first, get_states, losses, hosts, world, excluded):
         op += 1
 
 
+def terminal_admission(op, previous, states, losses, hosts, world, excluded):
+    """Locate the first broken collective when shutdown outruns polling.
+
+    A process exit stamp can trail the final sample of *every* peer. The
+    collective requires every member, so agreement at a contiguous boundary
+    is evidence independent of sampling. Do not infer an actual device wait
+    from an enqueue or compare timestamps from different hosts.
+    """
+    members = set(range(world))
+    if (op < 2 or world < 3 or not states or not previous or
+            set(previous) != members or set(losses) != members or
+            len(states) != world-1 or not states.keys() < members):
+        return
+    absent, = members - states.keys()
+    loss = losses[absent]
+    host = hosts.get(absent)
+    if (not host or loss.get('host') != host or not loss.get('process_exited')
+            or loss.get('partial_record') or loss.get('op_count') != op-1
+            or previous[absent]['mono_ns'] > loss['mono_ns']):
+        return
+    if any(e['event'] != 'complete' or e['op_count'] != op-1 or
+           e.get('_terminal_conflict') or e.get('native_p2p') for e in previous.values()):
+        return
+    signatures = set()
+    witnesses = []
+    for peer, e in states.items():
+        name = str(e.get('op', '')).lower().replace('_', '')
+        if (name not in ('allreduce','allgather','reducescatter','broadcast','reduce')
+                or e['event'] not in ('entered','snapshot') or e['op_count'] != op
+                or e.get('native_p2p') or e.get('_terminal_conflict') or excluded(e)
+                or not e.get('count') or not e.get('datatype')):
+            return
+        signatures.add((name,e['count'],e['datatype'],e.get('reduction_op'),e.get('root')))
+        other = losses[peer]
+        if other.get('partial_record') or other['op_count'] < op:
+            return
+        if hosts.get(peer) != host:
+            continue
+        if (other.get('host') != host or not other.get('process_exited') or
+                other['mono_ns'] <= loss['mono_ns']):
+            return
+        # An active sample or further submission distinguishes a peer
+        # engaged in this operation from a lone, truncated final record.
+        if e['event'] == 'snapshot' or other['op_count'] > op:
+            witnesses.append(peer)
+    if len(signatures) != 1 or len(witnesses) < 2:
+        return
+    return dict(kind='rank_exit', root_kind='H1', category='rank_liveness',
+                roots=[absent], attribution_status='inferred', provisional=False,
+                evidence_scope='terminal_collective_admission',
+                confirmation_basis='verified_exit_and_unique_admission_gap',
+                completed_prefix_op=op-1, admitted_ranks=sorted(states),
+                exit_witness_ranks=sorted(witnesses),
+                reason='verified exit at the last complete boundary; all other members entered the next collective')
+
+
 def with_exit_witnesses(item, witnesses):
     # A process that witnessed an already verified exit was still alive
     # afterwards. Its own later teardown cannot be the earlier exit.

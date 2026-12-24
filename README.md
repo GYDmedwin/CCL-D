@@ -1,8 +1,10 @@
 # CCL-D control plane for NCCL and RCCL
 
+> **Watch 异常收尾**　查看 `watch-status.json` 的 `drain_complete` 核实是否读完封存末批，再读 `coverage_issues`。H1 退出允许保留局部推定和全局覆盖警告。已有匹配采集库的用户只需更新分析端和启动工具。参见 [RCCL 客户部署手册](https://github.com/GYDmedwin/CCL-D/blob/rccl/tools/ccld-deploy/DEPLOYMENT.md)。
+
 > **滚动 Watch 跨域追踪**　滚动 Watch 会分开保留入场晚到和通信服务阻塞的证据。使用原生 PP 收发记录时，按收发方向和对端序号核对。多域出现等待时，先看 `wait_chain` 的上游候选，再查各通信域的局部告警。
 
-> **[如何读取根因与晚到记录](ccld/ALLTOALL.md#先看诊断结果)**　请同步更新控制面、分析器和对应分支的部署工具。 `global_roots` 给出全局根因，`root_kind` 补充异常类别，`inferred` 标记多数证据推定。Ring 可由多数通道的双侧等待或排除入场影响后的连续证据提前定位 S2。只获一次接收端多数佐证的 MoE 晚到记录到 `global_observed_late_ranks`。`attributed_ops` 列出后续证据能够追认的操作。
+> **[如何读取根因与晚到记录](ccld/ALLTOALL.md#先看诊断结果)**　请同步更新控制面、分析器和对应分支的部署工具。 `global_roots` 给出全局根因，`root_kind` 补充异常类别，`inferred` 标记多数证据推定。Ring 可由多数通道的双侧等待或排除入场影响后的连续证据提前定位 S2。MoE 的单次晚到若有清晰的前序边界、独立偏差和多数接收端佐证，可以先给推定。`attributed_ops` 列出后续证据能够追认的操作。
 
 > **跨机专家并行**　老版本若缺少通信计划分片采集，需升级并重新编译相应 RCCL 分支。支持分片的库可以沿用 RCCL 默认通道设置。
 

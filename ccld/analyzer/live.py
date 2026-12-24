@@ -20,7 +20,7 @@ from .clock_bounds import LiveClockBounds
 from .alltoall import ExchangeBook
 from .exchange_batch import dispatch as exchange_dispatch
 from .tree_hang import tie_direction, common_prefix
-from .hang_evidence import interrupted_after_prefix, exit_witnesses, with_exit_witnesses, ProgressHistory
+from .hang_evidence import interrupted_after_prefix, terminal_admission, exit_witnesses, with_exit_witnesses, ProgressHistory
 from .results import RankMaps
 from .cross_domain import CrossDomainWaits, missing_at
 from .wait_history import WaitHistory, TRANSPARENT
@@ -500,6 +500,15 @@ class Communicator:
                               if k not in ('comm_hash', 'op_count', 'reason')}
                     self.mark_gap(op, item['reason'], rank_streams=losses, **fields)
                     return
+
+                if (shut_down and not diagnosed and self.unobserved_collective is None
+                        and self.admission_reported != op):
+                    proof = terminal_admission(
+                        op, self.prior_complete, states, self.rank_losses, self.rank_hosts,
+                        self.world, lambda e: fence_record(e) or barrier(e))
+                    if proof:
+                        self.mark_gap(op, rank_streams=losses, **proof)
+                        return
 
         stamped = any(e.get('host') and e.get('process_exited') for e in self.rank_losses.values())
         if not shut_down and stamped:

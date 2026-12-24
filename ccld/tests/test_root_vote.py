@@ -112,6 +112,13 @@ class Votes(unittest.TestCase):
             self.assertEqual(report_roots(t)['roots'],[])
         self.assertFalse(report_roots(dict(r,peer_coverage='partial'))['roots'])
 
+    def test_distinct_entry_proofs_can_corroborate_the_same_participant(self):
+        r=self.row('S1',category='exchange',entry_scope='late_admission',roots=[3],
+                   compute_roots=[3],prior_receiver_vote={'rank':3,'op_count':6})
+        self.assertEqual(report_roots(r)['attributed_ops'],[6,9])
+        for prior in ({'rank':4,'op_count':6},{'rank':3,'op_count':9}):
+            self.assertNotIn('attributed_ops',report_roots(dict(r,prior_receiver_vote=prior)))
+
     def test_s2_service_with_disputed_compute(self):
         r=self.row('undetermined',method='ring_service_and_local_admission',
                    service_basis='whole_group_direction',admission_status='unresolved',

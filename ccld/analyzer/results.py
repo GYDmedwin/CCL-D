@@ -337,14 +337,28 @@ def _report_roots(item):
     elif (kind == 'undetermined' and item.get('candidate_kind')=='S1'
             and item.get('entry_scope')=='fresh_admission' and item.get('receiver_ballots')
             and item.get('peer_coverage')=='complete' and item.get('exchange_status')=='consistent'):
-        # Receivers agree on a late arrival. They all witnessed the same
-        # episode, so do not promote this alone to a repeated anomaly.
+        # A majority identifies the late participant. Only a separate,
+        # unqueued local admission gap permits single-episode inference.
         votes = dict(_decisions(item, 'S1')).get('compute')
         if not votes:
             return item
         member = _rank_pairs(item).get(votes['local'])
         if member is None:
             return item
+        src = votes['local']
+        proof = item['receiver_ballots'].get(str(src), {})
+        if (proof.get('isolated_after_drain') is True
+                and item.get('candidate_ranks') == [src] and not item.get('roots')
+                and not item.get('admission_bounds') and not item.get('stalled_edges')):
+            return dict(item, kind='S1', root_kind='S1', roots=[src], global_roots=[member],
+                        compute_roots=[src], global_compute_roots=[member],
+                        attribution_status='inferred', global_observed_late_ranks=[member],
+                        inference=dict(method='isolated_admission_and_receiver_majority',
+                                       roles=dict(compute=dict(votes, member=member,
+                                                              total=proof['positive_peers'])),
+                                       before=dict(kind='undetermined', roots=[], global_roots=[])),
+                        reason='isolated late admission after drain with receiver majority',
+                        rank_conclusion=f'上轮已结束，多数接收方的等待与本次入场偏差一致，推定全局 rank {member} 晚到。')
         return dict(item, attribution_status='observed_late_only',
                     global_observed_late_ranks=[member],
                     rank_conclusion=f'全局 rank {member} 本次晚到，等待独立操作佐证。')
@@ -429,9 +443,17 @@ def report_roots(item):
     rank = row['roots'][0]
     if row.get('category') == 'exchange':
         proof = (row.get('matched_receivers') or {}).get(str(rank), {})
-        if kind != 'S1' or proof.get('basis') != 'fresh_admission_and_receiver_contrast':
+        prior = row.get('prior_receiver_vote') or {}
+        if kind != 'S1':
             return row
-        ops = proof.get('operations')
+        if proof.get('basis') == 'fresh_admission_and_receiver_contrast':
+            ops = proof.get('operations')
+        elif (prior.get('rank') == rank and row.get('compute_roots') == [rank]
+              and row.get('entry_scope') == 'late_admission'
+              and row.get('attribution_status') != 'inferred'):
+            ops = [prior.get('op_count'), op]
+        else:
+            return row
     elif (kind == 'S1' and (row.get('entry_check') == 'verified_local_entry' or
                              row.get('evidence_scope') == 'local_admission_skew') and
           row.get('compute_roots') == [rank] and (
