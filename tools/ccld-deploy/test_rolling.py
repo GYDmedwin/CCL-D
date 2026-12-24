@@ -140,6 +140,19 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "queue exhausted"):
                 r.drain(None, lambda emit: emit(event(1, 0)))
 
+    def test_manifest_failure_cannot_leak_a_terminal_seal(self):
+        store = self.window(count=10)
+        pair(store, 1)
+        store.ingest(event(8, 1))
+        def fail(report):
+            self.assertEqual(report["received"], 4)
+            raise OSError("publication interrupted")
+        with self.assertRaisesRegex(OSError, "publication interrupted"):
+            store.finish(publish=fail)
+        sealed, head = store.db.execute("select sealed,head from pulse").fetchone()
+        self.assertEqual(sealed, 0)
+        self.assertGreater(head, 0)
+
     def test_pressure(self):
         w = self.window(count=20000, cap=8)
         rng = random.Random(2026)

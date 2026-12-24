@@ -115,6 +115,9 @@ struct Slot {
   std::vector<u64> masks;
   std::vector<RankInfo> ranks;
   std::vector<Period> periods;
+  // Allocated only for a transient snapshot with a completed receive.
+  // Do not retain whole snapshots or extend the wire/Period layout.
+  std::vector<u64> received;
   using Block=std::array<char,record>;
   std::vector<Block> tx, end;
   std::vector<unsigned> fifo;
@@ -173,6 +176,16 @@ struct Slot {
       a.end=std::max(a.end,t);
     } else {
       if(kind==7) a.queued=std::max(a.queued,t);
+      if(kind==5) {
+        const unsigned stride=(n+63)/64;
+        for(u64 rx=mask & 0xaaaaaaaaaaaaaaaaULL;rx;rx&=rx-1) {
+          const unsigned j=__builtin_ctzll(rx)/2;
+          const char* entry=p+payload+j*channel;
+          if(((word(entry)>>8)&255)!=2 || !wide(entry+16)) continue;
+          if(received.empty()) received.resize(n*stride);
+          received[r*stride+(base+j)/64] |= u64(1)<<((base+j)%64);
+        }
+      }
       if(active) a.active=std::max(a.active,t);
       for(;active;active&=active-1) {
         unsigned i=__builtin_ctzll(active);
@@ -197,6 +210,10 @@ extern "C" void* ccld_slot_new(u64 c,u64 s,unsigned n,unsigned mode) {
   try {return new Slot(c,s,n,mode);} catch(...) {return nullptr;}
 }
 extern "C" void ccld_slot_delete(void* h) {delete static_cast<Slot*>(h);}
+extern "C" const void* ccld_slot_rx_v1(void* h) {
+  const auto& rx=static_cast<Slot*>(h)->received;
+  return rx.empty() ? nullptr : rx.data();
+}
 extern "C" void ccld_slot_read(void* h, u64* meta, const void** ptr) {
   Slot& x=*static_cast<Slot*>(h);
   meta[0]=x.cells;meta[1]=x.span;meta[2]=x.ranks.size();meta[3]=x.periods.size();

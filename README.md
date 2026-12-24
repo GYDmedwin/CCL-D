@@ -2,7 +2,7 @@
 
 > **[滚动 Watch 跨域追踪](tools/ccld-deploy/DEPLOYMENT.md#用滚动-watch-排查跨域等待)**　滚动 Watch 会分开保留入场晚到和通信服务阻塞的证据。使用原生 PP 收发记录时，按收发方向和对端序号核对。多域出现等待时，先看 `wait_chain` 的上游候选，再查各通信域的局部告警。
 
-> **[如何读取根因与晚到记录](tools/ccld-deploy/DEPLOYMENT.md#如何读取根因与晚到记录)**　从 `4cc24c4` 升级时同步更新 `ccld/` 和 `tools/ccld-deploy/` 即可，训练库无需重编。 `global_roots` 给出全局根因，`root_kind` 补充异常类别，`inferred` 标记多数证据推定。Ring 可由多数通道的双侧等待或排除入场影响后的连续证据提前定位 S2。只获一次接收端多数佐证的 MoE 晚到记录到 `global_observed_late_ranks`。`attributed_ops` 列出后续证据能够追认的操作。
+> **[如何读取根因与晚到记录](tools/ccld-deploy/DEPLOYMENT.md#如何读取根因与晚到记录)**　从 `53271f6` 升级时同步更新 `ccld/` 和 `tools/ccld-deploy/` 即可，训练库无需重编。 `global_roots` 给出全局根因，`root_kind` 补充异常类别，`inferred` 标记多数证据推定。Ring 可由多数通道的双侧等待或排除入场影响后的连续证据提前定位 S2。MoE 中前序已结束、入场偏差独立且获多数接收端支持时，单次晚到也可推定。Watch 异常退出后先查 `drain_complete` 和 `coverage_issues`。`attributed_ops` 列出后续证据能够追认的操作。
 
 > **跨机专家并行**　老版本若缺少通信计划分片采集，需升级并重新编译相应 RCCL 分支。支持分片的库可以沿用 RCCL 默认通道设置。
 

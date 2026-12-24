@@ -635,7 +635,11 @@ class Journal:
         require(
             self.old.get("config", config) == config, "Use the original analyzer settings to resume"
         )
-        self.ok = self.old.get("coverage_ok", True)
+        self.ok = self.old.get("prefix_coverage_ok", self.old.get("coverage_ok", True))
+        # Sticky, bounded reason codes survive process restart. These are
+        # independent of reader progress and of the number of faulty ranks.
+        self.issues = set(self.old.get("coverage_issues", ())) - {"watch_not_drained"}
+        self.drops = dict(self.old.get("source_drops_by_node", {}))
         self.exchange_pending = {tuple(k) for k in self.old.get("exchange_pending", [])}
         self.gapped = set(self.old.get("gapped_domains", ()))
         self.rows = self.old.get("rows", 0)
@@ -662,14 +666,20 @@ class Journal:
             row = json.loads(line)
             self.uncommitted.add(key(row))
             self.rows += 1
-            if rolling.exchange_update(row, self.exchange_pending):
-                self.ok = False
-            if row.get("category") in ("coverage_gap", "rank_liveness"):
-                self.ok = False
-                if row.get("comm_hash"):
-                    self.gapped.add(row["comm_hash"])
+            self.coverage(row)
         stream.seek(0, 2)
         self.durable = offset
+
+    def coverage(self, row):
+        if rolling.exchange_update(row, self.exchange_pending):
+            self.ok = False
+            self.issues.add("exchange_incomplete")
+        category = row.get("category")
+        if category in ("coverage_gap", "rank_liveness"):
+            self.ok = False
+            self.issues.add(category)
+            if row.get("comm_hash"):
+                self.gapped.add(row["comm_hash"])
 
     def emit(self, row):
         if self.chains is not None:
@@ -677,12 +687,8 @@ class Journal:
                 self.chains.discard(row.get("comm_hash"))
             if "_wait" in row:
                 self.chains.observe(row)
-        if not self.rebuilding and rolling.exchange_update(row, self.exchange_pending):
-            self.ok = False
-        if row.get("category") in ("coverage_gap", "rank_liveness"):
-            self.ok = False
-            if row.get("comm_hash"):
-                self.gapped.add(row["comm_hash"])
+        if not self.rebuilding or row.get("category") == "coverage_gap":
+            self.coverage(row)
         if self.rebuilding and row.get("category") != "coverage_gap":
             return
         from ccld.analyzer.results import report_roots
@@ -729,7 +735,10 @@ class Journal:
             self.durable = current
         item = dict(
             state=state,
-            coverage_ok=self.ok,
+            # A stop is a checkpoint of a prefix, never a certificate of
+            # complete input. Preserve the prefix result across a resume.
+            prefix_coverage_ok=self.ok,
+            coverage_ok=self.ok and state not in ("stopped", "draining"),
             exchange_pending=sorted(self.exchange_pending),
             rows=self.rows,
             output_bytes=current,
@@ -784,6 +793,19 @@ class Journal:
         if error:
             item["error"] = error
             item["epoch"] = self.old.get("epoch", item["epoch"])
+        reasons = self.issues.copy()
+        if not self.ok and not reasons:
+            reasons.add("prior_incomplete_prefix")
+        if state in ("draining", "stopped"):
+            reasons.add("watch_not_drained")
+        item["coverage_issues"] = sorted(reasons)
+        item["source_drops_by_node"] = self.drops
+        item["node_seals"] = [getattr(r, "sealed", 0) for r in readers]
+        item["drain_complete"] = bool(
+            state == "finished" and not error and item["cursor"] == heads
+            and len(heads) == len(readers) and all(item["node_seals"]))
+        if state == "stopped":
+            item["last_caught_up"] = False
         rolling.checkpoint(self.path, item)
         self.old = item
         self.at = now
@@ -965,6 +987,7 @@ def monitor(base, readers, log, cfg, period, stopped):
     total = 0
     heads = []
     announced = False
+    stop_deadline = None
     attempts = collections.deque()
     while True:
         from ccld.analyzer.rolling_pairs import WaitChains
@@ -1043,7 +1066,17 @@ def monitor(base, readers, log, cfg, period, stopped):
 
             while True:
                 before = time.monotonic()
-                if stopped():
+                if stop_deadline is None and stopped():
+                    # A standalone pause preserves the exact checkpoint,
+                    # including decoder half-pairs. A supervised termination
+                    # needs fresh transactional cuts until all writers seal.
+                    flush_pending()
+                    if not getattr(log, "drain_budget", 0):
+                        log.save("stopped", readers, heads, engine, total, True)
+                        return 130
+                    stop_deadline = before + log.drain_budget
+                    log.save("draining", readers, heads, engine, total, True)
+                elif stop_deadline is not None and before >= stop_deadline:
                     flush_pending()
                     log.save("stopped", readers, heads, engine, total, True)
                     return 130
@@ -1087,6 +1120,10 @@ def monitor(base, readers, log, cfg, period, stopped):
                     if not waits.live or not read_busy(e):
                         raise
                     flush_pending()
+                    if stop_deadline is not None:
+                        # The data boundary did not advance. Avoid spinning on
+                        # the stopped() shortcut inside ReadWait.pause.
+                        time.sleep(min(0.1, max(0, stop_deadline - time.monotonic())))
                     if waits.pause(e, before):
                         log.save("waiting_for_lock", readers, heads, engine, total, True)
                     continue
@@ -1126,6 +1163,8 @@ def monitor(base, readers, log, cfg, period, stopped):
                     if (sealed and end == head) or (log.rebuilding and end == prior[i]):
                         exhausted.add(i)
                     if drops:
+                        log.issues.add("source_drops")
+                        log.drops[str(i)] = drops
                         log.ok = False
                 caught = all(r.pos == h for r, h in zip(readers, heads))
                 final = caught and all(b[4] for b in batches)
@@ -1166,18 +1205,26 @@ def monitor(base, readers, log, cfg, period, stopped):
                     # coverage failure, not a failed transaction on every node.
                     for state in engine.comms.values():
                         state.mark_gap(state.next_op, "unclosed or partially registered communicator")
-                    if engine.gaps or engine.comms or log.exchange_pending:
+                    if engine.gaps or engine.comms:
+                        log.issues.add("coverage_gap")
+                        log.ok = False
+                    if log.exchange_pending:
+                        log.issues.add("exchange_incomplete")
                         log.ok = False
                     log.save("finished", readers, heads, engine, total, True)
                     print("CCLD_WATCH_FINISHED", log.rows, "coverage_ok", log.ok, flush=True)
                     return 0 if log.ok else 2
                 saving = time.monotonic_ns()
                 log.save(
-                    "rebuilding" if log.rebuilding else "watching", readers, heads, engine, total
+                    ("draining" if stop_deadline is not None else
+                     "rebuilding" if log.rebuilding else "watching"), readers, heads, engine, total
                 )
                 reads.stats["checkpoint_ms"] += (time.monotonic_ns() - saving) / 1e6
                 if caught or not moved:
-                    time.sleep(max(0, period - (time.monotonic() - before)))
+                    delay = max(0, period - (time.monotonic() - before))
+                    if stop_deadline is not None:
+                        delay = min(delay, 0.1, max(0, stop_deadline - time.monotonic()))
+                    time.sleep(delay)
         except StartupStopped:
             return 130
         except Overrun as exc:
@@ -1287,6 +1334,10 @@ def main():
         require(readers, "No rolling sources")
         out = stack.enter_context((base / "watch.jsonl").open("a+b"))
         log = Journal(base, out, dataclasses.asdict(cfg))
+        if args.replay_to is None and launcher.get("watch"):
+            # Bound service shutdown, never use this budget as a fault clock.
+            # The collector may drain sockets for 10s and wait 7s for our ACK.
+            log.drain_budget = 20.0
         if args.replay_to is not None:
             log.archive = archive
         return monitor(

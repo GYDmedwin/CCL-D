@@ -169,6 +169,44 @@ class ExchangeBatchTests(unittest.TestCase):
         self.compare(a[:-2]+[first,queued,last]+a[-2:])
         self.compare(a[:-1]+[queued,first,last])
 
+    def test_exit_before_receivers_can_publish_final_plans(self):
+        from ccld.tests.test_exchange_boundaries import exchange, init
+        from ccld.tools.decode_ccld_binary import decode_record
+        for batch in (False, True):
+            seen = []
+            live = LiveAnalysis(Config(), seen.append)
+            ep = SimpleNamespace(decoder=WaitDecoder(defer_channels=True))
+            first = list(exchange('AllToAllv',1,10))
+            comm = decode_record(wire(first[0]))['comm_hash']
+            for e in init():
+                live.exchanges.add(dict(e,comm_hash=comm))
+            frames = [wire(e) for e in first]
+            for e in exchange('AllToAllv',2,20,skip=True):
+                if e['phase']!='declared':
+                    continue
+                frames.append(wire(e))
+                if e['rank'] not in (0, 3):
+                    continue
+                arcs = [[2*j+1, 1, 2, 0, 25, 0] if j==2 else [2*j+1, 2, 2, b, 0, 0]
+                        for j,(_,b) in enumerate(e['pairs']) if j!=e['rank']]
+                snap = dict(e,phase='peer_snapshot',mono_ns=35*10**6,
+                            peer_progress=arcs,mask=sum(1<<a[0] for a in arcs))
+                snap.pop('previous_exchange',None)
+                frames.append(change(wire(snap),88,5,'I'))
+            for i in range(0,len(frames),4):
+                buf = b''.join(frames[i:i+4])
+                if batch:
+                    live.receive(ep,buf)
+                else:
+                    live._ordinary(ep.decoder,buf)
+            book = live.exchanges
+            book.add(dict(event='rank_stream_lost', comm_hash=comm, mono_ns=70*10**6,
+                          rank=2, world_size=6, op_count=1, host='a', process_exited=True))
+            book.poll()
+            book.close()
+            self.assertEqual([(x['global_roots'],x['global_exit_witness_ranks']) for x in seen
+                              if x.get('kind')=='H1'], [([14],[12,15])])
+
     def test_poll_after_hang_keeps_native_owner_until_close(self):
         if not native() or not native().vector_ingest:
             self.skipTest("vector extension unavailable")

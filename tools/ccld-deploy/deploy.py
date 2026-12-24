@@ -139,6 +139,10 @@ def main():
                 "updated_ns:",
                 w["updated_ns"],
             )
+            if "drain_complete" in w:
+                print("terminal batches evaluated:", w["drain_complete"],
+                      "node seals:", w["node_seals"], "coverage issues:", w["coverage_issues"],
+                      "source drops by node:", w["source_drops_by_node"])
             read = w.get("read_cursor", w["cursor"])
             print("unread batches at last check:", [h - c for h, c in zip(w["committed"], read)])
             print("read:", read, "evaluated:", w.get("evaluated_cursor", w["cursor"]),

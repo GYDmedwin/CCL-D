@@ -27,6 +27,42 @@ class AdmissionEpisodes(unittest.TestCase):
         w.flush()
         return [r for r in rows if r.get("evidence_scope") == "collective_admission"]
 
+    def test_verified_admission_cut_after_joint_termination(self):
+        # Empty waiting time is possible: launcher cancellation can outrun
+        # the first device poll. Every member's final record is required.
+        for phase in ("entered", "snapshot"):
+            for change in ("intact","two_absent","partial","equal_exit","no_prefix",
+                           "peer_missing","one_clock_peer","joint_stop","bad_count","no_exit"):
+                rows = inits()
+                for r in range(4):
+                    if change=="one_clock_peer" and r>=2:
+                        rows[r]["host"] = "b"
+                    if change!="no_prefix":
+                        rows.append(event(r,"complete",1,5,6))
+                    if r!=1 and not (change=="two_absent" and r==2):
+                        rows.append(event(r,phase,2,10,None if phase=="entered" else 21,
+                                          count=9 if r==3 and change=="bad_count" else 256))
+                    if change=="peer_missing" and r==2:
+                        continue
+                    end=1 if r==1 else 2 if change=="joint_stop" else 3
+                    time=23 if r==1 or change=="equal_exit" else 26
+                    rows.append(dict(event(r,"rank_stream_lost",end,time,host=rows[r]["host"]),
+                                     process_exited=not (change=="no_exit" and r==1),
+                                     partial_record=change=="partial" and r==1))
+                online=[]
+                engine=LiveAnalysis(self.cfg, online.append)
+                for row in rows:
+                    engine.add(row)
+                engine.evaluate()
+                for output in (online,analyze(rows,self.cfg)):
+                    exits = [x for x in output if x.get("evidence_scope")=="terminal_collective_admission"]
+                    positive = change=="intact" or (phase=="snapshot" and change=="joint_stop")
+                    with self.subTest(phase=phase,change=change):
+                        self.assertEqual([(x["op_count"],x["root_kind"],x["roots"]) for x in exits],
+                                         [(2,"H1",[1])] if positive else [])
+                        if positive and output is online:
+                            self.assertEqual(exits[0]["global_roots"], [9])
+
     def test_rotation_does_not_depend_on_sampling_boundaries(self):
         for period in range(27, 81):
             with self.subTest(period=period):

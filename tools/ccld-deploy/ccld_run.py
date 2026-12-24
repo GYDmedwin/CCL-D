@@ -638,7 +638,7 @@ def main():
                     center.wait(timeout=max(1, min(60, a.wait_s * 0.65)))
                 except sp.TimeoutExpired:
                     say("Watch drain timed out. Check watch-status.json or resume follow.py.")
-                    stop(center, 3)
+                    stop(center, 25)
                 state = run / "watch-status.json"
                 report["watch"] = load(state) if state.exists() else {}
                 clean = (
@@ -676,7 +676,15 @@ def main():
             forget_clock_key(run)
             clock.close()
         stop(train, 10)
-        stop(center, 15)
+        if recent and a.watch:
+            # Keep the reader running while writers publish their terminal
+            # batches. Window.finish waits for its ACK before trimming.
+            # On interruption each launcher owns just its local collector.
+            stop(agent, max(20, min(60, a.wait_s * 0.5)),
+                 local.with_suffix(".stack") if agent is not None else None)
+            stop(center, 25)
+        else:
+            stop(center, 15)
         if arch and arch.is_alive():
             arch.done.set()
             arch.join(2)

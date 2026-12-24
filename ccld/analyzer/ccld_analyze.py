@@ -32,7 +32,7 @@ if __package__:
     from .ring_roles import RoleRun, ServiceSignal, _local_residuals
     from .ring_wait import graph_wait_scores, _service_ballots, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries, local_service_split, confirm_local_split, FirstSendHistory, confirm_first_send
     from .tree_hang import tree_hang
-    from .hang_evidence import admission_phase, interrupted_after_prefix, exit_witnesses, with_exit_witnesses, ProgressHistory, stalled_interval, witnessed_admission
+    from .hang_evidence import admission_phase, interrupted_after_prefix, terminal_admission, exit_witnesses, with_exit_witnesses, ProgressHistory, stalled_interval, witnessed_admission
     from .tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown, service_episode, branch_owner
 else:
     from results import RankMaps, add_output_arguments, format_rows
@@ -46,7 +46,7 @@ else:
     from ring_roles import RoleRun, ServiceSignal, _local_residuals
     from ring_wait import graph_wait_scores, _service_ballots, PairCadence, PairScale, PairVotes, pair_vote, CommonRankWait, RankMixedWait, RingWaitAttribution, ServiceWindows, UniformRingRun, common_rank_vote, phase_boundaries, local_service_split, confirm_local_split, FirstSendHistory, confirm_first_send
     from tree_hang import tree_hang
-    from hang_evidence import admission_phase, interrupted_after_prefix, exit_witnesses, with_exit_witnesses, ProgressHistory, stalled_interval, witnessed_admission
+    from hang_evidence import admission_phase, interrupted_after_prefix, terminal_admission, exit_witnesses, with_exit_witnesses, ProgressHistory, stalled_interval, witnessed_admission
     from tree_wait import TreeWaitAttribution, tree_phase, uniform_slowdown, service_episode, branch_owner
 
 
@@ -2503,6 +2503,16 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
             item.update(first_unconfirmed_op=earliest_incomplete, completed_by_survivors_through=seq - 1)
             output.append(item)
             diagnosed_exit = True
+        else:
+            seq = earliest_incomplete
+            proof = terminal_admission(
+                seq, exit_states(seq-1), exit_states(seq), losses, rank_hosts, world,
+                lambda e: fence_record(e) or barrier(e))
+            if proof:
+                item = result_common(comm, seq, 'rank_liveness')
+                item.update(proof)
+                output.append(item)
+                diagnosed_exit = True
     if losses and not diagnosed_exit:
         departed = sorted(rank for rank, loss in losses.items() if loss.get('process_exited'))
         item = result_common(comm, None, 'rank_liveness' if departed else 'coverage_gap')

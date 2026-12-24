@@ -538,7 +538,7 @@ class Window:
         self.meta.clear()
         self.blocks.clear()
 
-    def finish(self):
+    def finish(self, *, publish=None):
         self.flush(True)
         db = self.db
         if self.watch is not None:
@@ -557,14 +557,6 @@ class Window:
                     if cut > self.drop_through[k]:
                         self._delete(k, cut)
                         self.drop_through[k] = cut
-        # A positive seal certifies the final committed prefix. NFS clients may
-        # cache a negative lookup for an external status file for many seconds.
-        good = bool(self.count and self.starts and self.starts == self.ended and not self.gaps)
-        with transaction_slot(self.path, writer=True), db:
-            db.execute(
-                "UPDATE pulse SET sealed=?,unsafe=?,drops=?",
-                (1 if good else -1, len(self.gaps), self.dropped),
-            )
         result = {
             "version": 2,
             "watch_head": self.part,
@@ -589,6 +581,19 @@ class Window:
             "origin": {f"{k:016x}": v for k, v in self.origin.items()},
             "cuts": dict(db.execute("SELECT k,cut FROM cuts")),
         }
+        # A positive seal certifies the final committed prefix. NFS clients may
+        # cache a negative lookup for an external status file for many seconds.
+        good = bool(self.count and self.starts and self.starts == self.ended and not self.gaps)
+        with transaction_slot(self.path, writer=True), db:
+            db.execute(
+                "UPDATE pulse SET sealed=?,unsafe=?,drops=?",
+                (1 if good else -1, len(self.gaps), self.dropped),
+            )
+            # Publish the immutable manifest before readers can observe
+            # the terminal SQL commit. A failed rename rolls the seal back.
+            # Replay requires both the manifest and the matching DB seal.
+            if publish is not None:
+                publish(result)
         db.close()
         return result
 
@@ -892,17 +897,20 @@ def serve(base, index, sockpath, released=None):
         receive_stats = drain(store, lambda emit: receive_frames(
             sockpath, stopped, emit, publish_ready=released is not None))
         sockpath.unlink(missing_ok=True)
-        report = store.finish()
+
+        def publish(report):
+            if auto.get("clock_bounds"):
+                report["clock_samples"] = store.clock_log.total if store.clock_log else 0
+            report.update(receive_stats)
+            post(folder / "status.json", report)
+
+        report = store.finish(publish=publish)
     finally:
         if store.clock_log:
             store.clock_log.sensor.close()
         if store.watch and store.poller:
             store.poller.close()
     faulthandler.cancel_dump_traceback_later()
-    if auto.get("clock_bounds"):
-        report["clock_samples"] = store.clock_log.total if store.clock_log else 0
-    report.update(receive_stats)
-    post(folder / "status.json", report)
     print("CCLD_OFFLINE_CLOSED", report["received"], flush=True)
 
 
