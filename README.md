@@ -1,194 +1,135 @@
-# CCL-D for RCCL 2.27.7 · DTK 26.10
+# CCL-D · 分布式训练通信异常诊断
 
-> **[滚动 Watch 跨域追踪](tools/ccld-deploy/DEPLOYMENT.md#用滚动-watch-排查跨域等待)**　滚动 Watch 会分开保留入场晚到和通信服务阻塞的证据。使用原生 PP 收发记录时，按收发方向和对端序号核对。多域出现等待时，先看 `wait_chain` 的上游候选，再查各通信域的局部告警。
+**DTK 26.10 · RCCL 2.27.7 · 海光 BW1000（gfx936）**　|　当前分支 `rccl-dtk2610`
 
-> **[如何读取根因与晚到记录](tools/ccld-deploy/DEPLOYMENT.md#如何读取根因与晚到记录)**　从 `f2a18af` 升级时同步更新 `ccld/` 和 `tools/ccld-deploy/` 即可，训练库无需重编。 `global_roots` 给出全局根因，`root_kind` 补充异常类别，`inferred` 标记多数证据推定。Ring 可由多数通道的双侧等待或排除入场影响后的连续证据提前定位 S2。MoE 中前序已结束、入场偏差独立且获多数接收端支持时，单次晚到也可推定。Watch 异常退出后先查 `drain_complete` 和 `coverage_issues`。`attributed_ops` 列出后续证据能够追认的操作。
+CCL-D 用于定位 Dense 和 MoE 训练中的慢通信与挂起。一次 AllReduce 变慢，可能是某个 Rank 迟迟没有入场，也可能是所有成员到齐后数据仍然传不过去。CCL-D 对照各 Rank 的入场顺序、收发进度和等待方向，给出**受阻的通信操作、优先排查的全局 Rank 和判断依据**。
 
-> **跨机专家并行**　老版本若缺少通信计划分片采集，需升级并重新编译相应 RCCL 分支。支持分片的库可以沿用 RCCL 默认通道设置。
+本分支包含带采集能力的 RCCL、节点采集工具和中央分析器，可接入现有 PyTorch / Megatron 训练。使用 DTK 26.04 的环境请切换到 [`rccl` 分支](https://github.com/GYDmedwin/CCL-D/tree/rccl)。
 
-> [连续慢通信的诊断与升级](tools/ccld-deploy/DEPLOYMENT.md#连续慢通信的诊断与升级)　Ring AllReduce 连续慢诊断会检查输入就绪后是否仍有独立通信等待。
+[部署手册](tools/ccld-deploy/DEPLOYMENT.md) · [PDF 版](tools/ccld-deploy/CCL-D-RCCL-Deployment.pdf) · [构建与移植说明](CCLD-DTK2610.md) · [验证记录与限制](tools/ccld-deploy/VALIDATION.md)
 
-> [64 卡验收范围与限制](tools/ccld-deploy/VALIDATION.md)涵盖健康训练步时、计划槽回收、Watch 恢复和两类交换的六类故障。
+## 选择运行方式
 
-> **MoE 与滚动分析更新**　[计划槽自动扩缩与在线配置](tools/ccld-deploy/DEPLOYMENT.md#moe-高并发下的计划槽)已纳入本分支，启用逐对端采集后无需手调槽数。[常驻 Watch](tools/ccld-deploy/DEPLOYMENT.md#watch-遇到文件锁时如何处理) 在滚动库暂时锁定时保留游标并重试。从缺少计划槽自动扩缩的早期版本升级时，请重新编译 RCCL，并同步分析器和部署工具。
+| 需求 | 启动模式 | 在作业目录中查看 |
+| --- | --- | --- |
+| 训练中看诊断，并保留近期原始证据供复查 | `offline --watch` | `watch.jsonl`、`watch-status.json` 和每节点的 `recent.sqlite` |
+| 训练中看诊断，无需滚动数据库 | `online` | `analysis.jsonl` 和 `finished.json` |
+| 只采集，训练结束后再分析 | `offline` | `rolling/node-*/recent.sqlite`，封存后回放 |
 
-> 在线模式可在中央分析器所在主机启用[逐对端批量解码](ccld/ALLTOALL.md#逐对端批量解码)。全量保留收发声明、字节数和方向性等待，异常输入回到逐条核对。
+**首次接入建议先做在线通信自检。** 长时间训练若需要事后复核，可选滚动 Watch。两种模式都由启动器管理进程和本机 Socket，训练脚本无需手工回填端口。
 
-> [Megatron 序列并行标注](tools/ccld-deploy/DEPLOYMENT.md#megatron-序列并行标注)为可选功能。可在 torchrun 的训练脚本前加入 `--module ccld.tools.megatron_sp`，为 TP 组内已核实的 SP 操作自动标注，无需手填序号。
+- **TCP 在线**　每台训练节点运行一个 Agent，本机所有 Rank 写入该 Agent。整个作业由一个中央分析器主动向各 Agent 拉取增量记录。
+- **滚动 Watch**　每台训练节点运行一个采集器，写入本节点的滚动数据库。节点 0 上的 Watch 增量读取各节点已提交的批次。多机需要支持跨节点文件锁和缓存一致性的共享存储。
 
-> [完成事件、通信域标注和中断恢复](tools/ccld-deploy/DEPLOYMENT.md#完成事件通信域标注和中断恢复)。升级并重新编译后，兼容的事件路径默认请求融合。分析器支持按本次作业的并行布局标注通信域。未正常封存时请保留整个采集目录。
+## 快速接入
 
-> [RCCL AlltoAll 和 AlltoAllv 逐对端进度与故障诊断](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
+### 1. 在目标训练环境中构建
 
-> 本目录为 CCL-D 的 DTK 26.10 原生移植候选。请先阅读 [CCL-D 构建与接入](CCLD-DTK2610.md) 及[实测范围](tools/ccld-deploy/VALIDATION.md)。下方保留海光原始说明。
+先用原版 RCCL 跑通训练。在同一 DTK 镜像内打开未预加载其他 RCCL 的终端，准备 HIP 版 PyTorch、带 `sqlite3` 的 Python 3.10+、CMake、Ninja、`hipcc` 和 `hipify-perl`。源码路径请避开空格和冒号。
 
-> [训练进程亲和性](tools/ccld-deploy/DEPLOYMENT.md#训练进程亲和性)可按需启用。默认保留调度器配置。升级分析器后请重建可选的快照加速模块，并查阅[混合故障的分阶段证据](tools/ccld-deploy/DEPLOYMENT.md#混合故障的分阶段证据)。
-
-> [滚动离线部署与并行回放](tools/ccld-deploy/DEPLOYMENT.md#封存后并行回放)支持对已经封存的作业单独复算。运行 `python3 "$CCLD_HOME/tools/ccld-deploy/follow.py" "$CCLD_RUN" --replay-to "$out"`，将 `$out` 指向作业目录外尚未创建的新目录。
-
-> [在线分域分析](tools/ccld-deploy/DEPLOYMENT.md#在线多通信域的并行分析)支持在中央主机并行处理多个通信域。[封存库读取](tools/ccld-deploy/DEPLOYMENT.md#共享存储上的封存库读取)说明了本地缓存预算和禁用方式。
-
-> [批量解码快照](tools/ccld-deploy/DEPLOYMENT.md#批量解码快照)是分析主机上的可选加速。混合故障的候选、当次确认和后续追认分开记录，详见同一手册。
-
-### 在线识别主机晚到与设备排队
-
-RCCL 2.27.7 · DTK 26.10 · `rccl-dtk2610`。按[客户部署手册](tools/ccld-deploy/DEPLOYMENT.md)选择在线或滚动离线。也可下载[含接入示例的 PDF](tools/ccld-deploy/CCL-D-RCCL-Deployment.pdf)。
-
-如需区分同一操作的提交前晚到和提交后排队，请按[单库接入说明](tools/ccld-deploy/NATIVE_INPUT.md)启用构建选项 `CCLD_HOST_INPUT`（默认关闭）。训练端只预加载该 RCCL，无需修改 Megatron。训练节点、Agent 与分析器使用同一版本。在线联合判断面向满足条件的跨机 Ring AllReduce。
-
-- `global_confirmed_input_ranks` 表示已验证的输入受阻方。正式定责还要检查就绪后的通信服务。等待证据不足时保留候选。
-- 单机 Tree 另用 `NCCL_CCLD_TREE_WAIT_ENABLE=1` 采集方向等待。保留训练原有算法选择。
-- 分析器可用 `--incident-jsonl` 合并重复的待定 Hang 提示。保留 `analysis.jsonl` 供复核。参见[验证范围与已知限制](tools/ccld-deploy/VALIDATION.md)。
-
-### 跨机 Ring 的单次慢故障确认
-
-在线或滚动分析可显式开启 `--single-operation-proof`。该选项用同一次操作内不同位置的等待证据复核 S1、S2 和 S3，保留原有慢判据和连续确认逻辑。默认关闭。使用条件、参数和结果字段见[部署手册](tools/ccld-deploy/DEPLOYMENT.md#单次慢故障的独立确认)。
-
-# RCCL
-
-ROCm Communication Collectives Library
-
-This repository provides HCU adaptations of RCCL maintained by Hygon Information Technology Co., Ltd.
-This README describes the **`dtk-26.10`** branch, with RCCL API version **2.27.7**.
-
-> **Documentation:** Sources for this branch are in [docs](docs). The [upstream RCCL documentation](https://rocm.docs.amd.com/projects/rccl/en/latest/index.html) describes upstream releases; use the fixed upstream baseline below when comparing versions.
-
-## Introduction
-
-RCCL (pronounced "Rickle") is a stand-alone library of standard collective communication routines for GPUs, implementing all-reduce, all-gather, reduce, broadcast, reduce-scatter, gather, scatter, and all-to-all. There is also initial support for direct GPU-to-GPU send and receive operations.  It has been optimized to achieve high bandwidth on platforms using PCIe, HSL as well as networking using InfiniBand Verbs or TCP/IP sockets. RCCL supports an arbitrary number of GPUs installed in a single node or multiple nodes, and can be used in either single- or multi-process (e.g., MPI) applications.
-
-The collective operations are implemented using ring and tree algorithms and have been optimized for throughput and latency. For best performance, small operations can be either batched into larger operations or aggregated through the API.
-
-## Requirements
-
-1. Hygon HCUs supported by the DTK release for this branch.
-2. A compatible DTK installation providing the HIP runtime and HIP compiler.
-
-## Quickstart RCCL Build
-
-RCCL directly depends on the HIP runtime and HIP compiler supplied by DTK.
-Before building, load your DTK environment, replacing the example path with your installation:
-
-```shell
-source /path/to/dtk/env.sh
+```bash
+git clone --single-branch --branch rccl-dtk2610 https://github.com/GYDmedwin/CCL-D.git
+cd CCL-D
+export CCLD_HOME="$PWD"
+export KIT="$CCLD_HOME/tools/ccld-deploy"
+export CCLD_LIB="$CCLD_HOME/build-ccld-gfx936/librccl.so"
+export PYTHONPATH="$CCLD_HOME${PYTHONPATH:+:$PYTHONPATH}"
+JOBS=12 bash "$KIT/build-dtk2610.sh"
 ```
 
-The root of this repository has a helper script `install.sh` to build and install RCCL with a single command. It hard-codes configurations that can be specified through invoking cmake directly, but it's a great way to get started quickly and can serve as an example of how to build/install RCCL.
+脚本默认构建 gfx936 完整训练库，关闭故障注入，完成后核对头文件、导出接口和 PyTorch 加载路径。保留镜像原库和站点 RDMA 配置。后续每个启动终端都要设置上面的四个路径变量。
 
-### To build the library using the install script:
+### 2. 在一台已分配的 8 卡节点上自检
 
-```shell
-./install.sh
+```bash
+unset CCLD_RUN
+python3 "$KIT/ccld_run.py" online -- \
+  torchrun --standalone --nproc-per-node=8 "$KIT/check_collective.py"
 ```
 
-For the options supported by this branch, run:
+确认 8 个 Rank 都打印 `CCLD_CHECK_OK`，并核对 `libraries` 中的实际库路径。自检会执行 FP64 和 FP32 AllReduce。终端的 `Run directory` 指向本次作业目录。
 
-```shell
-./install.sh --help
+### 3. 接入现有训练
+
+进入原训练工作目录。MoE 若需诊断 AllToAll / AllToAllv，先在所有节点设置 `export NCCL_CCLD_ALLTOALL_ENABLE=1`。其他[可选采集项](#按训练场景补充观测)也在启动前设置。
+
+把下方 `--` 后的 `bash train_node.sh` 换成原来在**单个节点**前台执行的训练命令。脚本内已有 `torchrun` 时保留原命令即可。启动器会为训练子进程加载 `CCLD_LIB`，不要在脚本里再次覆盖 `LD_PRELOAD`。
+
+**滚动 Watch 示例，目标保留最近 20 分钟**
+
+```bash
+export CCLD_RUN="$PWD/ccld-watch-$(date +%Y%m%d-%H%M%S)-$$"
+unset CCLD_OFFLINE_KEEP_OPS
+export CCLD_OFFLINE_KEEP_SECONDS=1200
+export CCLD_OFFLINE_MAX_MIB=1024
+
+python3 "$KIT/ccld_run.py" offline --watch -- bash train_node.sh
 ```
 
-By default, RCCL builds for all GPU targets defined in `DEFAULT_GPUS` in `CMakeLists.txt`. To target specific GPU(s), and potentially reduce build time, use `--gpu-targets` as a `;` separated string listing GPU(s) to target.
+示例给每节点滚动存储分配 1024 MiB 预算。空间不足时可回放的历史会缩短，结果和日志另占空间。只需采集时去掉 `--watch`。需要全量原始文件时可单独选择 `offline --full-trace`，此时 `.ccldbin` 会随训练时长持续增长。
 
-## Manual build
+**只需 TCP 在线分析**
 
-### To build the library using CMake:
-
-```shell
-$ git clone --recursive --branch dtk-26.10 https://github.com/HYGON-AI/rccl-dtk.git
-$ cd rccl-dtk
-$ mkdir build
-$ cd build
-$ cmake .. \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_COMPILER="$ROCM_PATH/bin/hipcc" \
-    -DCMAKE_CXX_COMPILER="$ROCM_PATH/bin/hipcc" \
-    -DCMAKE_PREFIX_PATH="$ROCM_PATH;/opt/hyhal"
-$ make -j 16      # Or some other suitable number of parallel jobs
-```
-If you have already cloned, you can checkout the external submodules manually.
-```shell
-$ git submodule update --init --recursive --depth=1
-```
-You may substitute an installation path of your own choosing by passing `CMAKE_INSTALL_PREFIX`. For example:
-```shell
-$ cmake -DCMAKE_INSTALL_PREFIX=$PWD/rccl-install -DCMAKE_BUILD_TYPE=Release ..
-```
-Ensure `rocm-cmake` is available from your DTK installation or build environment. When CMake cannot locate DTK packages automatically, pass `-DCMAKE_PREFIX_PATH="$ROCM_PATH;/opt/hyhal"`.
-
-### To build the RCCL package and install package :
-
-After building the library, run the following commands from the parent directory of the checkout:
-
-```shell
-$ cd rccl-dtk/build
-$ make package
-$ sudo dpkg -i *.deb
+```bash
+export CCLD_RUN="$PWD/ccld-online-$(date +%Y%m%d-%H%M%S)-$$"
+python3 "$KIT/ccld_run.py" online -- bash train_node.sh
 ```
 
-Installing a system-wide package requires sudo/root access. You can also use RCCL directly by including the path containing `librccl.so`, or select an installation location with `CMAKE_INSTALL_PREFIX`.
+**多机训练**时，每个节点只运行一次启动器。下面以已有的 Slurm 双机分配为例，先在共享目录生成一次作业路径，再分发给两台机器。`train_node.sh` 仍负责原训练的主地址、节点编号和每机进程数。
 
-## Docker build
-
-The [docker](docker) directory contains inherited upstream ROCm container examples.
-The native build instructions above target this HCU/DTK branch.
-
-## Tests
-
-There are rccl unit tests implemented with the Googletest framework in RCCL.  The rccl unit tests require Googletest 1.10 or higher to build and execute properly (installed with the -d option to install.sh).
-To invoke the rccl unit tests, go to the build folder, then the test subfolder, and execute the appropriate rccl unit test executable(s).
-
-rccl unit test names are now of the format:
-
-    CollectiveCall.[Type of test]
-
-Filtering of rccl unit tests should be done with environment variable and by passing the `--gtest_filter` command line flag, for example:
-
-```shell
-UT_DATATYPES=ncclBfloat16 UT_REDOPS=prod ./rccl-UnitTests --gtest_filter="AllReduce.C*"
+```bash
+export CCLD_RUN="$PWD/ccld-online-${SLURM_JOB_ID}-$(date +%s)-$$"
+srun --nodes=2 --ntasks=2 --ntasks-per-node=1 --export=ALL \
+  bash -c 'exec python3 "$KIT/ccld_run.py" online \
+    --nodes 2 --index "$SLURM_NODEID" -- bash train_node.sh'
 ```
 
-will run only AllReduce correctness tests with bfloat16 datatype. A list of available filtering environment variables appears at the top of every run. See "Running a Subset of the Tests" at https://google.github.io/googletest/advanced.html#running-a-subset-of-the-tests for more information on how to form more advanced filters.
+多机滚动分析沿用同一启动方式，将 `online` 换成 `offline --watch`，并在 `srun` 前统一设置保留策略。每次训练都使用全新的 `CCLD_RUN`，各节点共享同一个路径。
 
-There are also other performance and error-checking tests for RCCL.  These are maintained separately at https://github.com/ROCm/rccl-tests.
-See the rccl-tests README for more information on how to build and run those tests.
+> **已有 `LD_PRELOAD` 脚本？** 可以[保留原启动命令](tools/ccld-deploy/DEPLOYMENT.md#保留现有-ld_preload-训练命令)。直接预加载需随库部署 `ccld-offline/`，设置 `NCCL_CCLD_ENABLE=1` 和新的 `NCCL_CCLD_OUT_DIR`。**只设输出目录会写出全量文件**。要启用滚动采集，再设置 `NCCL_CCLD_OFFLINE_KEEP_SECONDS` 和 `NCCL_CCLD_OFFLINE_MAX_MIB`，首次通信后检查 `$NCCL_CCLD_OUT_DIR/ccld-recent/rolling/`。上述启动器示例使用不带 `NCCL_` 前缀的保留参数。
 
-## Library and API Documentation
+## 按训练场景补充观测
 
-See [docs](docs) for the documentation in this branch and the [fixed upstream documentation](https://github.com/ROCm/rccl/tree/0d2c4fd4c5ea8aa96b4ac4eb468fb4146ab2c921/docs) for its upstream baseline.
+首次创建通信组前，在所有训练节点统一设置所需采集项。保留 RCCL 原有算法和通道选择。
 
-### How to build documentation
+| 排查场景 | 需要的证据与配置 |
+| --- | --- |
+| Dense 集合通信 | `NCCL_CCLD_WAIT_ENABLE=1` 采集方向性等待。细分 Ring 的入场与通信阶段时，在 `online` 或 `offline --watch` 命令中追加 `--analyzer-arg=--baseline-scope=signature` 和 `--analyzer-arg=--ring-wait-phases`，放在 `--` 前。单机 Tree 分支等待另开 `NCCL_CCLD_TREE_WAIT_ENABLE=1`。 |
+| MoE 专家交换 | [原生 AllToAll / AllToAllv](ccld/ALLTOALL.md) 的逐对端采集默认关闭。设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`，核对非空收发、字节进度和对端等待。无需把每对端通道数固定为 2。自定义通信核绕过 RCCL 时无法从这些调用还原 Token 路由。 |
+| 流水线与跨域等待 | 设置 `NCCL_CCLD_P2P_ENABLE=1` 记录 PP Send/Recv。给分析器提供本次作业的 `CCLD_DOMAIN_MAP`，用 [Watch 追踪跨域等待](tools/ccld-deploy/DEPLOYMENT.md#用滚动-watch-排查跨域等待)。[Megatron SP 标注](tools/ccld-deploy/DEPLOYMENT.md#megatron-序列并行标注)可按需启用。 |
+| 提交前同步与设备排队 | 需要区分两者时，按[输入依赖观测说明](tools/ccld-deploy/NATIVE_INPUT.md)以 `CCLD_HOST_INPUT=ON` 构建并启用相应采集。常规构建默认关闭。 |
 
-Run the steps below to build documentation locally.
+## 如何读诊断结果
 
-```shell
-cd docs
-pip3 install -r sphinx/requirements.txt
-python3 -m sphinx -T -E -b html -d _build/doctrees -D language=en . _build/html
+在线模式查看 `analysis.jsonl`，滚动 Watch 查看 `watch.jsonl`。先按 `comm_hash` 和 `op_count` 找到同一次通信，再核对异常类型、全局编号和判定依据。
+
+| 现象 | 诊断类别 |
+| --- | --- |
+| 通信变慢 | **S1** 输入晚到，**S2** 通信侧阻塞，**S3** 两类独立证据同时存在 |
+| 通信卡住 | **H1** 成员未入场，**H2** 通信参数签名不一致，**H3** 通信进度停滞 |
+
+1. **先查谁**　`kind` 是当前事件，存在 `root_kind` 时查看它指向的根因类别。`roots` 是通信组内编号，只有 `rank_mapping_status=verified` 时才按 `global_roots` 查训练进程。S3 分别看 `global_compute_roots` 和 `global_communication_roots`。
+2. **结论有多确定**　`attribution_status=inferred` 表示多数证据支持的推定。`provisional=true` 仍待复核。`attribution_status=observed_late_only` 仅记录晚到，`kind=resolved` 表示等待解除。两者都不应作为新故障计数。
+3. **是否由上游传播**　例如 PP 接收迟迟没有完成，同一 Rank 随后晚进 TP。若出现 `kind=wait_chain`，先从 `upstream_candidates` 查上游通信，再沿 `impacts[].predecessors` 复核依赖。两个通信组出现等待，可能只对应一个故障。
+
+**训练进程退出后**，若看到 `kind=rank_exit`、`root_kind=H1`，先核对退出进程与首次缺席的通信。使用滚动 Watch 时，检查 `watch-status.json` 中的 `drain_complete` 和 `coverage_ok`，前者说明是否读到末批，后者说明证据覆盖是否完整。即使已读完，进程退出仍可能造成证据缺口。请保留整个作业目录，按[异常退出恢复步骤](tools/ccld-deploy/DEPLOYMENT.md#训练异常退出后保留已提交的证据)处理。
+
+## 训练结束后复查
+
+正常封存的滚动作业可直接回放，传入包含所有节点数据的作业目录，无需把 `recent.sqlite` 转为 `.ccldbin`。`CCLD_RUN` 指向原作业，输出写到旁边尚不存在的新目录。
+
+```bash
+out="${CCLD_RUN%/}-replay-$(date +%Y%m%d-%H%M%S)-$$"
+python3 "$KIT/follow.py" "$CCLD_RUN" --replay-to "$out"
 ```
 
-## Upstream Attribution
+查看 `$out/watch.jsonl` 和 `$out/watch-status.json`。回放只能覆盖仍保留的记录，原 Watch 结果可能包含更早的故障。排查积压或缺口可查阅[常驻分析进度](tools/ccld-deploy/DEPLOYMENT.md#如何判断常驻分析是否跟得上)与[封存后并行回放](tools/ccld-deploy/DEPLOYMENT.md#封存后并行回放)。
 
-This DTK branch is based on the following fixed upstream baseline:
+## 升级与版本来源
 
-- **Upstream project**: RCCL (ROCm Communication Collectives Library)
-- **Upstream repository**: [https://github.com/ROCm/rccl](https://github.com/ROCm/rccl)
-- **Upstream branch**: [`release/rocm-rel-7.2`](https://github.com/ROCm/rccl/tree/release/rocm-rel-7.2)
-- **Upstream tag**: [`rocm-7.2.0`](https://github.com/ROCm/rccl/tree/rocm-7.2.0)
-- **Upstream commit**: [`0d2c4fd4c5ea8aa96b4ac4eb468fb4146ab2c921`](https://github.com/ROCm/rccl/commit/0d2c4fd4c5ea8aa96b4ac4eb468fb4146ab2c921)
-- **Upstream license**: BSD-3-Clause; additional third-party notices and license terms are retained in [LICENSE.txt](LICENSE.txt) and [NOTICES.txt](NOTICES.txt).
+- 从本分支 `f2a18af` 升级到 `350ce2f` 的 Watch 与归因修复时，下一次作业前同步更新 `ccld/` 和 `tools/ccld-deploy/` 即可，无需重编 RCCL。启用过可选批量解码扩展的分析主机请按[升级说明](tools/ccld-deploy/DEPLOYMENT.md#如何读取根因与晚到记录)重建扩展。
+- 更早的库若缺少所需的原生采集能力，例如[跨机专家交换分片](tools/ccld-deploy/DEPLOYMENT.md#跨机专家并行)，需重编并在所有训练节点同步部署。更新分析器无法补回未采集的记录。
 
-The commit above is the immutable upstream baseline for this branch; later HCU/DTK changes build on it.
+更多诊断选项见[单次慢故障确认](tools/ccld-deploy/DEPLOYMENT.md#单次慢故障的独立确认)、[批量解码](tools/ccld-deploy/DEPLOYMENT.md#批量解码快照)和[多通信域并行分析](tools/ccld-deploy/DEPLOYMENT.md#在线多通信域的并行分析)。
 
-HCU adaptations, modifications, and original contributions by Hygon Information Technology Co., Ltd. are licensed under the BSD-3-Clause License.
-
-**Modified by Hygon Information Technology Co., Ltd.** Original copyright notices and license terms from the upstream RCCL project are retained.
-
-See [LICENSE.txt](LICENSE.txt) and [NOTICES.txt](NOTICES.txt) for details.
-
-### Interpreting multi-host Ring results
-
-A verified communication component may coexist with uncertain admission.
-A single new late arrival during established service stays visible in
-`late_entry_ranks`. Only a confirmed S2 or S3 can extend the final set of
-affected operations through `confirmed_prior_ops`. Count these separately
-from immediate alerts. See the [deployment guide](tools/ccld-deploy/DEPLOYMENT.md#分开看通信阻塞晚到和最终定责).
+本分支在海光 [RCCL `dtk-26.10`](https://github.com/HYGON-AI/rccl-dtk/tree/26e138bea1664b9bdae80e3d5b87a857ff675ea0) 上集成 CCL-D。其上游基线为 [ROCm RCCL `rocm-7.2.0`](https://github.com/ROCm/rccl/commit/0d2c4fd4c5ea8aa96b4ac4eb468fb4146ab2c921)。RCCL 上游及海光 Hygon Information Technology Co., Ltd. 的 HCU 适配采用 BSD-3-Clause 许可。原始版权与第三方声明见 [LICENSE.txt](LICENSE.txt) 和 [NOTICES.txt](NOTICES.txt)。RCCL API 文档见 [docs](docs/)。
