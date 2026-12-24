@@ -105,6 +105,7 @@ class Packed:
             ordinary.probe.active = snap.active
             ordinary.probe.queued = snap.queued
             ordinary.probe.pending = snap.pending
+            ordinary.probe.rx_complete = snap.rx_complete
             ordinary.probe.bad_clock |= snap.bad_clock
             ordinary.probe.announced = snap.announced
             ordinary.cells += len(snap.pending)
@@ -134,6 +135,17 @@ class Packed:
             return False
         self.has_snapshots = True
         obs = self.probe
+        if not queued:
+            rx = header[5] & 0xaaaaaaaaaaaaaaaa
+            seen = obs.rx_complete.get(r, 0)
+            while rx:
+                i = ((rx & -rx).bit_length() - 1)//2
+                v = _PROGRESS.unpack_from(raw, 296 + i*56)
+                if (v[0] >> 8) == 2 and v[3]:
+                    seen |= 1 << (base+i)
+                rx &= rx-1
+            if seen:
+                obs.rx_complete[r] = seen
         if queued:
             obs.queued[r] = max(obs.queued.get(r, 0), stamp)
         elif active:
@@ -238,6 +250,7 @@ def _vector_api(lib):
                 (lib.ccld_ingest_v3, C.c_int, [C.c_char_p,C.c_size_t,C.c_size_t,address,number,address]),
                 (lib.ccld_slot_new, address, [number,number,C.c_uint,C.c_uint]),
                 (lib.ccld_slot_read, None, [address,address,address]),
+                (lib.ccld_slot_rx_v1, address, [address]),
                 (lib.ccld_slot_delete, None, [address])):
             fn.restype, fn.argtypes = ret, args
         return True
@@ -272,6 +285,7 @@ class _Vector(Packed):
         self._owner = _Allocation()
         self.release = finalize(self._owner,lib.ccld_slot_delete,self.ptr)
         self.read = lib.ccld_slot_read
+        self.read_receives = lib.ccld_slot_rx_v1
         self.fold = getattr(lib, 'ccld_receiver_controls_v1', None)
         self.info, self.addr = (C.c_uint64*9)(), (C.c_void_p*5)()
 
@@ -329,6 +343,12 @@ class _Vector(Packed):
         self._materialize()
         # A live probe may inspect the same FIFO again before it seals.
         # Rebuild from the current prefix exactly once per inspection.
+        addr = self.read_receives(self.ptr)
+        if addr:
+            stride = ((self.n+63)//64)*8
+            raw = C.string_at(addr, self.n*stride)
+            self.probe.rx_complete = {
+                r: int.from_bytes(raw[r*stride:(r+1)*stride], 'little') for r in self.starts}
         self.raw.clear()
         meta, ptr = self.info, self.addr
         for (idx,) in struct.iter_unpack('<I',C.string_at(ptr[2],4*meta[4])):

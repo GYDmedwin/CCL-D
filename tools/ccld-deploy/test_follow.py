@@ -97,6 +97,30 @@ class Tests(unittest.TestCase):
             self.w.ingest(event(8, r, op, 4_000_000_000))
         rolling.post(self.folder / "status.json", self.w.finish())
 
+    def test_supervised_stop_drains_final_commit_and_seal(self):
+        auto = self.run_dir / "auto.json"
+        rolling.checkpoint(auto, dict(load(auto), watch=True))
+        self.pair(1)
+        p = self.start()
+        self.until(lambda: self.state.exists() and load(self.state)["cursor"] == [2])
+        p.terminate()
+        self.until(lambda: load(self.state)["state"] == "draining")
+        front = load(self.state)
+        self.assertFalse(front["drain_complete"])
+        self.assertFalse(front["coverage_ok"])
+        self.assertEqual(front["coverage_issues"], ["watch_not_drained"])
+        self.assertTrue(front["prefix_coverage_ok"])
+        self.pair(2)
+        self.seal(2)
+        self.assertEqual(p.wait(timeout=8), 0)
+        state = load(self.state)
+        self.assertEqual(state["state"], "finished")
+        self.assertTrue(state["drain_complete"])
+        self.assertEqual(state["coverage_issues"], [])
+        self.assertTrue(state["coverage_ok"])
+        self.assertEqual(state["cursor"], [load(self.folder / "status.json")["watch_head"]])
+        self.assertGreater(state["cursor"][0], front["cursor"][0])
+
     def test_snapshot_does_not_enter_sql_during_commit(self):
         import threading
         self.w.flush()

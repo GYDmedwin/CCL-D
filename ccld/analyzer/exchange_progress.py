@@ -130,6 +130,9 @@ class Observations:
         self.previous = {}
         self.pending = {}
         self.announced = set()
+        # Positive receive completions in a live snapshot survive even
+        # if a cancelled exchange never emits plan_seen. One bit per edge.
+        self.rx_complete = {}
         self.active = {}
         self.queued = {}
         self.bad_clock = False
@@ -150,6 +153,8 @@ class Observations:
                 self.bad_clock = True
             if not terminal:
                 latest = max(latest or 0, stage)
+                if stage == 2 and idx & 1 and done:
+                    self.rx_complete[r] = self.rx_complete.get(r, 0) | (1 << (idx//2))
                 if stage == 1:
                     self.active[r] = max(self.active.get(r, 0), stamp)
                 if stage != 1:
@@ -500,7 +505,17 @@ class ExchangeTracker:
             # current submissions, which share a single clock and boundary.
             drained = 0
             if first-release > self.factor*(last-first):
-                drained = starts[r]-max(last, _cut([starts[j] for j in peers]))
+                # Empty queue and all peer submissions on one clock.
+                # The interval after the last peer is observed, so a
+                # statistical forecast beyond that peer must not consume
+                # the very same spread twice. The alternative certificate
+                # requires separation from the *whole* peer span, not MAD.
+                isolated = starts[r]-last
+                if (isolated > self.factor*(last-first) and
+                        first-release > self.factor*(starts[r]-first)):
+                    drained = isolated
+                else:
+                    drained = starts[r]-max(last, _cut([starts[j] for j in peers]))
             return max(advance,drained)
         gain = fresh(src,others)
         for r in list(late):
@@ -512,7 +527,15 @@ class ExchangeTracker:
                 local_proof.pop(str(r),None)
                 certificates.pop(str(r),None)
         residual = min(gain, t-max(end[src], max(starts[r] for r in others)))
-        if residual <= gate or src in late:
+        if residual <= gate:
+            return
+        if src in late:
+            # A fresh admission can also be confirmed by the independent
+            # historical detector. Preserve earlier receiver votes for this
+            # exact source instead of losing them when the detector changes.
+            if (src in recent and len(recent[src]) < self.repeats and
+                    late[src] < self.hang and len(late) == 1):
+                current.setdefault('prior_ballots', {})[src] = recent[src][-1]
             return
         obs = x.probe
         votes, eligible = [], 0
@@ -537,6 +560,17 @@ class ExchangeTracker:
             # of how often the slowdown must repeat before it is actionable.
             current.setdefault('receiver_ballots', {})[str(src)] = dict(
                 receivers=sorted(votes), positive_peers=eligible, fresh_excess_ns=int(residual))
+            # If everyone drained the preceding operation well before this
+            # wave, peer admission and per-receiver waiting are separate
+            # observations. Keep this out of propagation and baseline state.
+            first_peer = min(starts[r] for r in others)
+            last_peer = max(starts[r] for r in others)
+            released = max(end[r] for r in members)
+            if (first_peer-released > self.factor*(t-first_peer) and
+                    t-last_peer > self.factor*(last_peer-first_peer)):
+                current['receiver_ballots'][str(src)].update(
+                    isolated_after_drain=True, peer_span_ns=last_peer-first_peer,
+                    common_idle_ns=first_peer-released, isolated_ns=t-last_peer)
             uncertain[src] = residual
             return
         late[src] = residual
@@ -704,6 +738,12 @@ class ExchangeTracker:
                 result['confirmation_basis'] = 'independent admission and matched per-endpoint controls'
             if late:
                 result['entry_scope'] = 'late_admission'
+            if kind == 'S1' and len(late) == 1 and not uncertain:
+                r = next(iter(late))
+                prior = current.get('prior_ballots', {}).get(r)
+                if prior is not None:
+                    result['prior_receiver_vote'] = dict(rank=r, op_count=prior)
+                    current['fresh'].pop(r, None)
             if local_proof:
                 result['matched_receivers'] = local_proof
             if certificates:

@@ -235,6 +235,64 @@ class ExchangeBook:
                         global_dst=mapping[edge['dst']] if ok else None)
         self.emit(row)
 
+    def _interrupted_exchange(self, comm, x, r, lost):
+        """Infer an interrupted exchange from its closed, uniquely absent stream.
+
+        The launcher may tear down every receiver before the collector records
+        the exit. Compare *within* each receiver, never order remote clocks.
+        Queued operations and repeated snapshots cannot cast extra votes.
+        """
+        if x.seq == 1 or x.starts.keys() != x.probe.previous.keys():
+            return
+        prev = self._tracker(comm).predecessors.get(x.seq - 1)
+        if (not prev or r not in prev['ends'] or
+                prev['ends'][r] > lost['mono_ns']):
+            return
+        idx = 2*r+1
+        obs = x.probe
+        support, observed = [], []
+        for peer in x.starts:
+            key = (peer, idx)
+            done_mask = obs.rx_complete.get(peer, 0)
+            item = obs.pending.get(key)
+            # Data from the supposedly absent sender contradicts absence.
+            if key in obs.terminal or (done_mask >> r) & 1 or (item and item[0]):
+                return
+            expected = x.rows[peer, r//112*112][idx % 224]
+            if not expected or expected == UNKNOWN or not item:
+                continue
+            done, first, last, w0, w1 = item
+            observed.append(peer)
+            if not w1 or w1 < w0 or first < x.starts[peer]:
+                continue
+            # A single sample is informative if the other non-empty
+            # inbound transfers have already finished on this receiver.
+            # Sparse exchanges may instead provide a sustained data wait.
+            others = 0
+            for j in x.starts:
+                if j != peer:
+                    b = x.rows[peer,j//112*112][2*(j%112)+1]
+                    if b == UNKNOWN:
+                        return
+                    if b:
+                        others |= 1 << j
+            isolated = others and done_mask & others == others
+            held = (last-first >= self._tracker(comm).hang and w1 > w0)
+            if isolated or (held and not others):
+                support.append(peer)
+        if len(support) < 2 or len(support)*2 <= len(observed):
+            return
+        mapping = self.maps[comm]
+        return dict(kind='H1', root_kind='H1', roots=[r], compute_roots=[],
+                    communication_roots=[], interrupted_by='rank_exit',
+                    provisional=False, attribution_status='inferred',
+                    exit_witness_ranks=sorted(support),
+                    global_exit_witness_ranks=sorted(mapping[p] for p in support),
+                    observed_receivers=len(observed),
+                    confirmation_basis='verified_exit_and_selective_receiver_wait',
+                    evidence_scope='closed_stream_and_exchange_demand',
+                    reason='unique absent participant exited with corroborated unfinished receives')
+
     def _exit_verdict(self, comm, x):
         """Join a verified death to exactly one interrupted exchange.
 
@@ -271,7 +329,7 @@ class ExchangeBook:
             if expected != UNKNOWN and done < expected:
                 witnesses.append(peer)
         if not witnesses:
-            return
+            return self._interrupted_exchange(comm, x, r, lost)
         return dict(kind='H1',roots=[r],compute_roots=[],communication_roots=[],
                     interrupted_by='rank_exit',provisional=False,
                     exit_witness_ranks=sorted(witnesses),

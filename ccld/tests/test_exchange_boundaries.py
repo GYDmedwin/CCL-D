@@ -84,6 +84,84 @@ class BoundaryProof(unittest.TestCase):
                 no_demand = init()+list(exchange(op,1,10))+list(exchange(op,2,20,skip=True,zero=True))
                 self.assertFalse(run(no_demand+[lost],live))
 
+    def test_interruption_before_launcher_cleanup(self):
+        # Receivers had useful evidence before teardown. They cannot publish
+        # another sample after all their workers have been terminated.
+        for op in OPS:
+            prefix = init() + list(exchange(op,1,10))
+            decl = [e for e in exchange(op,2,20,skip=True) if e['phase']=='declared']
+            lost = event(2, 77, 55, 'rank_stream_lost', host='a',
+                         process_exited=True, partial_record=False)
+            def snap(e, blocked=(2,)):
+                a = [[2*j+1,1,2,0,19,0] if j in blocked else [2*j+1,2,2,n,0,10]
+                     for j,(_,n) in enumerate(e['pairs']) if j!=e['rank']]
+                return dict(e, mono_ns=35*MS, phase='peer_snapshot', peer_progress=a,
+                            mask=sum(1<<z[0] for z in a))
+            a, b = map(snap,decl[:2])
+            for live in (True,False):
+                proof = prefix+decl+[a,b,lost]
+                rows = run(proof,live)
+                self.assertEqual([(r['kind'],r['global_roots']) for r in rows],[('H1',[14])])
+                self.assertEqual(rows[0]['global_exit_witness_ranks'], [12,13])
+                self.assertEqual(rows[0]['attribution_status'], 'inferred')
+                for changes in (dict(process_exited=False),dict(partial_record=True),
+                                dict(host='b'),dict(mono_ns=9*MS)):
+                    self.assertFalse(run(proof[:-1]+[dict(lost,**changes)],live))
+                # A duplicate poll, competing unfinished sources, and data
+                # received from the supposedly absent sender are not a quorum.
+                for extra in ([dict(a,mono_ns=38*MS)], [snap(decl[1],(2,4))],
+                              [b,snap(decl[2],())]):
+                    self.assertFalse(run(prefix+decl+[a]+extra+[lost],live))
+                self.assertFalse(run(init()+decl+[a,b,lost],live))
+                self.assertFalse(run(prefix+decl[:-1]+[a,b,lost],live))
+
+    def test_drained_peer_span_does_not_double_charge_entry_jitter(self):
+        # All ranks finish before the new wave. Peer jitter can make the
+        # statistical extrapolation later than every actual peer launch.
+        for op in OPS:
+            records = init()+[e for q in range(1,10) for e in exchange(op,q,10*q)]
+            def wave(q, t, wait=True):
+                for e in exchange(op,q,t,late=5,corroborate=wait):
+                    delta = (0,100,0,400,700,900)[e['rank']]*1000
+                    e['start_mono_ns'] += delta
+                    if e['phase']=='declared':
+                        e['mono_ns'] += delta
+                    yield e
+            for live in (False,True):
+                def trial(b, wait=True):
+                    return run(records + list(wave(10,b,wait)) +
+                               list(exchange(op,11,b+10)) +
+                               list(wave(12,2*b,wait)),live)
+                rows = trial(1000)
+                self.assertEqual([(x['kind'],x['global_roots']) for x in rows],[('S1',[14])])
+                self.assertEqual(rows[0]['matched_receivers']['2']['operations'],[10,12])
+                self.assertFalse(trial(1000,False))
+
+    def test_single_isolated_vote_is_report_only(self):
+        from ccld.analyzer.results import report_roots
+        for op in OPS:
+            records = init()+[e for q in range(1,10) for e in exchange(op,q,10*q)]
+            for start, wait, expected in ((1000,True,[14]),(100,True,[]),(1000,False,[])):
+                rows = []
+                stream = ExchangeBook(rows.append,cfg=CFG)
+                for r in records + list(exchange(op,10,start,late=5,corroborate=wait)):
+                    stream.add(r)
+                stream.close()
+                out = [report_roots(r) for r in rows]
+                self.assertEqual([g for x in out for g in x['global_roots']],expected)
+                if not expected:
+                    continue
+                self.assertFalse(any(r['roots'] for r in rows))
+                row = next(r for r in out if r['global_roots'])
+                self.assertEqual(row['attribution_status'],'inferred')
+                self.assertEqual((row['kind'],row['root_kind']),('S1','S1'))
+                self.assertEqual(report_roots(row),row)
+                self.assertEqual(row['inference']['roles']['compute']['support'],5)
+                raw = next(r for r in rows if r.get('receiver_ballots'))
+                for change in (dict(peer_coverage='partial'),dict(rank_mapping_status='unresolved'),
+                               dict(candidate_ranks=[2,3]),dict(provisional=True)):
+                    self.assertFalse(report_roots(dict(raw,**change))['roots'])
+
     def test_short_service_window_does_not_disable_admission(self):
         from ccld.tests.test_exchange_proof import fixture
         cfg = Config(baseline_rounds=4, repeats=1, hang_s=3, window_s=.05)
