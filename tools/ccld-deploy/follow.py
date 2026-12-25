@@ -639,6 +639,7 @@ class Journal:
         # Sticky, bounded reason codes survive process restart. These are
         # independent of reader progress and of the number of faulty ranks.
         self.issues = set(self.old.get("coverage_issues", ())) - {"watch_not_drained"}
+        self.examples = dict(self.old.get("coverage_examples", {}))
         self.drops = dict(self.old.get("source_drops_by_node", {}))
         self.exchange_pending = {tuple(k) for k in self.old.get("exchange_pending", [])}
         self.gapped = set(self.old.get("gapped_domains", ()))
@@ -674,10 +675,14 @@ class Journal:
         if rolling.exchange_update(row, self.exchange_pending):
             self.ok = False
             self.issues.add("exchange_incomplete")
+            if "exchange_incomplete" not in self.examples:
+                self.examples["exchange_incomplete"] = rolling.coverage_example(row)
         category = row.get("category")
         if category in ("coverage_gap", "rank_liveness"):
             self.ok = False
             self.issues.add(category)
+            if category not in self.examples:
+                self.examples[category] = rolling.coverage_example(row)
             if row.get("comm_hash"):
                 self.gapped.add(row["comm_hash"])
 
@@ -799,6 +804,8 @@ class Journal:
         if state in ("draining", "stopped"):
             reasons.add("watch_not_drained")
         item["coverage_issues"] = sorted(reasons)
+        if self.examples:
+            item["coverage_examples"] = self.examples
         item["source_drops_by_node"] = self.drops
         item["node_seals"] = [getattr(r, "sealed", 0) for r in readers]
         item["drain_complete"] = bool(
@@ -1212,6 +1219,10 @@ def monitor(base, readers, log, cfg, period, stopped):
                         log.issues.add("exchange_incomplete")
                         log.ok = False
                     log.save("finished", readers, heads, engine, total, True)
+                    if not log.ok:
+                        print("CCLD_WATCH_COVERAGE", json.dumps(
+                            dict(issues=log.old["coverage_issues"], examples=log.examples,
+                                 drops=log.drops), sort_keys=True), file=sys.stderr)
                     print("CCLD_WATCH_FINISHED", log.rows, "coverage_ok", log.ok, flush=True)
                     return 0 if log.ok else 2
                 saving = time.monotonic_ns()

@@ -1185,6 +1185,35 @@ def exchange_gap(row):
              or row.get("unknown_edges", 0) or row.get("plan_coverage") == "incomplete"))
 
 
+def coverage_example(row):
+    """One small, locatable example per cause, without a peer matrix."""
+    return {k: row[k] for k in ("comm_hash", "op", "op_count", "reason",
+                                 "exchange_status", "plan_coverage", "peer_coverage",
+                                 "observed_directions", "expected_directions")
+            if row.get(k) is not None}
+
+
+def replay_issues(output, reports, excluded):
+    issues = {}
+    if excluded:
+        comm = min(excluded)
+        issues["excluded_domain"] = dict(comm_hash=comm, reason=excluded[comm])
+    for kind in ("source_drops", "rank_stream_losses"):
+        counts = {str(i): r[kind] for i,r in enumerate(reports) if r.get(kind)}
+        if counts:
+            issues[kind] = dict(by_node=counts)
+    for row in output:
+        if row.get("category") == "coverage_gap":
+            kind = "coverage_gap"
+        elif exchange_gap(row):
+            kind = "exchange_incomplete"
+        else:
+            continue
+        if kind not in issues:
+            issues[kind] = coverage_example(row)
+    return issues
+
+
 def exchange_update(row, pending):
     """Only final, matching evidence may retire a provisional online cut."""
     if row.get("category") != "exchange":
@@ -1431,9 +1460,12 @@ def review(base, n, extras, export=None):
                                roots=[], reason=reason))
         if clocks is not None:
             report["clock_evidence"] = clocks.status()
-        report["coverage_ok"] = not (excluded or report["source_drops"]
-            or any(r.get("rank_stream_losses") for r in reports)
-            or any(r.get("category") == "coverage_gap" or exchange_gap(r) for r in output))
+        issues = replay_issues(output, reports, excluded)
+        report["coverage_ok"] = not issues
+        if issues:
+            report["coverage_issues"] = sorted(issues)
+            report["coverage_examples"] = issues
+            print("CCLD_REPLAY_COVERAGE", json.dumps(issues, sort_keys=True), file=sys.stderr)
         post(base / ("retention-complete-domains.json" if args.complete_domains else "retention.json"), report)
         for line in format_rows(output, maps, args):
             print(line, flush=True)

@@ -335,6 +335,24 @@ def _report_roots(item):
             and item.get('method')=='ring_service_and_local_admission' and item.get('service_ballots')):
         kind='S2'
     elif (kind == 'undetermined' and item.get('candidate_kind')=='S1'
+            and item.get('admission_series') and item.get('entry_scope')=='fresh_admission'
+            and item.get('peer_coverage')=='complete' and item.get('exchange_status')=='consistent'
+            and not item.get('roots') and not item.get('stalled_edges')):
+        proof = item['admission_series']
+        src = proof['rank']
+        member = _rank_pairs(item).get(src)
+        if member is None or item.get('candidate_ranks') != [src]:
+            return item
+        vote = dict(local=src, member=member, support=len(proof['receivers']),
+                    total=proof['positive_peers'], basis='distinct_receivers_across_admissions')
+        return dict(item, kind='S1', root_kind='S1', roots=[src], global_roots=[member],
+                    compute_roots=[src], global_compute_roots=[member],
+                    attribution_status='inferred', global_observed_late_ranks=[member],
+                    inference=dict(method='repeated_admission_and_receiver_majority',
+                                   roles=dict(compute=vote),
+                                   before=dict(kind='undetermined', roots=[], global_roots=[])),
+                    rank_conclusion=f'多次独立晚到，且多数接收方观测到对应等待，推定全局 rank {member} 晚到。')
+    elif (kind == 'undetermined' and item.get('candidate_kind')=='S1'
             and item.get('entry_scope')=='fresh_admission' and item.get('receiver_ballots')
             and item.get('peer_coverage')=='complete' and item.get('exchange_status')=='consistent'):
         # A majority identifies the late participant. Only a separate,

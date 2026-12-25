@@ -1,10 +1,14 @@
 # CCL-D for RCCL
 
+> **本次升级**　从本分支 `98f5e8f` 升级，只需同步 `ccld/` 和 `tools/ccld-deploy/`，无需重编 RCCL。直接用 LD_PRELOAD 自动滚动采集时，请一并更新库旁的 `ccld-offline/rolling.py`。
+
+> **[连续弱 S1](tools/ccld-deploy/DEPLOYMENT.md#如何复核连续弱-s1)**　多次交换共同指向同一晚到 Rank 时，查看 `global_roots` 和 `attribution_status=inferred`。`admission_series` 列出支持这次推定的操作，不能把每一条都算作一次告警。回放返回 2 时，按[覆盖缺口排查步骤](tools/ccld-deploy/DEPLOYMENT.md#回放返回-2-时如何排查)检查 `coverage_issues` 和 `coverage_examples`。
+
 > **异常退出后的回放**　节点缺少 `status.json` 时，先用标准回放检查已提交的 SQLite 数据。即使覆盖不完整，也可能得到推定根因。下一次训练前请同步更新节点采集器和分析器。仅用 LD_PRELOAD 自动滚动采集时还需更新库旁的 `ccld-offline/`。详见[异常退出恢复步骤](tools/ccld-deploy/DEPLOYMENT.md#训练异常退出后保留已提交的证据)。
 
 > **[滚动 Watch 跨域追踪](tools/ccld-deploy/DEPLOYMENT.md#用滚动-watch-排查跨域等待)**　滚动 Watch 会分开保留入场晚到和通信服务阻塞的证据。使用原生 PP 收发记录时，按收发方向和对端序号核对。多域出现等待时，先看 `wait_chain` 的上游候选，再查各通信域的局部告警。
 
-> **[如何读取根因与晚到记录](tools/ccld-deploy/DEPLOYMENT.md#如何读取根因与晚到记录)**　从 `53271f6` 升级时同步更新 `ccld/` 和 `tools/ccld-deploy/` 即可，训练库无需重编。 `global_roots` 给出全局根因，`root_kind` 补充异常类别，`inferred` 标记多数证据推定。Ring 可由多数通道的双侧等待或排除入场影响后的连续证据提前定位 S2。MoE 中前序已结束、入场偏差独立且获多数接收端支持时，单次晚到也可推定。Watch 异常退出后先查 `drain_complete` 和 `coverage_issues`。`attributed_ops` 列出后续证据能够追认的操作。
+> **[如何读取根因与晚到记录](tools/ccld-deploy/DEPLOYMENT.md#如何读取根因与晚到记录)**　`global_roots` 给出全局根因，`root_kind` 补充异常类别，`inferred` 标记多数证据推定。Ring 可由多数通道的双侧等待或排除入场影响后的连续证据提前定位 S2。MoE 中前序已结束、入场偏差独立且获多数接收端支持时，单次晚到也可推定。Watch 异常退出后先查 `drain_complete` 和 `coverage_issues`。`attributed_ops` 列出后续证据能够追认的操作。
 
 > **跨机专家并行**　老版本若缺少通信计划分片采集，需升级并重新编译相应 RCCL 分支。支持分片的库可以沿用 RCCL 默认通道设置。
 
