@@ -1,6 +1,6 @@
 """Intra-communicator exchange observations. No inter-host clock subtraction."""
 import struct
-from collections import OrderedDict, defaultdict, deque
+from collections import OrderedDict, defaultdict, deque, namedtuple
 from statistics import median, quantiles
 
 
@@ -409,6 +409,9 @@ def _row(kind, comp, edges, evidence, *, provisional=False):
                 confirmation_basis=evidence, provisional=provisional)
 
 
+_Admission = namedtuple('_Admission', 'seq src stamp duration growth votes active before load')
+
+
 class ExchangeTracker:
     """State is scoped to one communicator generation."""
     def __init__(self,cfg):
@@ -466,6 +469,14 @@ class ExchangeTracker:
                   if stamps[-1] > x.seq-self.width}
         if recent:
             current['fresh'] = recent
+        # An episode belongs to one generation, operation and clock cohort.
+        # Carry it only over contiguous, complete predecessor boundaries.
+        if prev.get('op') == x.op and prev.get('onsets'):
+            current['onsets'] = {h: pair for h,pair in prev['onsets'].items()
+                                 if x.seq - pair[1] < self.width}
+        if prev.get('op') == x.op and prev.get('episodes'):
+            current['episodes'] = {h: batch for h,batch in prev['episodes'].items()
+                                   if x.seq - batch[-1].seq < self.width}
         # Partition by registered clock domain, never by rank arithmetic.
         # Nonlocal participants still contribute to the global service and
         # predecessor checks. Only same-clock witnesses can certify overlap.
@@ -488,7 +499,7 @@ class ExchangeTracker:
         t = starts[src]
         # Relative launch intervals cancel an inherited offset. A full
         # drain provides an independent reference even for periodic delays.
-        if t - max(end[src], max(starts[r] for r in others)) <= gate and not late:
+        if t - max(end[src], max(starts[r] for r in others)) <= self.floor and not late:
             return
         def fresh(r, peers):
             cadence = [starts[j]-old[j] for j in peers]
@@ -527,35 +538,67 @@ class ExchangeTracker:
                 local_proof.pop(str(r),None)
                 certificates.pop(str(r),None)
         residual = min(gain, t-max(end[src], max(starts[r] for r in others)))
-        if residual <= gate:
+        if residual <= self.floor:
             return
         if src in late:
             # A fresh admission can also be confirmed by the independent
             # historical detector. Preserve earlier receiver votes for this
             # exact source instead of losing them when the detector changes.
-            if (src in recent and len(recent[src]) < self.repeats and
+            if (residual > gate and src in recent and len(recent[src]) < self.repeats and
                     late[src] < self.hang and len(late) == 1):
                 current.setdefault('prior_ballots', {})[src] = recent[src][-1]
             return
         obs = x.probe
-        votes, eligible = [], 0
+        votes, active, overlap = [], set(), {}
         for r in others:
             size, wait, _, parts = obs.terminal[r,2*src+1]
             if not size:
                 continue
-            eligible += 1
-            if obs.ends[r] < t or t-end[r] <= gate:
+            active.add(r)
+            if obs.ends[r] < t or t-end[r] <= self.floor:
                 continue
             controls = [w for j in others if j != r
                         for b,w,_,k in (obs.terminal[r,2*j+1],) if b and k == parts]
             if len(controls) >= 2 and wait > self.factor*max(controls):
-                votes.append(r)
-        if len(votes) < 2 or 2*len(votes) <= eligible:
+                overlap[r] = min(residual, t-end[r])
+                if t-end[r] > gate:
+                    votes.append(r)
+        # Weak fragments are evidence, not propagation edges. Each interval
+        # begins after the sender's preceding completion and all peer launches.
+        # Clip it to the overlap supported by at least two independent receivers.
+        # Clearing a queue need not clear a participant's phase offset.
+        # Keep separation growth as an independent check. A peer wave
+        # wider than the measured delay is not an isolated admission.
+        last = max(starts[r] for r in others)
+        prior = max(0, old[src] - max(old[r] for r in others))
+        growth = min(residual, t - last - prior)
+        if (len(overlap) >= 2 and prev.get('load') and current.get('load')
+                and residual > last-min(starts[r] for r in others)):
+            host = self.hosts[src]
+            batch = current.setdefault('episodes', {}).get(host, ())
+            if batch and (batch[-1].src != src or batch[-1].stamp > end[src]):
+                batch = ()
+            batch = [p for p in batch if x.seq-p.seq < self.width]
+            duration = sorted(overlap.values())[-2]
+            batch.append(_Admission(x.seq, src, t, duration, min(duration, growth),
+                                    set(overlap), active, prev['load'], current['load']))
+            current['episodes'][host] = batch[-max(1, 65536//x.n):]
+        eligible = len(active)
+        if residual <= gate or len(votes) < 2 or 2*len(votes) <= eligible:
             return
         stamps = [q for q in recent.get(src,()) if x.seq-q < self.width] + [x.seq]
         recent[src] = stamps[-self.repeats:]
         current['fresh'] = recent
-        if len(stamps) < self.repeats:
+        # A repeated lag after a queue drain can be the same phase offset.
+        # Require a widening at least once. Carry its original ordinal over
+        # confirmations without letting unchanged offsets renew its lifetime.
+        host = self.hosts[src]
+        onsets = current.setdefault('onsets', {})
+        if growth > self.floor:
+            onsets[host] = (src, x.seq)
+        elif host in onsets and onsets[host][0] != src:
+            del onsets[host]
+        if len(stamps) < self.repeats or host not in onsets:
             # A receiver quorum establishes who arrived late, independently
             # of how often the slowdown must repeat before it is actionable.
             current.setdefault('receiver_ballots', {})[str(src)] = dict(
@@ -577,14 +620,53 @@ class ExchangeTracker:
         uncertain.pop(src,None)
         local_proof[str(src)] = dict(basis='fresh_admission_and_receiver_contrast',
                                      receivers=sorted(votes), operations=recent[src],
+                                     onset_op_count=onsets[host][1],
                                      positive_peers=eligible, fresh_excess_ns=int(residual))
+
+    def _series(self, current, uncertain, ambiguous):
+        """Resolve one existing candidate. A persistent offset alone contributes zero."""
+        if len(uncertain) != 1 or ambiguous:
+            return
+        src = next(iter(uncertain))
+        batch = current.get('episodes', {}).get(self.hosts.get(src), ())
+        if len(batch) < self.repeats or batch[-1][:2] != (current['seq'], src):
+            return
+        anchor = batch[-1]
+        def comparable(a, b):
+            return 0 < min(a, b) and max(a, b) <= self.factor * min(a, b)
+        batch = [p for p in batch if comparable(p.before, anchor.before)
+                 and comparable(p.load, anchor.load)]
+        if len(batch) < self.repeats:
+            return
+        # Do not count the same receiver twice. Zero-byte pairs do not vote.
+        votes = set().union(*(p.votes for p in batch))
+        active = set().union(*(p.active for p in batch))
+        # A last-ballot event already used the current interval to trigger
+        # the vote. Its independent time certificate must come from earlier
+        # operations. A disputed historical gap has no such ballot.
+        ballot = str(src) in current.get('receiver_ballots', {})
+        support = batch[:-1] if ballot else batch
+        credit = sum(p.duration for p in support)
+        if (2*len(votes) <= len(active) or credit <= self.factor*self.floor
+                or not any(p.growth > self.floor for p in support)):
+            return
+        return dict(rank=src, operations=[p.seq for p in batch],
+                    residual_ns=[int(p.duration) for p in batch],
+                    witnesses=[sorted(p.votes) for p in batch],
+                    receivers=sorted(votes), positive_peers=len(active),
+                    independent_ns=int(credit), threshold_ns=int(self.factor*self.floor))
 
     def finish(self, x):
         n, obs = x.n, x.probe
         baseline = self.baselines.setdefault(x.op, deque(maxlen=self.width))
         spans = {r: obs.ends[r]-x.starts[r] for r in x.starts}
         prev = self.predecessors.pop(x.seq-1, None)
-        current = dict(seq=x.seq, starts=x.starts, ends=obs.ends, path=[], roots=[], active=obs.active,
+        # Reuse the exact receiver summary already built for baselines.
+        # A small control transfer preceding a bulk exchange changes its
+        # scheduling context, even with an identical communicator and op.
+        obs.receiver_controls = _receiver_controls(obs)
+        load = max((v[2] for v in _RECEIVER.iter_unpack(obs.receiver_controls)), default=0)
+        current = dict(seq=x.seq, op=x.op, load=load, starts=x.starts, ends=obs.ends, path=[], roots=[], active=obs.active,
                          queued=obs.queued, lanes=set(range(n)), truncated=False)
 
         self.predecessors[x.seq] = current
@@ -723,6 +805,7 @@ class ExchangeTracker:
         _,stuck = obs.held(self.hang,set())
         stuck.intersection_update(edges)
         if late or edges:
+            current.pop('episodes', None)
             if stuck:
                 kind = 'H3'
             elif late and max(late.values()) >= self.hang:
@@ -766,6 +849,7 @@ class ExchangeTracker:
             overlap = sorted(r for r,q in queue.items() if r in prev['lanes'] and
                              q > queue_limit and spans[r] > queue_limit)
             if overlap:
+                current.pop('episodes', None)
                 observed = [r for r in overlap if
                             prev['active'].get(r,0) > x.starts[r] or
                             prev['queued'].get(r,0) > x.starts[r] and
@@ -783,6 +867,14 @@ class ExchangeTracker:
         if uncertain:
             # Keep the observation, but do not teach a disputed excursion as
             # normal, advance its propagation chain or assign a rank as root.
+            proof = self._series(current, uncertain, ambiguous)
+            if proof:
+                return dict(kind='undetermined', roots=[], candidate_kind='S1',
+                            candidate_ranks=sorted(uncertain), entry_scope='fresh_admission',
+                            admission_series=proof, receiver_ballots=current.get('receiver_ballots', {}),
+                            admission_reference_count=len(support_values),
+                            entry_excess_ms={str(r):v/1e6 for r,v in uncertain.items()},
+                            reason='independent late entries with reciprocal waits')
             if current.get('receiver_ballots'):
                 return dict(kind='undetermined', roots=[], candidate_kind='S1',
                             candidate_ranks=sorted(uncertain), entry_scope='fresh_admission',
