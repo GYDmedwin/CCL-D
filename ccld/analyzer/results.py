@@ -724,7 +724,10 @@ def compact(row):
     for k in ('inference', 'reason', 'baseline_warning', 'entry_check', 'evidence_scope', 'method', 'provisional', 'confirmation_basis', 'input_origin', 'input_boundary', 'service_status',
               'verified_condition', 'confirmed_kind', 'confirmed_at_op', 'corroborates_op', 'confirmed_prior_ops',
               'entry_scope', 'service_scope', 'service_confirmed', 'admission_status',
-              'admission_proof', 'detection_scope'):
+              'admission_proof', 'detection_scope', 'predecessor_op_count',
+              'predecessor_local_end_verified', 'predecessor_evidence',
+              'observed_receivers', 'active_receivers', 'isolated_receivers', 'expected_receivers',
+              'process_exit_verified', 'recovered_prefix', 'missing_status_nodes', 'unsealed_nodes'):
         if k in row:
             header[k] = row[k]
     for k in ('compute_candidates', 'candidate_ranks', 'missing_ranks', 'unknown_ranks',
