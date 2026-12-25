@@ -116,6 +116,8 @@ srun --nodes=2 --ntasks=2 --ntasks-per-node=1 --export=ALL \
 
 ## 训练结束后复查
 
+**异常退出后的回放**　节点缺少 `status.json` 时，先用标准回放检查已提交的 SQLite 数据。即使覆盖不完整，也可能得到推定根因。下一次训练前请同步更新节点采集器和分析器。仅用 LD_PRELOAD 自动滚动采集时还需更新库旁的 `ccld-offline/`。详见[异常退出恢复步骤](tools/ccld-deploy/DEPLOYMENT.md#训练异常退出后保留已提交的证据)。
+
 正常封存的滚动作业可直接回放，传入包含所有节点数据的作业目录，无需把 `recent.sqlite` 转为 `.ccldbin`。`CCLD_RUN` 指向原作业，输出写到旁边尚不存在的新目录。
 
 ```bash

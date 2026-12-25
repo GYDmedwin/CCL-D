@@ -291,6 +291,52 @@ def rank_stream_lost_record(identity, op_count, exited, host=b"", *, partial=Fal
     return bytes(record)
 
 
+async def _watch_rank_owner(writer, process):
+    """Release a fork-held socket only after verified owner death and RX drain."""
+    loop = asyncio.get_running_loop()
+    fd = None
+    try:
+        if hasattr(os, 'pidfd_open'):
+            try:
+                fd = os.pidfd_open(process[0])
+                ready = asyncio.Event()
+                loop.add_reader(fd, ready.set)
+            except (OSError, NotImplementedError):
+                if fd is not None:
+                    os.close(fd)
+                    fd = None
+            else:
+                try:
+                    # Recheck the start time after opening, including PID reuse.
+                    if not process_exited(process):
+                        await ready.wait()
+                finally:
+                    loop.remove_reader(fd)
+        while not process_exited(process):
+            await asyncio.sleep(.05)
+        # The transport may be paused for StreamReader backpressure. Wait
+        # for it to consume the kernel queue. close() then feeds EOF *after*
+        # already buffered data, including a normal communicator end.
+        stream = writer.get_extra_info('socket')
+        if stream is None or writer.is_closing():
+            return
+        with socket.fromfd(stream.fileno(), socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            while not writer.is_closing():
+                try:
+                    if not probe.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT):
+                        return  # natural EOF
+                except BlockingIOError:
+                    writer.close()
+                    return
+                await asyncio.sleep(.001)
+    except OSError:
+        # Normal transport teardown can race the notification.
+        return
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 async def receive_rank(reader, writer, buffer):
     if buffer.pathvector is not None:
         # Retain the queried socket option for audit. Linux AF_UNIX stream
@@ -309,6 +355,7 @@ async def receive_rank(reader, writer, buffer):
                 options[f"errno_{error.errno}"] += 1
     buffer.active += 1
     process = peer_process(writer)
+    owner = asyncio.create_task(_watch_rank_owner(writer, process)) if process is not None else None
     ranks = {}
     seen = False
     try:
@@ -385,6 +432,10 @@ async def receive_rank(reader, writer, buffer):
     except (OSError, ValueError, asyncio.IncompleteReadError):
         buffer.failed += 1
     finally:
+        if owner is not None:
+            owner.cancel()
+            with suppress(asyncio.CancelledError):
+                await owner
         buffer.active -= 1
         if process is not None:
             for identity in ranks:

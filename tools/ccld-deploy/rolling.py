@@ -591,7 +591,7 @@ class Window:
             )
             # Publish the immutable manifest before readers can observe
             # the terminal SQL commit. A failed rename rolls the seal back.
-            # Replay requires both the manifest and the matching DB seal.
+            # Full coverage requires both the manifest and the matching DB seal.
             if publish is not None:
                 publish(result)
         db.close()
@@ -606,11 +606,14 @@ def _death_notification(selector, process, handles):
     """
     if process is None or not hasattr(os, "pidfd_open"):
         return None
+    handle = None
     try:
         handle = handles.enter_context(os.fdopen(os.pidfd_open(process[0]), 'rb', buffering=0))
         selector.register(handle, selectors.EVENT_READ, "exit")
         return handle
     except (OSError, ValueError):
+        if handle is not None:
+            handle.close()
         return None
 
 
@@ -640,14 +643,25 @@ def receive_frames(sockpath, stopped, emit, *, publish_ready=False):
         print("CCLD_OFFLINE_READY", flush=True)
         active = {}
         closing = []
+        # Watch the original SO_PEERCRED owner as soon as the connection is
+        # accepted. fork() can keep the socket open after this process exits.
+        by_handle, by_peer, polling = {}, {}, set()
+        next_poll = 0.0
         host = socket.gethostname().encode()[:63]
         deadline = None
         retry = 0.001
+
+        def disarm(peer):
+            polling.discard(peer)
+            handle = by_peer.pop(peer, None)
+            if handle is not None:
+                del by_handle[handle]
+                sel.unregister(handle)
+                handle.close()
+
         while True:
             if stopped() and deadline is None:
                 deadline = time.monotonic() + 10
-            # On kernels without pidfds, retry only outstanding EOFs.
-            # Exponential backoff is an I/O policy, never a fault threshold.
             waiting = any(item[-1] is None for item in closing)
             events = sel.select(retry if waiting else 0.05)
             retry = min(0.05, retry * 2) if waiting and not events else 0.001
@@ -667,52 +681,97 @@ def receive_frames(sockpath, stopped, emit, *, publish_ready=False):
                 break
             if deadline and now > deadline:
                 raise ValueError("Offline streams did not drain")
+            # A pidfd and its socket can be ready in the same poll. Handle
+            # each stream once and only mark loss after draining queued bytes.
+            dead = set()
+            ready = {}
+            if polling and now >= next_poll:
+                next_poll = now + 0.05
+                for peer in polling:
+                    if process_exited(active[peer][2]):
+                        dead.add(peer)
             for key, _ in events:
                 if key.data == "exit":
+                    peer = by_handle.get(key.fileobj)
+                    if peer is not None:
+                        disarm(peer)
+                        if process_exited(active[peer][2]):
+                            dead.add(peer)
+                        else:
+                            polling.add(peer)
                     continue
                 peer = key.fileobj
                 if peer is srv:
                     stream, _ = srv.accept()
-                    active[stream] = (b"", False, peer_process(stream), {})
+                    stream.setblocking(False)
+                    process = peer_process(stream)
+                    active[stream] = (b"", False, process, {})
                     sel.register(stream, selectors.EVENT_READ)
-                    continue
-                block = peer.recv(128 * SIZE)
-                tail, seen, process, ranks = active[peer]
-                if not block:
-                    require(seen and (not tail or ranks), "Interrupted or unregistered socket stream")
-                    if ranks:
-                        if process is not None and not process_exited(process):
-                            notice = _death_notification(sel, process, handles)
-                            closing.append((process, ranks, now + 1, bool(tail), notice))
-                            retry = 0.001
+                    if process is not None:
+                        notice = _death_notification(sel, process, handles)
+                        if notice is None:
+                            polling.add(stream)
                         else:
-                            # Capture the proven loss now, before waiting for
-                            # an unrelated peer to flush its last snapshot.
-                            emit(b"".join(rank_stream_lost_record(identity, op, process is not None,
-                                                               host, partial=bool(tail))
-                                          for identity, op in ranks.items()))
-                            emit(None)
-                    sel.unregister(peer)
-                    del active[peer]
-                    peer.close()
+                            by_handle[notice] = stream
+                            by_peer[stream] = notice
+                            # The PID might already have been reused between
+                            # reading peer credentials and opening the pidfd.
+                            if process_exited(process):
+                                disarm(stream)
+                                dead.add(stream)
                     continue
-                buf = tail + block
-                if not seen and len(buf) >= len(PREFACE):
-                    if buf.startswith(PREFACE):
-                        buf = buf[len(PREFACE):]
-                    seen = True
-                end = len(buf) // SIZE * SIZE
-                for kind, comm, op, rank, world in IDENTITY.iter_unpack(memoryview(buf)[:end]):
-                    identity = (comm, rank, world)
-                    if kind == 1:
-                        ranks[identity] = 0
-                    elif kind == 8:
-                        ranks.pop(identity, None)
-                    elif identity in ranks and not op >> 63:
-                        ranks[identity] = max(ranks[identity], op)
-                if end:
-                    emit(buf[:end])
-                active[peer] = (buf[end:], seen, process, ranks)
+                ready[peer] = None
+            for peer in dead:
+                ready[peer] = None
+            for peer in ready:
+                while True:
+                    tail, seen, process, ranks = active[peer]
+                    try:
+                        block = peer.recv(128 * SIZE)
+                    except BlockingIOError:
+                        if peer not in dead:
+                            break
+                        # Owner exit proved independently. No more owner bytes
+                        # can arrive, even if idle children retain a descriptor.
+                        block = b""
+                    if not block:
+                        disarm(peer)
+                        require(seen and (not tail or ranks), "Interrupted or unregistered socket stream")
+                        if ranks:
+                            if process is not None and not process_exited(process):
+                                notice = _death_notification(sel, process, handles)
+                                closing.append((process, ranks, now + 1, bool(tail), notice))
+                                retry = 0.001
+                            else:
+                                # Capture the proven loss now, before waiting for
+                                # an unrelated peer to flush its last snapshot.
+                                emit(b"".join(rank_stream_lost_record(identity, op, process is not None,
+                                                                   host, partial=bool(tail))
+                                              for identity, op in ranks.items()))
+                                emit(None)
+                        sel.unregister(peer)
+                        del active[peer]
+                        peer.close()
+                        break
+                    buf = tail + block
+                    if not seen and len(buf) >= len(PREFACE):
+                        if buf.startswith(PREFACE):
+                            buf = buf[len(PREFACE):]
+                        seen = True
+                    end = len(buf) // SIZE * SIZE
+                    for kind, comm, op, rank, world in IDENTITY.iter_unpack(memoryview(buf)[:end]):
+                        identity = (comm, rank, world)
+                        if kind == 1:
+                            ranks[identity] = 0
+                        elif kind == 8:
+                            ranks.pop(identity, None)
+                        elif identity in ranks and not op >> 63:
+                            ranks[identity] = max(ranks[identity], op)
+                    if end:
+                        emit(buf[:end])
+                    active[peer] = (buf[end:], seen, process, ranks)
+                    if peer not in dead:
+                        break
             if not events:
                 emit(None)
 
@@ -940,36 +999,72 @@ def unsafe_streams(db, count):
     return keys
 
 
-def readers(base, n, stack, excluded=None, *, workers=1):
+def _sqlite_evidence(db, node, stopped=False):
+    """Read only facts provable from a single committed snapshot.
+
+    Do not manufacture a status file, counts of evicted records, or a
+    retention policy. A missing sidecar is permanently a coverage gap.
+    """
+    pulse, = db.execute("SELECT epoch,head,evicted,unsafe,drops,sealed FROM pulse")
+    epoch, head, evicted, unsafe, drops, sealed = pulse
+    interrupted = stopped and sealed in (0, -1)
+    require((sealed == 1 or interrupted) and epoch and head > 0 and 0 <= evicted <= head
+            and unsafe == 0 and drops == 0,
+            f"node {node} missing status.json without a clean SQLite seal")
+    for table in ("parts", "meta"):
+        lo, hi = db.execute(f"SELECT min(part),max(part) FROM {table}").fetchone()
+        require(lo is None or 0 < lo <= hi <= head, f"node {node} invalid committed range")
+    streams, ends = stream_manifest(db)
+    open_keys = streams.keys() - ends.keys()
+    require(streams and (not open_keys or interrupted) and (sealed != -1 or open_keys),
+            f"node {node} missing status.json with inconsistent stream boundaries")
+    origin = {k: (seq, ts) for k, seq, ts in db.execute("SELECT comm,seq,ts FROM anchors")}
+    return dict(missing_status_node=node, watch_head=head, source_drops=drops,
+                sqlite_seal=sealed, open_keys=sorted(open_keys),
+                ambiguous_streams=[], streams=len(streams), unfinished_streams=len(open_keys),
+                rank_stream_losses=sum(v == 11 for v in ends.values()),
+                cuts=dict(db.execute("SELECT k,cut FROM cuts")), origin=origin)
+
+
+def status_gap(nodes, interrupted=()):
+    return dict(category="coverage_gap", kind="undetermined", roots=[],
+                coverage_ok=False, missing_status_nodes=nodes, unsealed_nodes=list(interrupted),
+                reason="missing status.json; using verified committed SQLite evidence only")
+
+
+def readers(base, n, stack, excluded=None, *, workers=1, stopped=False):
     """Check sealed stores in node order. Only explicit replay opts into parallel I/O."""
     require(n > 0, "No registered streams")
     require(type(workers) is int and workers > 0, "Invalid replay worker count")
     width = min(n, workers, 8) if sqlite3.threadsafety else 1
-    first = json.loads((base / "rolling/node-0/status.json").read_text())
-
     def check(i, owner):
         folder = base / "rolling" / f"node-{i}"
-        rep = first if i == 0 else json.loads((folder / "status.json").read_text())
-        require(
-            rep["version"] == 2
-            and rep["cfg"] == first["cfg"]
-            and rep["received"]
-            and rep["streams"],
-            f"node {i} missing records or different settings",
-        )
-        if excluded is None:
-            require(
-                not rep["ambiguous_streams"] and not rep["unfinished_streams"],
-                f"node {i} interrupted or ambiguous stream, no automatic attribution",
-            )
         path = (folder / "recent.sqlite").absolute()
-        require(path.stat().st_size == rep["db_bytes"], "Truncated store")
+        status = folder / "status.json"
+        try:
+            rep = json.loads(status.read_text())
+        except FileNotFoundError:
+            # Only absence permits recovery. A damaged or contradictory
+            # manifest must still fail the existing integrity checks.
+            require(not status.is_symlink() and (stopped or not (base / f"collector-failed-{i}").exists())
+                    and not any(Path(str(path) + ext).exists() for ext in ("-journal", "-wal", "-shm")),
+                    f"node {i} interrupted store; use recover.py on a stopped copy")
+            rep = None
+        else:
+            require(isinstance(rep, dict) and rep["version"] == 2 and rep["received"]
+                    and rep["streams"], f"node {i} missing records or different settings")
+            if excluded is None:
+                require(not rep["ambiguous_streams"] and not rep["unfinished_streams"],
+                        f"node {i} interrupted or ambiguous stream, no automatic attribution")
+            require(path.stat().st_size == rep["db_bytes"], "Truncated store")
         db = owner.enter_context(contextlib.closing(sqlite3.connect(
             path.as_uri() + "?mode=ro", uri=True, check_same_thread=width == 1)))
         # The caller takes exclusive ownership of this same open snapshot
         # after the future completes. Never re-open between integrity and seal.
         db.execute("BEGIN")
         require(db.execute("PRAGMA quick_check").fetchone() == ("ok",), "Damaged offline store")
+        if rep is None:
+            return db, _sqlite_evidence(db, i, stopped)
         require(
             db.execute("SELECT count(*) FROM parts").fetchone()[0] == rep["parts"],
             "Segment count changed",
@@ -1007,7 +1102,12 @@ def _merge_readers(checked, excluded):
     registered = collections.defaultdict(set)
     reports = []
     seen = set()
+    cfg = None
     for i, (db, rep) in enumerate(checked):
+        if "missing_status_node" not in rep:
+            if cfg is None:
+                cfg = rep["cfg"]
+            require(isinstance(cfg, dict) and rep["cfg"] == cfg, f"node {i} missing records or different settings")
         reports.append(rep)
         bound = dict(db.execute("SELECT k,cut FROM cuts"))
         require(bound == rep["cuts"], "Retention boundary mismatch")
@@ -1028,7 +1128,7 @@ def _merge_readers(checked, excluded):
                 and (unsafe_keys is None or unsafe_keys == set(rep["ambiguous_streams"]))
                 and len(streams) == rep["streams"] and len(unfinished) == rep["unfinished_streams"]
                 and len(losses) == rep.get("rank_stream_losses", 0)
-                and sealed == (-1 if unfinished or ambiguous else 1),
+                and sealed == rep.get("sqlite_seal", -1 if unfinished or ambiguous else 1),
                 f"node {i} terminal manifest or seal mismatch")
         if excluded is not None:
             for key in sorted(unfinished | ambiguous | losses):
@@ -1122,6 +1222,8 @@ def review(base, n, extras, export=None):
     add_output_arguments(p)
     p.add_argument("--complete-domains", action="store_true",
                    help="replay only verified complete domains of a closed archive; gaps still return 2")
+    p.add_argument("--recover-stopped", action="store_true",
+                   help="allow committed evidence from a stopped private copy with a missing node manifest")
     args = p.parse_args(["--baseline-ms", "1", "--baseline-scope", "signature", *extras])
     cfg = a.decision_config(p, args, True)
     maps = RankMaps(args.rank_map)
@@ -1132,17 +1234,41 @@ def review(base, n, extras, export=None):
     }
     with contextlib.ExitStack() as stack:
         excluded = {}
-        dbs, cuts, world, reports = readers(base, n, stack, excluded if args.complete_domains else None)
+        # Never infer a stopped job from a silent writer. A launcher publishes
+        # finished.json only after every node stopped its collector. For a
+        # killed launcher the operator can explicitly supply a stopped copy.
+        stopped = args.recover_stopped
+        if (not stopped and not export and (base / "finished.json").is_file()
+                and any(not (base / "rolling" / f"node-{i}" / "status.json").exists() for i in range(n))):
+            try:
+                done = json.loads((base / "finished.json").read_text())
+            except (OSError, ValueError):
+                done = None
+            codes = done.get("training_exit_codes") if isinstance(done, dict) else None
+            stopped = isinstance(codes, list) and len(codes) == n and all(type(c) is int for c in codes)
+        dbs, cuts, world, reports = readers(base, n, stack, excluded if args.complete_domains else None,
+                                           stopped=stopped and not export)
         from rolling_clock import load_history
         clocks = load_history(dbs)
         report["complete_domains_only"] = args.complete_domains
-        report["pressure_evictions"] = sum(x["pressure_evictions"] for x in reports)
+        missing = [x["missing_status_node"] for x in reports if "missing_status_node" in x]
+        interrupted = [i for i in missing if reports[i]["sqlite_seal"] != 1]
+        open_ranks = collections.defaultdict(set)
+        for i in interrupted:
+            for key in reports[i]["open_keys"]:
+                comm, rank = key.split("/")
+                open_ranks[comm].add(int(rank))
+        if missing:
+            report["unsealed_nodes"] = interrupted
+            require(not export, "Missing status.json; refusing full export")
+            report["missing_status_nodes"] = missing
+        report["pressure_evictions"] = None if missing else sum(x["pressure_evictions"] for x in reports)
         report["source_drops"] = sum(x["source_drops"] for x in reports)
         if export:
             export.mkdir(mode=0o700, parents=True, exist_ok=False)
         anchors = {k: v for row in reports for k, v in row.get("origin", {}).items()}
         total = 0
-        output = []
+        output = [status_gap(missing, interrupted)] if missing else []
         for c in sorted(world):
             if c in excluded:
                 report["communicators"][c] = {"incomplete": True, "members": world[c]}
@@ -1256,6 +1382,7 @@ def review(base, n, extras, export=None):
             # This analyzer runs in a dedicated CLI process. Keep the stock detector and only
             # restore rank-0's window phase. Never reuse an anchor for a different warmup policy.
             first_result = len(output)
+            recover_ranks = open_ranks.get(c)
             anchor = anchors.get(c)
             if anchor and cuts[c] and not cfg.slow_warmup_ops:
                 stock = a.SlowWindows
@@ -1268,11 +1395,21 @@ def review(base, n, extras, export=None):
                 item["origin_op"] = anchor[0]
                 a.SlowWindows = AnchoredWindows
                 try:
-                    output.extend(a.analyze(rows, cfg, rank_maps=maps, clocks=clocks))
+                    output.extend(a.analyze(rows, cfg, rank_maps=maps, clocks=clocks,
+                                            interrupted_ranks=recover_ranks))
                 finally:
                     a.SlowWindows = stock
             else:
-                output.extend(a.analyze(rows, cfg, rank_maps=maps, clocks=clocks))
+                output.extend(a.analyze(rows, cfg, rank_maps=maps, clocks=clocks,
+                                            interrupted_ranks=recover_ranks))
+            if recover_ranks:
+                # Report diagnosis and the extent of the available evidence
+                # independently. An inferred sender does not certify coverage.
+                item["incomplete"] = True
+                item["unfinished_ranks"] = sorted(recover_ranks)
+                for row in output[first_result:]:
+                    row["coverage_ok"] = False
+                    row["recovered_prefix"] = True
             if exchange_records:
                 item["exchange_coverage_ok"] = not any(exchange_gap(x) for x in output[first_result:])
                 if not item["exchange_coverage_ok"]:
