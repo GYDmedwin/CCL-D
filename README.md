@@ -114,6 +114,8 @@ srun --nodes=2 --ntasks=2 --ntasks-per-node=1 --export=ALL \
 
 **训练进程退出后**，若看到 `kind=rank_exit`、`root_kind=H1`，先核对退出进程与首次缺席的通信。使用滚动 Watch 时，检查 `watch-status.json` 中的 `drain_complete` 和 `coverage_ok`，前者说明是否读到末批，后者说明证据覆盖是否完整。即使已读完，进程退出仍可能造成证据缺口。请保留整个作业目录，按[异常退出恢复步骤](tools/ccld-deploy/DEPLOYMENT.md#训练异常退出后保留已提交的证据)处理。
 
+**[连续弱 S1](tools/ccld-deploy/DEPLOYMENT.md#如何复核连续弱-s1)**　多次交换共同指向同一晚到 Rank 时，查看 `global_roots` 和 `attribution_status=inferred`。`admission_series` 列出支持这次推定的操作，不能把每一条都算作一次告警。回放返回 2 时，按[覆盖缺口排查步骤](tools/ccld-deploy/DEPLOYMENT.md#回放返回-2-时如何排查)检查 `coverage_issues` 和 `coverage_examples`。
+
 ## 训练结束后复查
 
 **异常退出后的回放**　节点缺少 `status.json` 时，先用标准回放检查已提交的 SQLite 数据。即使覆盖不完整，也可能得到推定根因。下一次训练前请同步更新节点采集器和分析器。仅用 LD_PRELOAD 自动滚动采集时还需更新库旁的 `ccld-offline/`。详见[异常退出恢复步骤](tools/ccld-deploy/DEPLOYMENT.md#训练异常退出后保留已提交的证据)。
@@ -129,7 +131,7 @@ python3 "$KIT/follow.py" "$CCLD_RUN" --replay-to "$out"
 
 ## 升级与版本来源
 
-- 从本分支 `f2a18af` 升级到 `350ce2f` 的 Watch 与归因修复时，下一次作业前同步更新 `ccld/` 和 `tools/ccld-deploy/` 即可，无需重编 RCCL。启用过可选批量解码扩展的分析主机请按[升级说明](tools/ccld-deploy/DEPLOYMENT.md#如何读取根因与晚到记录)重建扩展。
+- 从本分支 `ba2e095` 升级，只需同步 `ccld/` 和 `tools/ccld-deploy/`，无需重编 RCCL。直接用 LD_PRELOAD 自动滚动采集时，请一并更新库旁的 `ccld-offline/rolling.py`。历史作业只需更新回放端。参见[升级说明](tools/ccld-deploy/DEPLOYMENT.md#如何读取根因与晚到记录)。
 - 更早的库若缺少所需的原生采集能力，例如[跨机专家交换分片](tools/ccld-deploy/DEPLOYMENT.md#跨机专家并行)，需重编并在所有训练节点同步部署。更新分析器无法补回未采集的记录。
 
 更多诊断选项见[单次慢故障确认](tools/ccld-deploy/DEPLOYMENT.md#单次慢故障的独立确认)、[批量解码](tools/ccld-deploy/DEPLOYMENT.md#批量解码快照)和[多通信域并行分析](tools/ccld-deploy/DEPLOYMENT.md#在线多通信域的并行分析)。

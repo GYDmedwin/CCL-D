@@ -1,6 +1,6 @@
 # CCL-D 与海光 RCCL 2.27.7
 
-> **跨机专家并行**　[升级与结果解读](tools/ccld-deploy/DEPLOYMENT.md#跨机专家并行)。请在下一次训练前重新编译同分支的 RCCL 采集库，更新节点工具和分析器。使用逐对端采集时，保留 RCCL 默认通道设置即可。H2 结果行会直接给出优先核查的 Rank 和冲突字节数。
+> **跨机专家并行**　[升级与结果解读](tools/ccld-deploy/DEPLOYMENT.md#跨机专家并行)。从本分支 `ba2e095` 升级，只需同步 `ccld/` 和 `tools/ccld-deploy/`，无需重编 RCCL。直接用 LD_PRELOAD 自动滚动采集时，请一并更新库旁的 `ccld-offline/rolling.py`。早期库若缺少原生交换分片采集，则需要重新编译。使用逐对端采集时，保留 RCCL 默认通道设置即可。H2 结果行会直接给出优先核查的 Rank 和冲突字节数。
 
 > [RCCL AlltoAll 和 AlltoAllv 对账](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
 

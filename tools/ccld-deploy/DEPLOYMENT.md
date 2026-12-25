@@ -7,11 +7,11 @@ RCCL 2.27.7 · DTK 26.10 · `rccl-dtk2610` · 2026-12-25
 
 ## 如何读取根因与晚到记录
 
-**从上一个版本升级。** 从本分支 `296477d` 升级时，沿用原来的 `librccl.so.1` 和批量解码扩展即可。历史作业只需更新回放端。下一次训练前，同步更新每台节点和分析主机的 `ccld/`、`tools/ccld-deploy/`。不要在作业运行中替换脚本。
+**从本分支 `ba2e095` 升级。** 原有 `librccl.so.1` 和批量解码扩展可继续使用。复查历史作业只需更新回放端的 `ccld/` 与 `tools/ccld-deploy/`。下次训练前将这两个目录同步到分析主机和各训练节点，按原命令启动。作业运行期间请保留当前脚本。
 
-**仅用 LD_PRELOAD 自动滚动采集时**，还要把 `tools/ccld-deploy/rolling.py` 和 `ccld/tools/live_transport.py` 分别更新到训练库旁的 `ccld-offline/rolling.py` 和 `ccld-offline/ccld/tools/live_transport.py`。这样即使数据加载子进程仍持有连接，采集器也能跟踪原训练进程退出，并读完已入队的数据。只更新中央分析器无法补录此前未采集的退出事件。
+**直接用 LD_PRELOAD 自动滚动采集时**，若运行包把采集脚本放在库旁，还请将同分支的 `tools/ccld-deploy/rolling.py` 更新到 `ccld-offline/rolling.py`。从 `296477d` 等未包含进程退出跟踪的版本升级时，还需同步 `ccld/tools/live_transport.py` 到 `ccld-offline/ccld/tools/live_transport.py`。重新分析无法补录过去缺失的事件。
 
-原有 RCCL 通道选型保持自动。若从更早版本迁移且使用可选批量解码，请按下文重新生成 `_exchange_batch.so`。
+保留 RCCL 自动选择通道的设置。更早的库若缺少所需的原生观测点，请按对应章节重新构建。若可选批量解码扩展的源码也发生变化，请同时重建扩展。
 
 **先看结论，再决定是否告警。** 仅在 `rank_mapping_status=verified` 时采用全局编号。`roots` 是组内编号，`global_roots` 是作业全局编号。`kind` 表示当前事件或判定，`root_kind` 若存在则给出该根因对应的异常类别。`provisional=true` 表示仍待复核。表中前两项读取 `attribution_status`。
 
@@ -36,6 +36,37 @@ RCCL 2.27.7 · DTK 26.10 · `rccl-dtk2610` · 2026-12-25
 **接入告警系统。** 不要仅按 `global_roots` 非空触发报警。先排除临时、已恢复和仅晚到的记录，按 `kind` 与 `attribution_status` 将正式结果与推定分开。计算侧晚到可能来自正常调度，不能仅凭它判定硬件故障。缺少映射、冲突无多数或存在采集缺口时，检查候选、时序和覆盖记录。
 
 **回查旧作业。** 对保留完整声明、时序与方向性等待的滚动库，可使用本文的“封存后并行回放”命令，指定全新的输出目录。仅重新格式化旧 JSONL 无法补齐原先没有写出的证据。
+
+## 如何复核连续弱 S1
+
+AllToAll 和 AllToAllv 中，同一个 Rank 多次略晚进入通信，单次证据可能不足。分析器会在同一通信组内比较前后负载相近的操作，扣除前一轮尚未完成的等待，再检查有实际数据需求的接收方是否也在等这个 Rank。重复快照和零字节收发不会增加票数。一直保持同样的时间差也不会反复算作新的晚到。
+
+**先看推定，再查支持记录。** 在完整的 `watch.jsonl` 或 `analysis.jsonl` 中查找 `kind=S1`、`attribution_status=inferred` 且带有 `admission_series` 的结果。若 `rank_mapping_status=verified`，优先排查 `global_roots` 中的全局 Rank。晚到可能来自前序计算或主机调度，单凭晚到无法判定硬件故障。
+
+例如第 9、12、15 次交换共同支持一次推定，结果在第 15 次出现。按连续故障统计可算命中一段，按操作统计只算第 15 次。不要把 `admission_series.operations` 中的三个序号都算作实时命中。
+
+```bash
+# 滚动 Watch 用 watch.jsonl，标准回放改用 analysis.jsonl
+jq -c 'select(.kind == "S1" and .admission_series != null)
+  | {comm_hash, op_count, global_roots, rank_mapping_status,
+     attribution_status, admission_series}' "$CCLD_RUN/watch.jsonl"
+```
+
+`independent_ns` 是可独立计入的时间，`threshold_ns` 是本次判定门槛。若当前操作已经用于接收方投票，时间核对仅用此前的片段。不要手动累加所有 `residual_ns`。查看这些字段请使用完整输出，回查旧作业需保留原始滚动库。
+
+## 回放返回 2 时如何排查
+
+先看状态文件是否已生成。标准回放查看 `retention.json` 和 `replay.log`，滚动 Watch 查看 `watch-status.json` 和 Watch 日志。若没有生成状态文件，先核对命令和日志中的报错。
+
+```bash
+# 标准回放将 watch-status.json 换成 retention.json
+jq '{coverage_ok, coverage_issues, coverage_examples,
+     drain_complete, source_drops_by_node}' "$CCLD_RUN/watch-status.json"
+```
+
+- `coverage_ok=false` 表示证据覆盖不完整。即使已有根因，仍需检查缺口。Watch 的 `drain_complete=true` 只说明末批已经读完。
+- `coverage_issues` 列出原因。`coverage_examples` 在有样例时给出通信组、操作号或节点计数。两种模式的字段略有不同，缺失字段在上述命令中显示为 `null`。
+- 例如 `exchange_incomplete` 表示有交换记录不完整，可按样例里的 `comm_hash` 和 `op_count` 回查。日志中搜索 `CCLD_REPLAY_COVERAGE` 或 `CCLD_WATCH_COVERAGE`。请保留原目录，不要手工补写状态文件。
 
 ## 用滚动 Watch 排查跨域等待
 
