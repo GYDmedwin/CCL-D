@@ -236,7 +236,7 @@ class ExchangeBook:
         self.emit(row)
 
     def _interrupted_exchange(self, comm, x, r, lost):
-        """Infer an interrupted exchange from its closed, uniquely absent stream.
+        """Infer an interrupted exchange from selective receiver waits.
 
         The launcher may tear down every receiver before the collector records
         the exit. Compare *within* each receiver, never order remote clocks.
@@ -246,11 +246,12 @@ class ExchangeBook:
             return
         prev = self._tracker(comm).predecessors.get(x.seq - 1)
         if (not prev or r not in prev['ends'] or
-                prev['ends'][r] > lost['mono_ns']):
+                (lost is not None and prev['ends'][r] > lost['mono_ns'])):
             return
         idx = 2*r+1
         obs = x.probe
         support, observed = [], []
+        demand = 0
         for peer in x.starts:
             key = (peer, idx)
             done_mask = obs.rx_complete.get(peer, 0)
@@ -259,7 +260,12 @@ class ExchangeBook:
             if key in obs.terminal or (done_mask >> r) & 1 or (item and item[0]):
                 return
             expected = x.rows[peer, r//112*112][idx % 224]
-            if not expected or expected == UNKNOWN or not item:
+            if expected == UNKNOWN and lost is None:
+                return
+            if not expected or expected == UNKNOWN:
+                continue
+            demand += 1
+            if not item:
                 continue
             done, first, last, w0, w1 = item
             observed.append(peer)
@@ -278,11 +284,24 @@ class ExchangeBook:
                         others |= 1 << j
             isolated = others and done_mask & others == others
             held = (last-first >= self._tracker(comm).hang and w1 > w0)
+            if lost is None and not held:
+                continue
             if isolated or (held and not others):
                 support.append(peer)
         if len(support) < 2 or len(support)*2 <= len(observed):
             return
         mapping = self.maps[comm]
+        if lost is None:
+            # No death certificate. Count each non-empty receiver once,
+            # including those with missing snapshots in the denominator.
+            if len(support)*2 <= demand:
+                return
+            return dict(kind='H1', root_kind='H1', roots=[r], provisional=False,
+                        attribution_status='inferred', evidence_scope='interrupted_prefix',
+                        confirmation_basis='unique_missing_sender_and_sustained_receiver_wait',
+                        missing_sender_witnesses=sorted(support), expected_receivers=demand,
+                        process_exit_verified=False,
+                        reason='persistent selective wait for one absent sender; exit unverified')
         return dict(kind='H1', root_kind='H1', roots=[r], compute_roots=[],
                     communication_roots=[], interrupted_by='rank_exit',
                     provisional=False, attribution_status='inferred',
@@ -301,7 +320,8 @@ class ExchangeBook:
         Require a contiguous completed predecessor, a unique missing row,
         and positive receiver evidence from the SAME monotonic clock.
         """
-        if (comm not in self.exits or comm in self.invalid or comm in self.loss
+        tail = getattr(self, '_interrupted_tail', None)
+        if ((comm not in self.exits and not tail) or comm in self.invalid or comm in self.loss
                 or x.op == 'GroupedP2P' or x.gaps or x.conflict or x.probe.bad_clock
                 or x.mismatches or x.unknown or x.n < 2 or x.seq is None
                 or len(x.starts) != x.n-1 or len(x.probe.previous) != x.n-1
@@ -311,12 +331,17 @@ class ExchangeBook:
         if len(missing) != 1:
             return
         r, = missing
-        lost = self.exits[comm].get(r)
+        lost = self.exits.get(comm, {}).get(r)
         hosts = self.hosts.get(comm, {})
         mp = self.maps.get(comm, {})
-        if (not lost or not lost.get('host') or hosts.get(r) != lost['host']
-                or len(mp) != x.n or len(set(mp.values())) != x.n
+        if (len(mp) != x.n or len(set(mp.values())) != x.n
                 or (x.seq != 1 and x.seq-1 not in self._tracker(comm).predecessors)):
+            return
+        if lost is None:
+            if tail and tail.get((comm, r)) == x.seq-1:
+                return self._interrupted_exchange(comm, x, r, None)
+            return
+        if not lost.get('host') or hosts.get(r) != lost['host']:
             return
         witnesses = []
         for (peer, idx), (done, first, last, w0, w1) in x.probe.pending.items():
@@ -645,7 +670,7 @@ def _replay_key(e):
     return (e['comm_hash'], 2, e['op_count'], local)
 
 
-def _reconcile_ordered(events, emit, include_normal, cfg=None):
+def _reconcile_ordered(events, emit, include_normal, cfg=None, interrupted_tail=None):
     """Examine all fragments of a sealed operation before deciding.
 
     A file per rank naturally separates the first and last member by a
@@ -653,6 +678,7 @@ def _reconcile_ordered(events, emit, include_normal, cfg=None):
     """
     book = ExchangeBook(emit, include_normal=include_normal, cfg=cfg)
     book._ordered_replay = True
+    book._interrupted_tail = interrupted_tail
     for comm, records in groupby(events, key=lambda e: e['comm_hash']):
         for (_, kind, seq, local), batch in groupby(records, key=_replay_key):
             if kind != 2:
@@ -674,10 +700,19 @@ def _reconcile_ordered(events, emit, include_normal, cfg=None):
         book.close(comm)
 
 
-def replay(records, emit, *, include_normal=False, cfg=None):
+def replay(records, emit, *, include_normal=False, cfg=None, interrupted_ranks=None):
     """Use the caller's in-memory archive without copying any payloads."""
     selected = (e for e in records if e['event'] in ('comm_init', 'exchange', 'rank_stream_lost'))
-    _reconcile_ordered(sorted(selected, key=_replay_key), emit, include_normal, cfg)
+    ordered = sorted(selected, key=_replay_key)
+    tail = None
+    if interrupted_ranks:
+        # Peers can enqueue later exchanges before this one completes.
+        # Require the first missing ordinal after this sender's own last
+        # native exchange. A later row from that sender rules out a tail.
+        tail = {(e['comm_hash'], e['rank']): e['op_count'] for e in ordered
+                if e['event'] == 'exchange' and e['op'] in ('AllToAll', 'AllToAllv')
+                and e['rank'] in interrupted_ranks}
+    _reconcile_ordered(ordered, emit, include_normal, cfg, tail)
 
 
 def _archive_order(events):

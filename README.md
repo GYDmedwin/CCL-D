@@ -1,6 +1,6 @@
 # CCL-D control plane for NCCL and RCCL
 
-> **Watch 异常收尾**　查看 `watch-status.json` 的 `drain_complete` 核实是否读完封存末批，再读 `coverage_issues`。H1 退出允许保留局部推定和全局覆盖警告。已有匹配采集库的用户只需更新分析端和启动工具。参见 [RCCL 客户部署手册](https://github.com/GYDmedwin/CCL-D/blob/rccl/tools/ccld-deploy/DEPLOYMENT.md)。
+> **Watch 异常收尾**　查看 `watch-status.json` 的 `drain_complete` 核实是否读完封存末批，再读 `coverage_issues`。H1 退出允许保留局部推定和全局覆盖警告。已有匹配采集库的用户请同步更新分析器和各节点采集工具。丢失节点 `status.json` 时，使用对应 RCCL 分支的标准回放检查已提交的记录。未验证进程退出时，`process_exit_verified=false` 的 H1 仅表示推定缺席。参见 [RCCL 客户部署手册](https://github.com/GYDmedwin/CCL-D/blob/rccl/tools/ccld-deploy/DEPLOYMENT.md)。
 
 > **滚动 Watch 跨域追踪**　滚动 Watch 会分开保留入场晚到和通信服务阻塞的证据。使用原生 PP 收发记录时，按收发方向和对端序号核对。多域出现等待时，先看 `wait_chain` 的上游候选，再查各通信域的局部告警。
 
