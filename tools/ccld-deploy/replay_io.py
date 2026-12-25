@@ -47,7 +47,13 @@ def files(source, nodes):
 def identity(path):
     require(not any(Path(str(path) + ext).exists() for ext in ("-wal", "-shm", "-journal")),
             "Offline store has an active or unresolved journal")
-    return stamp(path), stamp(path.with_name("status.json"))
+    status = path.with_name("status.json")
+    try:
+        sidecar = stamp(status)
+    except FileNotFoundError:
+        require(not status.is_symlink(), "Invalid status.json link")
+        sidecar = None
+    return stamp(path), sidecar
 
 
 def copy_one(argument):
@@ -69,8 +75,10 @@ def copy_one(argument):
             while chunk := inp.read(2 * 1024**2):
                 digest.update(chunk)
                 out.write(chunk)
-        status = src.with_name("status.json").read_bytes()
-        dst.with_name("status.json").write_bytes(status)
+        status = None
+        if original[1] is not None:
+            status = src.with_name("status.json").read_bytes()
+            dst.with_name("status.json").write_bytes(status)
         local = identity(dst)
         require(original == identity(src), "Sealed store changed during copy")
     with dst.open("rb") as inp:
@@ -78,7 +86,8 @@ def copy_one(argument):
         while chunk := inp.read(2 * 1024**2):
             check.update(chunk)
     require(check.digest() == digest.digest(), "Replay scratch copy differs from source")
-    require(dst.with_name("status.json").read_bytes() == status and local == identity(dst),
+    require(local == identity(dst) and
+            (status is None or dst.with_name("status.json").read_bytes() == status),
             "Changed replay scratch manifest")
     dst.with_suffix(".txn").touch(mode=0o600, exist_ok=False)
     return local

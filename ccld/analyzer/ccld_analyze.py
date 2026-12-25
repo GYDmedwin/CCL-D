@@ -2540,7 +2540,7 @@ def analyze_comm(comm: str, events: list[dict], cfg: Config, *, tree_references=
     return output
 
 
-def analyze(events: list[dict], cfg: Config, *, rank_maps=None, clocks=None) -> list[dict]:
+def analyze(events: list[dict], cfg: Config, *, rank_maps=None, clocks=None, interrupted_ranks=None) -> list[dict]:
     grouped = defaultdict(list)
     for event in events:
         comm = str(event['comm_hash'])
@@ -2556,7 +2556,7 @@ def analyze(events: list[dict], cfg: Config, *, rank_maps=None, clocks=None) -> 
                 from .alltoall import replay as replay_exchanges
             else:
                 from alltoall import replay as replay_exchanges
-            replay_exchanges(records, output.append, cfg=cfg)
+            replay_exchanges(records, output.append, cfg=cfg, interrupted_ranks=interrupted_ranks)
             records = [r for r in records if r['event'] != 'exchange']
         if records:
             output.extend(analyze_comm(comm, records, cfg, clocks=clocks))

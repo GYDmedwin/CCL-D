@@ -1,5 +1,5 @@
 # CCL-D 在线与离线部署手册
-RCCL 2.22.3-1 · DTK 26.04 · `rccl` · 2026-12-24
+RCCL 2.22.3-1 · DTK 26.04 · `rccl` · 2026-12-25
 
 [配套 PDF](CCL-D-RCCL-Deployment.pdf) · [在线输入证据接入](NATIVE_INPUT.md) · [验证范围](VALIDATION.md)
 
@@ -7,9 +7,11 @@ RCCL 2.22.3-1 · DTK 26.04 · `rccl` · 2026-12-24
 
 ## 如何读取根因与晚到记录
 
-**从上一个版本升级。** 如果当前训练库来自 `rccl` 的 `53271f6`，可以继续使用原来的 `librccl.so.1`。在下次作业前，将该分支的 `ccld/` 和 `tools/ccld-deploy/` 一起更新到每台运行分析器、Watch 或启动工具的主机。沿用已有采集项时无需改训练代码、重编 RCCL 或增加参数。不要在运行中的作业目录内替换脚本。
+**从上一个版本升级。** 从本分支 `066d790` 升级时，沿用原来的 `librccl.so.1` 和批量解码扩展即可。历史作业只需更新回放端。下一次训练前，同步更新每台节点和分析主机的 `ccld/`、`tools/ccld-deploy/`。不要在作业运行中替换脚本。
 
-升级离线分析主机时，如先前启用了 C++ 交换批量解码，请按下文重新生成 `_exchange_batch.so`。这是分析器加速库。旧加速库不含接收完成位图接口时，批量解码会退回兼容路径。原有 RCCL 通道选型保持自动，无需设置每对端通道数。
+**仅用 LD_PRELOAD 自动滚动采集时**，还要把 `tools/ccld-deploy/rolling.py` 和 `ccld/tools/live_transport.py` 分别更新到训练库旁的 `ccld-offline/rolling.py` 和 `ccld-offline/ccld/tools/live_transport.py`。这样即使数据加载子进程仍持有连接，采集器也能跟踪原训练进程退出，并读完已入队的数据。只更新中央分析器无法补录此前未采集的退出事件。
+
+原有 RCCL 通道选型保持自动。若从更早版本迁移且使用可选批量解码，请按下文重新生成 `_exchange_batch.so`。
 
 **先看结论，再决定是否告警。** 仅在 `rank_mapping_status=verified` 时采用全局编号。`roots` 是组内编号，`global_roots` 是作业全局编号。`kind` 表示当前事件或判定，`root_kind` 若存在则给出该根因对应的异常类别。`provisional=true` 表示仍待复核。表中前两项读取 `attribution_status`。
 
@@ -420,7 +422,7 @@ export NCCL_CCLD_OFFLINE_MAX_MIB=256
 - 首次通信后，逐节点确认日志有 `CCL-D rolling active`，并检查 `$NCCL_CCLD_OUT_DIR/ccld-recent/rolling/node-编号/recent.sqlite`。若出现 `CCL-D ERROR` 或缺少节点文件，应检查采集状态。新库在滚动启动失败时停用该进程的采集，禁止自动切回全量文件。
 - 未配置任何保留参数时，单独指定输出目录仍会生成无上限的 `.ccldbin`。使用前请清理旧的次数限制和其他同名配置。直接预加载也接受 `CCLD_OFFLINE_*`，同名参数两种前缀的值必须一致。在线训练继续只使用节点 socket。
 
-训练结束后在干净终端执行一次回放。将下列路径替换为本次实际路径。执行前确认每个节点的 `status.json` 已写完，关注 `source_drops`、`unfinished_streams`、`rank_stream_losses` 和 `pressure_evictions`。
+训练结束后在干净终端执行一次回放。将下列路径替换为本次实际路径。正常结束时检查每个节点的 `status.json`。缺失时请参阅[异常退出恢复步骤](#训练异常退出后保留已提交的证据)。重点关注 `source_drops`、`unfinished_streams`、`rank_stream_losses` 和 `pressure_evictions`。
 
 ```bash
 export CCLD_HOME=/shared/apps/CCL-D
@@ -458,7 +460,7 @@ cat "$CCLD_RUN/retention.json"
 
 **只有部分通信组完整时如何复核**
 
-先执行默认回放。若所有成员均已提交一次集合通信，签名冲突可以在获得完成记录前确定。此时即便有 H2 结果，未收齐的完成记录仍会导致覆盖不完整，可从 `retention.json` 的 `first_incomplete` 查看该组首次未收齐完成记录的操作号。历史滚动库若有成员缺少结束记录，或某条流的操作序号有歧义，默认回放会拒绝自动定责。保留本次作业目录和全部节点的原始文件。确认训练已经停止、各节点采集器已写出 `status.json` 后，可在原目录单独复核完整通信组。
+先执行默认回放。若所有成员均已提交一次集合通信，签名冲突可以在获得完成记录前确定。此时即便有 H2 结果，未收齐的完成记录仍会导致覆盖不完整，可从 `retention.json` 的 `first_incomplete` 查看该组首次未收齐完成记录的操作号。若已有的封存清单报告成员未结束或操作序号有歧义，默认回放会拒绝自动定责。保留本次作业目录和全部节点的原始文件。确认训练已经停止、各节点采集器已写出 `status.json` 后，可在原目录单独复核完整通信组。
 
 ```bash
 python3 "$KIT/deploy.py" replay -- --complete-domains
@@ -1128,7 +1130,22 @@ torchrun --nproc-per-node=8 --module ccld.tools.megatron_sp \
 
 ### 训练异常退出后保留已提交的证据
 
-正常封存的作业继续使用标准回放。若采集器意外停止或缺失封存信息，请完整保留原目录，包括 `job.json`、`rolling/`、数据库及其回滚日志、`watch.jsonl`、采集器日志和 `collector-failed-*`。后者记录采集器所在节点、阶段和退出码。不要手工补状态文件。等待所有写入者停止，使用私有副本运行下列命令。临时盘至少留出最大单节点数据库及其日志的复制空间。
+保留整个作业目录，包括各节点 SQLite 文件及其日志、`finished.json`、Watch 结果和采集器日志。不要手工补写 `status.json`。下列操作适用于训练与采集均已停止的作业。先将作业目录复制到私有位置，将 `CCLD_RUN` 指向副本，保留原始结果。
+
+1. **只缺节点的 `status.json`**。先执行标准回放。数据库自身已封存且完整性、成员及保留边界检查通过时，可以继续诊断。并行回放 `follow.py --replay-to` 也支持这类已封存数据。
+2. **数据库未封存**。若 `finished.json` 记录了全部节点的训练退出码，标准回放会尝试分析已提交的数据。缺少该记录时，只有确认所有写入者已停止，才可对私有副本使用第二条命令。可在 `--` 后追加原作业的分析参数。
+
+```bash
+python3 "$KIT/deploy.py" replay
+# 仅用于已停写、缺少节点清单、无法自动确认结束的副本
+python3 "$KIT/deploy.py" replay -- --recover-stopped
+```
+
+**如何读结果**　查看 `analysis.jsonl` 的 `global_roots` 和 `attribution_status`，再查 `retention.json` 的 `missing_status_nodes`、`unsealed_nodes`。缺少清单时仍返回 2，`coverage_ok=false` 表示无法证明覆盖完整。即使有根因也应保留这一警告。
+
+**没有退出记录时**　AllToAll 和 AllToAllv 会核对上一轮完成情况和缺席成员自己的通信序号。若仅一个成员缺席，至少两个、且过半需要其数据的接收端持续单独等待它，分析器可推定 H1。此时 `process_exit_verified=false` 表示无法确认进程是否退出。只有文件中断、等待时间不足或出现反证时，不据此指定根因。
+
+**无法正常回放时**　若有未处理的数据库日志、清单矛盾或数据损坏，可在私有副本运行下列取证命令。临时盘至少留出最大单节点数据库及其日志的复制空间。
 
 ```bash
 umask 077

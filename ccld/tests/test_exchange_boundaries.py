@@ -115,6 +115,43 @@ class BoundaryProof(unittest.TestCase):
                 self.assertFalse(run(init()+decl+[a,b,lost],live))
                 self.assertFalse(run(prefix+decl[:-1]+[a,b,lost],live))
 
+    def test_interrupted_tail_needs_sustained_selective_receivers(self):
+        for op in OPS:
+            prefix = init()+list(exchange(op,1,10))
+            decl = [e for e in exchange(op,2,20,skip=True) if e['phase']=='declared']
+            def snap(e, ms, blocked=(2,)):
+                arcs = [[2*j+1,1,2,0,ms,0] if j in blocked else [2*j+1,2,2,n,0,10]
+                        for j,(_,n) in enumerate(e['pairs']) if j!=e['rank']]
+                return dict(e, mono_ns=ms*MS, phase='peer_snapshot', peer_progress=arcs,
+                            mask=sum(1<<z[0] for z in arcs))
+
+            def trial(events, ranks=(2,)):
+                rows = []
+                replay(events, rows.append, cfg=CFG, interrupted_ranks=ranks)
+                return [e for e in rows if e.get("roots")]
+
+            first = [snap(e,30) for e in decl]
+            late = [snap(e,5100) for e in decl]
+            proof = prefix+decl+first+late
+            verdict, = trial(proof)
+            self.assertEqual((verdict['kind'], verdict['global_roots']), ('H1', [14]))
+            self.assertEqual(verdict['attribution_status'], 'inferred')
+            self.assertFalse(verdict['process_exit_verified'])
+            self.assertNotIn('interrupted_by', verdict)
+            self.assertEqual(verdict['missing_sender_witnesses'], [0,1,3,4,5])
+            self.assertFalse(trial(proof, ()))
+            self.assertFalse(trial(proof, (3,)))
+            self.assertFalse(trial(prefix+decl))
+            self.assertFalse(trial(prefix+decl+first+[snap(e,40) for e in decl]))
+            self.assertFalse(trial(prefix+decl+first+late[:2]*3))
+            self.assertFalse(trial(prefix+decl+[snap(e,t,(2,4)) for e in decl for t in (30,5100)]))
+            queued = [e for e in exchange(op,3,5200,skip=True) if e['phase']=='declared']
+            self.assertEqual([r['op_count'] for r in trial(proof+queued)], [2])
+            self.assertFalse(trial(prefix+decl+first+late[:-1]+[snap(decl[-1],5100,())]))
+            self.assertFalse(trial(proof+list(exchange(op,3,5200))))
+            self.assertFalse(trial(init()+decl+first+late))
+            self.assertFalse(trial([e for e in proof if e['rank']!=3 or e['op_count']!=2]))
+
     def test_drained_peer_span_does_not_double_charge_entry_jitter(self):
         # All ranks finish before the new wave. Peer jitter can make the
         # statistical extrapolation later than every actual peer launch.

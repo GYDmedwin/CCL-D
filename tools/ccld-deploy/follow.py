@@ -1309,7 +1309,8 @@ def main():
             source = archive.base
             started = time.monotonic()
             with contextlib.ExitStack() as validation:
-                dbs, _, _, _ = rolling.readers(source, job["nodes"], validation, workers=8)
+                dbs, _, _, reports = rolling.readers(source, job["nodes"], validation, workers=8)
+                missing = [x["missing_status_node"] for x in reports if "missing_status_node" in x]
                 seals = [db.execute("SELECT epoch, head, sealed FROM pulse").fetchone() for db in dbs]
                 require(all(seal == 1 for _, _, seal in seals), "Expected sealed stores")
             archive.stats["validate_s"] = time.monotonic() - started
@@ -1340,6 +1341,10 @@ def main():
             log.drain_budget = 20.0
         if args.replay_to is not None:
             log.archive = archive
+            if missing:
+                archive.stats["missing_status_nodes"] = missing
+                log.issues.add("missing_status")
+                log.emit(rolling.status_gap(missing))
         return monitor(
             base,
             readers,
