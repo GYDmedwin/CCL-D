@@ -23,6 +23,33 @@ def frame(kind, op, comm=42, payload=None):
 
 
 class RetentionBudget(unittest.TestCase):
+
+    def test_commit_timer_excludes_prior_storage_wait(self):
+        w = self.window()
+        w.ingest(frame(1, 0))
+        w.ingest(frame(2, 1))
+        def latency(sql):
+            if sql == 'COMMIT':
+                self.sec += 2
+        w.db.set_trace_callback(latency)
+        w.flush()
+        self.assertEqual(w.max_flush_ns, 2_000_000_000)
+        self.assertEqual(w.last, w.clock())
+        w.ingest(frame(4, 1))
+        w.ingest(frame(8, 1))
+        self.assertEqual(w.finish()['received'], 4)
+
+    def test_catchup_uses_real_debt_and_respects_small_store(self):
+        b = rolling.BATCH
+        target = rolling._commit_target
+        self.assertEqual(target(24, 60*b, b, b), 16*b)
+        self.assertEqual(target(24, 60*b, 2*b, 20*b), 22*b)
+        self.assertEqual(target(24, 60*b, 21*b, b), 22*b)
+        self.assertEqual(target(24, 60*b, b, 128*b), 60*b)
+        self.assertEqual(target(24, 256*b, b, 128*b), 64*b)
+        self.assertEqual(target(24, 101, 1, 128*b), 101)
+        self.assertEqual(target(1, 60*b, 0, 0), rolling.COMMIT_RECORDS)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -50,6 +77,54 @@ class RetentionBudget(unittest.TestCase):
         w.ingest(frame(2, op, comm))
         w.ingest(frame(4, op, comm))
         w.flush()
+
+    def test_compact_hint_never_hides_late_nonzero_bytes(self):
+        for kind in (2, 3, 4, 7, 10, 15):
+            for end in (72, 512, 73, rolling.SIZE, 256, 257, 72, 1741):
+                raw = bytearray(frame(kind, 4))
+                raw[end-1] = 129
+                raw = bytes(raw)
+                trimmed = raw.rstrip(b"\0")
+                self.assertEqual(rolling.compact(raw), rolling.LENGTH.pack(len(trimmed)) + trimmed)
+
+    def test_pack_ahead_preserves_order_and_every_payload(self):
+        w = self.window()
+        expected = {c: [] for c in (42, 62)}
+        def receive(emit):
+            for c in expected:
+                emit(frame(1, 0, c))
+            for n in range(1, 1252):
+                for c in expected:
+                    for kind in (2, 4):
+                        payload = bytearray(rolling.SIZE - 296)
+                        payload[(n * c + kind) % len(payload)] = 99
+                        raw = frame(kind, n, c, payload)
+                        expected[c].append(raw)
+                        emit(raw)
+            for c in expected:
+                emit(frame(8, n, c))
+        rolling.drain(w, receive)
+        w.flush()
+        for c, ref in expected.items():
+            rows = w.db.execute("SELECT body FROM parts WHERE k=? ORDER BY part",
+                                (rolling.tag_for(c, 0),))
+            self.assertEqual([rec for (body,) in rows for rec in rolling.unpack(body)], ref)
+        self.assertEqual(w.count, 5008)
+
+    def test_interrupted_writer_is_visible_without_directory_marker(self):
+        self.folder.rmdir()
+        (self.base / "auto.json").write_text("{}")
+        with patch.object(rolling, "settings", return_value=dict(ops=0, seconds=600, mib=8)), \
+             patch.object(rolling.signal, "signal"), \
+             patch.object(rolling, "drain", side_effect=ValueError("injected failure")):
+            with self.assertRaisesRegex(ValueError, "injected failure"):
+                rolling.serve(self.base, 0, self.base / "collector.sock")
+        reader = Reader(self.folder)
+        self.addCleanup(reader.close)
+        self.assertFalse(reader.failed.exists())
+        self.assertEqual(reader.db.execute("SELECT sealed FROM pulse").fetchone(), (0,))
+        with self.assertRaisesRegex(ValueError, "Node collector stopped unexpectedly"):
+            reader.start()
 
     def test_ack_inode_is_stable_and_slots_bind_index_and_epoch(self):
         path = self.base / 'watch-status.json'
@@ -244,6 +319,26 @@ class RetentionBudget(unittest.TestCase):
         self.assertEqual(w.drop_through[rolling.tag_for(77, 0)], 0)
         self.assertEqual(w.unread_evictions, 0)
 
+    def test_large_watched_window_reclaims_short_acknowledged_prefixes(self):
+        w = rolling.Window(self.folder / 'recent.sqlite',
+                           dict(ops=0, seconds=1200, mib=1024), lambda: 0)
+        self.addCleanup(w.db.close)
+        w.protect_reader(self.base, 0)
+        w.ingest(frame(1, 0))
+        for op in range(1, 101):
+            self.pair(w, op)
+        self.ack(w, 96)
+        k = rolling.tag_for(42, 0)
+        w._reclaim(required=False)
+        first = w.drop_through[k]
+        self.assertGreater(first, 0)
+        self.assertLess(first, 96 // 8)
+        w._reclaim(required=True)
+        self.assertGreater(w.drop_through[k] - first, first)
+        self.assertEqual(w.unread_evictions, 0)
+        self.assertEqual(w.db.execute(
+            'SELECT count(*) FROM parts WHERE part>96').fetchone()[0], 4)
+
     def test_only_durable_acks_release_space(self):
         w = self.window(protect=True)
         w.ingest(frame(1, 0))
@@ -381,3 +476,51 @@ class RetentionBudget(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class GroupedWriter(unittest.TestCase):
+    def test_logical_parts_survive_one_physical_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'recent.sqlite'
+            w = rolling.Window(p, dict(ops=0, seconds=1200, mib=1024))
+            self.addCleanup(w.db.close)
+            self.assertEqual(w.page_bytes, w.db.execute('PRAGMA page_size').fetchone()[0])
+            self.assertLessEqual(w.limit * w.page_bytes, 1024 * 2**20 * .47)
+            w.group_commits = True
+            w.commit_records = 4 * rolling.BATCH
+            w.ingest(frame(1, 0))
+            payload = [frame(t, n) for n in range(1, rolling.BATCH + 4) for t in (2, 4)]
+            for raw in payload:
+                w.ingest(raw)
+            self.assertEqual(w.db.execute("SELECT head FROM pulse").fetchone()[0], 0)
+            w.ingest(frame(8, rolling.BATCH + 3))
+            report = w.finish()
+            self.assertEqual(report['grouped_parts'], 2)
+            import sqlite3
+            w.db = sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True)
+            self.addCleanup(w.db.close)
+            self.assertEqual(report['commit_count'], 1)
+            chunks = [list(rolling.unpack(blob)) for (blob,) in
+                      w.db.execute("SELECT body FROM parts ORDER BY part")]
+            self.assertEqual([len(c) for c in chunks], [rolling.BATCH, rolling.BATCH, 6])
+            self.assertEqual(sum(chunks, []), payload)
+            self.assertEqual(w.db.execute('SELECT kind, part FROM meta ORDER BY kind').fetchall(), [(1,1),(8,3)])
+
+    def test_reclaim_protects_every_uncommitted_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'recent.sqlite'
+            w = rolling.Window(p, dict(ops=0, seconds=1200, mib=256))
+            self.addCleanup(w.db.close)
+            w.ingest(frame(1, 0))
+            w.ingest(frame(2, 1))
+            w.flush()
+            w.group_commits = True
+            w.ingest(frame(4, 1))
+            for _ in range(rolling.BATCH - 1):
+                w.ingest(frame(3, 2))
+            w.ingest(frame(2, 3))
+            self.assertTrue(w.staged)
+            with self.assertRaisesRegex(ValueError, 'budget exhausted'):
+                w._reclaim(required=True)
+            w.flush()
+            self.assertEqual(w.db.execute('SELECT count(*) FROM parts WHERE lo=1').fetchone(), (2,))

@@ -134,3 +134,55 @@ class InterruptedExchange(unittest.TestCase):
                            dict(second=True),dict(late_data=True,observed=6)):
                 for rows in self.decisions(list(records(variable=variable,**{'observed':0,**change}))+peers):
                     self.assertFalse(rows)
+
+    def test_unfinished_predecessor_and_live_successor(self):
+        # Several missing predecessor completions. Require actual waiting
+        # after local death on *different* consumers, not repeated samples.
+        for variable in (False, True):
+            for change in ({}, dict(second=True), dict(delivery=1), dict(exited=False),
+                           dict(no_link=True), dict(different=True), dict(observed=1),
+                           dict(extra_delay=False), dict(late_data=True), dict(wait=False)):
+                opts = dict(variable=variable, target=1, isolated=7, lost_end=(1, 3, 4),
+                            extra_delay=True)
+                opts.update(change)
+                events = list(records(**opts))
+                for rows in self.decisions(events):
+                    if change:
+                        self.assertEqual(rows, [], change)
+                        continue
+                    result, = rows
+                    self.assertEqual((result['kind'], result['global_roots']), ('H1', [17]))
+                    self.assertEqual(result['attribution_status'], 'inferred')
+                    self.assertFalse(result['predecessor_local_end_verified'])
+                    self.assertFalse(result['coverage_ok'])
+                    self.assertGreaterEqual(len(set(result['exit_witness_ranks'])), 2)
+                # Moving all observers to another host invalidates timestamp order.
+                for e in events:
+                    if e['event'] == 'comm_init' and e['rank'] != 1:
+                        e['host'] = 'remote'
+                for rows in self.decisions(events):
+                    self.assertFalse(rows)
+
+    def test_cross_host_admission_uses_only_local_exit_order(self):
+        data = list(records(observed=0))
+        # A remote receiver can have a smaller timestamp than the local
+        # process exit. Its own admission must precede its own termination.
+        for e in data:
+            if e['event'] == 'comm_init' and e['rank'] >= 4:
+                e['host'] = 'remote'
+        peers = [dict(data[-1], rank=r, op_count=3, host='n' if r < 4 else 'remote',
+                      mono_ns=(45 if r < 4 else 30)*10**6) for r in range(8) if r != 1]
+        for rows in self.decisions(data + peers):
+            row, = rows
+            self.assertEqual((row['kind'], row['global_roots']), ('H1', [17]))
+            self.assertEqual(row['evidence_scope'], 'process_exit_and_exchange_admission')
+            self.assertEqual(row['attribution_status'], 'inferred')
+            self.assertFalse(row['coverage_ok'])
+        for change in (dict(rank=0, mono_ns=39*10**6), dict(rank=5, mono_ns=19*10**6)):
+            altered = [dict(x, **change) if x['rank']==change['rank'] else x for x in peers]
+            for rows in self.decisions(data + altered):
+                self.assertFalse(rows)
+        no_link = [dict(x, previous_exchange=None) if x.get('phase') == 'declared'
+                   and x['rank'] == 6 else x for x in data]
+        for rows in self.decisions(no_link + peers):
+            self.assertFalse(rows)

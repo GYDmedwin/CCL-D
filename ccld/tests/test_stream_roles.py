@@ -2,7 +2,7 @@
 import struct
 import unittest
 from ccld.analyzer.ring_roles import RoleRun
-from ccld.analyzer.ring_wait import service_ceiling
+from ccld.analyzer.ring_wait import service_ceiling, RingWaitAttribution
 from ccld.tests.test_mixed_episode import HOSTS, CFG, MS
 from ccld.tests.test_release_origin import run
 from ccld.tools.decode_ccld_binary import Event, decode_record
@@ -87,6 +87,39 @@ class ServiceEvidence(unittest.TestCase):
 
 
 class DirectionalMajority(unittest.TestCase):
+    def test_each_vote_requires_its_own_service_evidence(self):
+        def evaluate(sequence):
+            voter = RingWaitAttribution(gap=0.5, slow_threshold=2)
+            for seq, (delay, base) in enumerate(sequence, 10):
+                states = {rank: {'wait_probe': True, 'channels': [
+                    {'id': 0, 'ring_prev': (rank - 1) % 8, 'ring_next': (rank + 1) % 8,
+                     'wait_data_spins': 1, 'wait_credit_spins': 100 if rank == 0 else 1,
+                     'send_count': 10, 'recv_count': 10, 'send_rate': 0.5, 'recv_rate': 0.5}]}
+                    for rank in range(8)}
+                for event in states.values():
+                    event.update(start_mono_ns=1000000, mono_ns=11000000, duration_ns=10000000)
+                if delay:
+                    states[1]['_stream_span'] = (delay, delay, 0, delay + 100000)
+                out = voter.refine(dict(kind='S2', roots=[], compute_roots=[],
+                                        t_min_ms=10, t_base_ms=base), states, seq, seq)
+            return out
+
+        # The first two calls have strong pressure but at most 2 ms of
+        # service. The third call's baseline must not reclassify old votes.
+        queued, stalled = (9000000, 1), (0, .4)
+        out = evaluate([queued, queued, stalled])
+        self.assertEqual(out['roots'], [])
+        self.assertEqual(out['input_excluded_ops'], [10, 11])
+        # An uncertainty interval crossing the service gate cannot vote.
+        self.assertEqual(evaluate([(7950000, 1), queued, stalled])['roots'], [])
+        # A single abstention does not erase two independent witnesses.
+        out = evaluate([stalled, queued, stalled])
+        self.assertEqual(out['communication_roots'], [1])
+        self.assertEqual(out['directional_support_ops'], [10, 12])
+        # Even a valid earlier majority cannot assign a bounded current call.
+        self.assertEqual(evaluate([stalled, stalled, queued])['roots'], [])
+        self.assertEqual(evaluate([stalled, queued, queued, stalled])['roots'], [])
+
     def setUp(self):
         self.channels = [dict(id=i, ring_prev=4 if i >= 12 else 1,
                               ring_next=3 if 8 <= i < 12 else 2) for i in range(16)]

@@ -2,6 +2,10 @@
 
 **DTK 26.10 · RCCL 2.27.7 · 海光 BW1000（gfx936）**　|　当前分支 `rccl-dtk2610`
 
+**Ring 慢通信**　每一票先核对该操作自身的输入等待，再判断方向是否持续。可在[根因记录](tools/ccld-deploy/DEPLOYMENT.md#如何读取根因与晚到记录)中查看实际支持操作与被排除操作。
+
+**长时间训练使用 Watch**　已有上一版同分支 CCL-D 库可继续使用。请更新各节点的分析器与部署工具，并在分析环境重新执行 `python3 -B ccld/tools/build_snapshot.py` 启用新一版 CPU 批量解码。Dense 可对照测试 `NCCL_CCLD_COMMON_PROBE=1`。查看[大规模运行与积压排查](tools/ccld-deploy/DEPLOYMENT.md#dense-长跑与大规模-watch)了解进度、封存和覆盖检查。
+
 CCL-D 用于定位 Dense 和 MoE 训练中的慢通信与挂起。一次 AllReduce 变慢，可能是某个 Rank 迟迟没有入场，也可能是所有成员到齐后数据仍然传不过去。CCL-D 对照各 Rank 的入场顺序、收发进度和等待方向，给出**受阻的通信操作、优先排查的全局 Rank 和判断依据**。
 
 本分支包含带采集能力的 RCCL、节点采集工具和中央分析器，可接入现有 PyTorch / Megatron 训练。使用 DTK 26.04 的环境请切换到 [`rccl` 分支](https://github.com/GYDmedwin/CCL-D/tree/rccl)。

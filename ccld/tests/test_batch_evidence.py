@@ -42,7 +42,7 @@ class BatchIndex(unittest.TestCase):
         data = b''.join(map(bytes, rows))
         idx = api.batch_index(api.WaitDecoder(True), data, False)
         self.assertEqual(idx[4], 6)
-        self.assertEqual([len(x) for x in idx[-1]], [2, 8, 2])
+        self.assertEqual([len(x) for x in idx[-1]], [2, 10, 2])
         self.assertEqual(decode(rows, batch=6), decode(rows))
 
     def test_corrupt_dynamic_fields(self):
@@ -57,3 +57,74 @@ class BatchIndex(unittest.TestCase):
             self.assertIsNone(api._scan(b''.join(map(bytes, rows)), False))
         for invalid in (b'\x00\x00', b'\xff\xff', b'\x01', b'\x01\x00\x00'):
             self.assertIsNone(api._scan(invalid, True))
+
+class DynamicProof(unittest.TestCase):
+    """Repeated topology is not evidence of repeated input dependencies."""
+    def rows(self, invalid=False):
+        import struct
+        rows = []
+        for seq in (1, 2, 3, 4):
+            wait, end = pair(4, seq=seq, stamp=100 + seq)
+            wait.reason = b'srcFree1'
+            wait.count = 0 if seq == 3 and invalid else 1 + seq % 2
+            wait.bytes, wait.windowNs = 10 + seq, 50 + seq
+            end.op = b'AllGather'
+            # Span 2 has a valid layout but the wrong operation binding.
+            key = end.hash ^ end.seq ^ end.startNs ^ int(seq == 2)
+            raw = bytearray(bytes(end))
+            struct.pack_into('<8s5Q', raw, 248, b'hipWv2R', key, 0, 20, 0, 45 + seq)
+            rows.extend([wait, bytes(raw)])
+        return rows
+
+    def test_operation_local_origin_and_link(self):
+        rows = self.rows()
+        expected = decode(rows, defer=False)
+        for size in (2, 3, 4, 8):
+            self.assertEqual(decode(rows, batch=size), expected)
+        self.assertNotIn('_stream_span', expected[1][1])
+        self.assertEqual(expected[2][1]['_stream_span'], (0, 20, 0, 48))
+        self.assertEqual(expected[2][1]['_first_send'], (2, 13, 53))
+        for size in (3, 8):
+            with self.assertRaisesRegex(ValueError, 'credit-free'):
+                decode(self.rows(True), batch=size)
+
+    def test_alternating_admission_proofs(self):
+        from ccld.tests.test_progress_reuse import event
+        import struct
+        rows = []
+        for seq in (1, 2, 3):
+            for mark in (b'hipInV1', b'seqSPv1'):
+                begin = event(2, seq, 120 + seq)
+                begin.nChannels = 0
+                begin.reason = mark
+                key = seq + int(seq == 2)
+                if mark == b'hipInV1':
+                    proof = (21, 70, 12, 1, key, begin.hash, begin.nowNs)
+                else:
+                    begin.op = b'AllGather'
+                    proof = (key, begin.hash, begin.nowNs, begin.rank, begin.nranks, begin.count, 1)
+                raw = bytearray(bytes(begin))
+                struct.pack_into('<7Q', raw, 240, *proof)
+                rows.append(bytes(raw))
+        expected = decode(rows, defer=False)
+        self.assertEqual(decode(rows, batch=6), expected)
+        for i, (_, entry) in enumerate(expected):
+            self.assertEqual(('_input_scope' if i % 2 == 0 else '_sequence_scope') in entry,
+                             i not in (2, 3))
+
+    @unittest.skipUnless(api._scan, 'optional native snapshot decoder')
+    def test_pending_half_pair_isolated_by_stream(self):
+        import struct
+        decoder = api.WaitDecoder(True)
+        wait, end = pair(4, seq=13)
+        wait.rank = end.rank = 1
+        decoder.consume(bytes(wait))
+        blob = b''.join(struct.pack('<H', len(bytes(r))) + bytes(r) for r in self.rows())
+        idx = api.batch_index(decoder, blob, True)
+        self.assertIsNotNone(idx)
+        self.assertEqual(len(list(api.batch_events(decoder, idx[-1]))), 4)
+        self.assertEqual(decoder.consume(bytes(end))['op_count'], 13)
+        decoder.finish()
+        wait.rank = 0
+        decoder.consume(bytes(wait))
+        self.assertIsNone(api.batch_index(decoder, blob, True))

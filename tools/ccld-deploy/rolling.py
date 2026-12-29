@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import selectors
+import queue
 import threading
 import signal
 import socket
@@ -48,6 +49,32 @@ PREFACE = b"CCLDMS01"
 def require(ok, msg):
     if not ok:
         raise ValueError(msg)
+
+
+def place_observer(role, workers=0):
+    """An opt-in launcher plan may leave whole spare cores in the job mask.
+
+    Only run inside a new collector or Watch process, before spawning threads.
+    Neither the training mask nor the polling cores are available to us.
+    """
+    plan_text = os.getenv("CCLD_EP_CPU_PLAN")
+    if not plan_text or os.getenv("CCLD_OBSERVER_PLACEMENT") != "1":
+        return
+    try:
+        from ccld.tools.affinity import physical
+        from ccld.tools.ep_launch import validate
+        allowed = os.sched_getaffinity(0)
+        cores = {cpu for group in physical(allowed).values() for cpu in group}
+        plan = json.loads(plan_text)
+        validate(plan, int(os.getenv("CCLD_TRAIN_RANKS_PER_NODE", "0")), cores)
+        spare = cores - {cpu for train, probe in plan for cpu in (*train, probe)}
+        # The local collector and the coordinator also need CPU time.
+        if len(spare) < workers + 2:
+            return
+        os.sched_setaffinity(0, spare)
+        print("CCLD_AUX_PLACEMENT", role, sorted(spare), flush=True)
+    except (AttributeError, ImportError, OSError, TypeError, ValueError, OverflowError) as exc:
+        print("CCLD_AUX_PLACEMENT unavailable", role, exc, file=sys.stderr, flush=True)
 
 
 def settings():
@@ -146,9 +173,22 @@ class AckPoller:
 LENGTH = struct.Struct("<H")
 
 
+# One speculative padding length per wire kind. This is only a cost hint:
+# compare the entire omitted suffix on EVERY frame, including unfamiliar ABIs.
+# bytes.endswith compares long runs in bulk; rstrip then handles the boundary.
+_TAILS = [(SIZE, b"")] * 256
+
+
 def compact(raw):
-    # Keep even unrecognized nonzero fields. Zero tails have a deterministic inverse.
-    data = raw.rstrip(b"\0")
+    if len(raw) == SIZE:
+        kind = raw[8]
+        end, zeros = _TAILS[kind]
+        data = (raw[:end] if raw.endswith(zeros) else raw).rstrip(b"\0")
+        if not end - 128 < len(data) <= end:
+            width = min(SIZE, (len(data) + 127) & ~127)
+            _TAILS[kind] = width, bytes(SIZE - width)
+    else:
+        data = raw.rstrip(b"\0")
     return LENGTH.pack(len(data)) + data
 
 
@@ -227,13 +267,23 @@ class Window:
         self.path.touch(mode=0o600, exist_ok=False)
         self.path.with_suffix(".txn").touch(mode=0o600, exist_ok=False)
         self.db = sqlite3.connect(str(path))
+        # Large training blocks otherwise churn thousands of 4 KiB
+        # overflow pages at each rotation. Keep small files fine-grained;
+        # target at least 4096 pages when increasing the allocation unit.
+        budget = int(cfg["mib"] * (1 << 20) * 0.47)
+        self.page_bytes = PAGE_BYTES
+        while self.page_bytes < 32768 and 2 * self.page_bytes * 4096 <= budget:
+            self.page_bytes *= 2
+        # SQLite allocates this on demand. Fit the reclaim transaction and
+        # its indexes, without letting the cache grow with an unbounded TTL.
+        self.cache_kib = max(4096, min(131072, budget // 4096))
+        self.db.execute("PRAGMA page_size=" + str(self.page_bytes))
+        self.db.execute("PRAGMA cache_size=-" + str(self.cache_kib))
         self.db.executescript(
             """
-            PRAGMA page_size=4096;
             PRAGMA journal_mode=DELETE;
             PRAGMA synchronous=NORMAL;
             PRAGMA temp_store=MEMORY;
-            PRAGMA cache_size=-4096;
             CREATE TABLE meta(k TEXT,kind INTEGER,raw BLOB,part INTEGER,PRIMARY KEY(k,kind)) WITHOUT ROWID;
             CREATE TABLE cuts(k TEXT PRIMARY KEY,cut INTEGER) WITHOUT ROWID;
             CREATE TABLE parts(k TEXT,op INTEGER,lo INTEGER,part INTEGER,stamp INTEGER,body BLOB,
@@ -252,7 +302,8 @@ class Window:
         """
         )
         # Reserve half for a transient rollback journal and leave headroom for filesystem blocks.
-        self.limit = int((cfg["mib"] * (1 << 20) * 0.47) // PAGE_BYTES)
+        self.page_bytes = self.db.execute("PRAGMA page_size").fetchone()[0]
+        self.limit = budget // self.page_bytes
         self.db.execute("PRAGMA max_page_count=" + str(self.limit))
         self.open = collections.defaultdict(set)
         self.high = {}
@@ -260,7 +311,14 @@ class Window:
         self.starts = set()
         self.ended = set()
         self.stream_losses = 0
+        self.received_heartbeats = 0
+        self.terminations = dict(comm_end=0, owner_exit=0, unverified_eof=0,
+                                 truncated_streams=0, lost_with_open_ops=0)
         self.blocks = {}
+        self.staged = []
+        self.staged_lo = {}
+        self.group_commits = False
+        self.grouped_parts = 0
         self.meta = {}
         self.clock_log = None
         self.part = 0
@@ -272,9 +330,10 @@ class Window:
         self.anchor_changes = {}
         self.first_possible_expiry = self.last + self.ttl
         self.last_expire = self.last
-        self.commit_records = min(COMMIT_RECORDS, max(1, self.limit * PAGE_BYTES // (4 * SIZE)))
+        self.commit_records = min(COMMIT_RECORDS, max(1, self.limit * self.page_bytes // (4 * SIZE)))
         self.next_pressure_check = self.last
         self.max_flush_ns = self.flush_ns = self.flush_count = 0
+        self.largest_commit = self.catchup_commits = 0
         self.watch = None
         self.ack = self.next_check = self.blocked = self.first_trim = 0
         self.pinned = {}
@@ -295,14 +354,17 @@ class Window:
             return
         # Hold the full operation if its start straddles the acknowledged batch.
         # Query once per advancing checkpoint, not once per record.
-        with transaction_slot(self.path, writer=True):
+        # No writes or SH->EX upgrades here. Allow the independent
+        # Watch snapshot to proceed while refreshing the writer's pins.
+        with transaction_slot(self.path):
             self.pinned = dict(self.db.execute(
                 "SELECT k,min(lo) FROM parts INDEXED BY by_part WHERE part>? GROUP BY k", (pos,)
             ))
         self.ack = pos
 
-    def ingest(self, raw):
-        magic, version, kind, comm, seq, _, rank, world = HEAD.unpack_from(raw)
+    def ingest(self, raw, decoded=None, packed=None):
+        magic, version, kind, comm, seq, _, rank, world = (
+            HEAD.unpack_from(raw) if decoded is None else decoded)
         require(
             magic == 0x444C4343
             and version in (1, 2)
@@ -322,10 +384,24 @@ class Window:
         self.count += 1
         stream_records = 0
         if kind in (1, 5, 8, 11):
+            if kind == 5:
+                # The latest liveness state overwrites older heartbeats in
+                # meta. Count arrivals before coalescing, even within a cut.
+                self.received_heartbeats += 1
             if kind in (8, 11):
                 self.ended.add(k)
+            if kind == 8:
+                self.terminations["comm_end"] += 1
             if kind == 11:
                 self.stream_losses += 1
+                verified = struct.unpack_from("<I", raw, 12)[0] == 1
+                self.terminations["owner_exit" if verified else "unverified_eof"] += 1
+                # Stream counts, not PID counts. Auxiliary exchange plans have
+                # separate coverage. A zero open count never certifies a clean EOF.
+                if raw[232:296].split(b"\0", 1)[0] == b"truncated_rank_record":
+                    self.terminations["truncated_streams"] += 1
+                if self.open.get(k) or self.open.get(k + "/p2p"):
+                    self.terminations["lost_with_open_ops"] += 1
             self.meta[k, kind] = raw
         else:
             if kind == 6:
@@ -374,14 +450,22 @@ class Window:
                 group[0] = seq
             if seq > group[1]:
                 group[1] = seq
-            group[2].extend(compact(raw))
+            group[2].extend(compact(raw) if packed is None else packed)
             group[3] += 1
             stream_records = group[3]
         self.used += 1
         # Keep each payload readable by older versions while amortizing
         # filesystem transactions across the active rank streams.
-        if self.used >= self.commit_records or stream_records >= BATCH:
+        if self.used >= self.commit_records or (stream_records >= BATCH and not self.group_commits):
             self.flush()
+        elif stream_records >= BATCH:
+            # A full codec block ends a logical part, not necessarily a
+            # transaction. Keep original order and metadata. Both the
+            # receive-page age guard and the transaction byte budget apply.
+            for key, (lo, _, _, _) in self.blocks.items():
+                self.staged_lo[key] = min(lo, self.staged_lo.get(key, lo))
+            self.staged.append((self.blocks, self.meta, self.clock()))
+            self.blocks, self.meta = {}, {}
 
     def _next_trim(self, k, now):
         # Never cut through an observed, still-running operation.
@@ -429,6 +513,7 @@ class Window:
                     # part number yet, so no reader could have consumed it.
                     if k in self.blocks:
                         stop = min(stop, self.blocks[k][0])
+                    stop = min(stop, self.staged_lo.get(k, stop))
                     if not allow_unread:
                         stop = min(stop, self.pinned.get(k, stop))
                     lo, hi = self.db.execute(
@@ -440,7 +525,15 @@ class Window:
                         latest = hi if latest is None else max(hi, latest)
                 if earliest is None:
                     continue
-                through = earliest + (latest - earliest) // 8
+                # A large proactive DELETE can hold the journal for the
+                # whole read barrier. Bound its expected transfer size using
+                # the live store capacity, retaining one common age cut.
+                # Counts and byte density can vary, so this is a target,
+                # not a byte limit. Keep emergency reclaim unfragmented.
+                slices = 8
+                if self.watch is not None and not required:
+                    slices = max(slices, self.limit * self.page_bytes // (10 << 20))
+                through = earliest + (latest - earliest) // slices
                 for k, stop in limits.items():
                     cut, = self.db.execute(
                         "SELECT max(op) FROM parts WHERE k=? AND op<? AND part<=?",
@@ -474,18 +567,22 @@ class Window:
             return
         if self.watch is not None:
             self._advance_reader(now)
+            for k, lo in self.staged_lo.items():
+                self.pinned[k] = min(lo, self.pinned.get(k, lo))
             for k, (lo, _, _, _) in self.blocks.items():
                 self.pinned[k] = min(lo, self.pinned.get(k, lo))
-        self.part += 1
+        chunks = self.staged
+        if self.blocks or self.meta or not chunks:
+            chunks.append((self.blocks, self.meta, now))
+        self.grouped_parts += len(chunks) - 1
+        batch, metadata = [], []
+        for blocks, meta, stamp in chunks:
+            self.part += 1
+            batch.extend((k, hi, lo, self.part, stamp, zlib.compress(b, 1))
+                         for k, (lo, hi, b, _) in blocks.items())
+            metadata.extend((k, t, zlib.compress(compact(blob), 1), self.part)
+                            for (k, t), blob in meta.items())
         clock_rows = self.clock_log.collect(self.part) if self.clock_log else ()
-        # Group by stream so channel layouts and headers share the same compression dictionary.
-        batch = [
-            (k, hi, lo, self.part, now, zlib.compress(b, 1))
-            for k, (lo, hi, b, _) in self.blocks.items()
-        ]
-        metadata = [
-            (k, t, zlib.compress(compact(blob), 1), self.part) for (k, t), blob in self.meta.items()
-        ]
         if self.used:
             self._reserve_pages(now)
         for attempt in range(12):
@@ -526,9 +623,13 @@ class Window:
                 if "full" not in str(exc).lower() or attempt == 11:
                     raise
                 self._reclaim()
+        self.largest_commit = max(self.largest_commit, self.used)
+        self.catchup_commits += self.used > 16 * BATCH
         self.used = 0
-        self.last = now
-        elapsed = self.clock() - now
+        # Storage latency belongs to the completed transaction. Charging
+        # it to the following batch can force a series of tiny commits.
+        self.last = self.clock()
+        elapsed = self.last - now
         self.flush_count += 1
         self.flush_ns += elapsed
         self.max_flush_ns = max(self.max_flush_ns, elapsed)
@@ -537,6 +638,8 @@ class Window:
         self.anchor_changes.clear()
         self.meta.clear()
         self.blocks.clear()
+        self.staged.clear()
+        self.staged_lo.clear()
 
     def finish(self, *, publish=None):
         self.flush(True)
@@ -565,9 +668,11 @@ class Window:
             "first_trim_batch": self.first_trim or None,
             "cfg": self.cfg,
             "received": self.count,
+            "received_heartbeats": self.received_heartbeats,
             "streams": len(self.starts),
             "unfinished_streams": len(self.starts - self.ended),
             "rank_stream_losses": self.stream_losses,
+            "stream_terminations": dict(self.terminations),
             "source_drops": self.dropped,
             "ambiguous_streams": sorted(self.gaps),
             "late_after_cut": self.late,
@@ -575,6 +680,11 @@ class Window:
             "unread_pressure_evictions": self.unread_evictions,
             "db_bytes": self.path.stat().st_size,
             "commit_count": self.flush_count,
+            "largest_commit_records": self.largest_commit,
+            "catchup_commits": self.catchup_commits,
+            "grouped_parts": self.grouped_parts,
+            "page_bytes": self.page_bytes,
+            "cache_kib": self.cache_kib,
             "commit_total_ms": self.flush_ns / 1e6,
             "commit_max_ms": self.max_flush_ns / 1e6,
             "parts": db.execute("SELECT count(*) FROM parts").fetchone()[0],
@@ -804,12 +914,84 @@ def _receive_members(page):
             yield raw
 
 
+def _prepare(block):
+    # No SQLite, per-stream state, or admission decisions in this stage.
+    packet = []
+    for off in range(0, len(block), SIZE):
+        raw = block[off:off + SIZE]
+        header = HEAD.unpack_from(raw)
+        packed = None if header[2] in (1, 5, 8, 11) else compact(raw)
+        packet.append((raw, header, packed))
+    return packet
+
+
+def _prefetch_packets(pages):
+    """Overlap packet inflation and exact packing with durable commits.
+
+    Bound the staging area by expanded frames, not compressed pages. A single
+    page may hold many packets. The foreground still owns all validation,
+    ordering, commit and reader-pin decisions, even on disconnect.
+    """
+    output = queue.Queue(maxsize=48)  # each packet contains <=128 records
+    cancelled = threading.Event()
+    def offer(item):
+        while not cancelled.is_set():
+            try:
+                output.put(item, timeout=.1)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def prepare():
+        try:
+            for page in pages:
+                if page is None:
+                    if not offer(()):
+                        return
+                    continue
+                for block in _receive_members(page):
+                    if not offer(_prepare(block)):
+                        return
+        except BaseException as err:
+            offer(err)
+        else:
+            offer(None)
+
+    worker = threading.Thread(target=prepare, name="ccld-pack", daemon=True)
+    worker.start()
+    try:
+        while True:
+            item = output.get()
+            if item is None:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item, not output.empty()
+    finally:
+        cancelled.set()
+        worker.join()
+
+
+def _commit_target(streams, room, staged, available):
+    """Use existing, unconsumed frames to amortize slow shared-storage I/O.
+
+    Preserve the stream codec limit, deadline and small-store byte guard.
+    Count frames rather than compressed bytes: different protocols pack
+    very differently. Never wait for a future packet to fill this target.
+    """
+    normal = max(COMMIT_RECORDS, min(16, streams) * BATCH)
+    if available >= normal or staged >= normal:
+        return min(room, 4 * normal, staged + available)
+    return min(room, normal)
+
+
 def drain(store, receive):
     # The RCCL writer has a short deadline. Decouple socket drains from
     # filesystem transactions. Only the consumer thread owns SQLite.
     ready = threading.Condition()
     pending = collections.deque()
-    used = peak = compressed = merged = peak_pages = 0
+    used = peak = compressed = merged = peak_pages = submitted = 0
     done = False
     errors = []
     # A slot is a storage page, not a socket read or a compression packet.
@@ -819,7 +1001,7 @@ def drain(store, receive):
     page_target = (RECEIVE_BYTES + RECEIVE_BLOCKS - 1) // RECEIVE_BLOCKS
 
     def enqueue(block):
-        nonlocal peak, used, compressed, merged, peak_pages
+        nonlocal peak, used, compressed, merged, peak_pages, submitted
         size = len(block)
         require(size % SIZE == 0, "Partial offline receive record")
         with ready:
@@ -842,6 +1024,7 @@ def drain(store, receive):
             pending[-1].extend(_RECEIVE_MEMBER.pack(len(block), size))
             pending[-1].extend(block)
             used += total
+            submitted += size // SIZE
             peak = max(peak, used)
             ready.notify()
 
@@ -878,37 +1061,49 @@ def drain(store, receive):
                 done = True
                 ready.notify()
 
+    def pages():
+        nonlocal used
+        while True:
+            with ready:
+                if not pending and not done:
+                    ready.wait(0.1)
+                if pending:
+                    page = pending.popleft()
+                    used -= len(page)
+                elif done:
+                    return
+                else:
+                    page = None
+            yield page
+
     reader = threading.Thread(target=pump, name="ccld-recv", daemon=True)
     reader.start()
-    while True:
-        with ready:
-            if not pending and not done:
-                ready.wait(0.1)
-            if pending:
-                page = pending.popleft()
-                used -= len(page)
-            elif done:
-                break
-            else:
-                page = None
-        # Amortize network filesystem commits across concurrent streams when
-        # the writer has a backlog. The per-stream decode limit, max commit
-        # age and bounded input queue stay unchanged. No larger transaction
-        # on a small store (reserve room for the rollback journal).
-        if isinstance(store, Window):
-            streams = min(16, len(store.starts) - len(store.ended))
-            room = max(1, store.limit * PAGE_BYTES // (4 * SIZE))
-            target = max(COMMIT_RECORDS, streams * BATCH) if pending else COMMIT_RECORDS
-            store.commit_records = min(target, room)
-        # A disconnect can be immediately followed by a job-wide teardown.
-        # Persist the whole receive page at that boundary, not once per
-        # communicator. The GPU writer and socket pump never wait for this.
-        before_loss = getattr(store, "stream_losses", 0)
-        for block in _receive_members(page) if page else ():
-            for off in range(0, len(block), SIZE):
-                store.ingest(block[off : off + SIZE])
-        if getattr(store, "stream_losses", 0) != before_loss or time.monotonic_ns() - store.last > COMMIT_NS:
-            store.flush()
+    if isinstance(store, Window):
+        room = max(1, store.limit * store.page_bytes // (4 * SIZE))
+        consumed = 0
+        with contextlib.closing(_prefetch_packets(pages())) as prepared:
+            for packet, more in prepared:
+                # A stale count only changes batch size, never ordering,
+                # acknowledgement or the number of frames we consume.
+                available = submitted - consumed
+                consumed += len(packet)
+                busy = more or available > len(packet)
+                streams = len(store.starts) - len(store.ended) if busy else 0
+                store.commit_records = _commit_target(streams, room, store.used, available)
+                store.group_commits = store.commit_records > BATCH and busy
+                before_loss = store.stream_losses
+                for raw, header, packed in packet:
+                    store.ingest(raw, header, packed)
+                if store.stream_losses != before_loss or time.monotonic_ns() - store.last > COMMIT_NS:
+                    store.flush()
+    else:
+        for page in pages():
+            before_loss = getattr(store, "stream_losses", 0)
+            for block in _receive_members(page) if page else ():
+                for off in range(0, len(block), SIZE):
+                    store.ingest(block[off : off + SIZE])
+            if getattr(store, "stream_losses", 0) != before_loss or time.monotonic_ns() - store.last > COMMIT_NS:
+                store.flush()
     reader.join()
     if errors:
         if isinstance(store, Window):
@@ -964,6 +1159,19 @@ def serve(base, index, sockpath, released=None):
             post(folder / "status.json", report)
 
         report = store.finish(publish=publish)
+    except Exception:
+        # A different NFS client can cache a negative lookup for the
+        # launcher's failure marker. Publish terminal failure locally in
+        # SQLite too. Do not mint a seal or modify any committed evidence.
+        try:
+            store.db.rollback()
+            with transaction_slot(store.path, writer=True), store.db:
+                store.db.execute("BEGIN")
+                if store.db.execute("SELECT sealed FROM pulse").fetchone() == (0,):
+                    store.db.execute("CREATE TABLE IF NOT EXISTS collector_interrupted(flag INTEGER)")
+        except (OSError, TimeoutError, sqlite3.Error):
+            pass  # the supervisor still publishes the separate marker
+        raise
     finally:
         if store.clock_log:
             store.clock_log.sensor.close()
@@ -1477,6 +1685,9 @@ def main():
     mode = sys.argv[1]
     os.umask(0o077)
     if mode == "serve":
+        if os.getenv("CCLD_HOME") and os.getenv("CCLD_EP_CPU_PLAN"):
+            sys.path.insert(0, os.environ["CCLD_HOME"])
+            place_observer("collector")
         # The launcher owns this child. A Python SIGTERM handler cannot
         # diagnose a main thread blocked inside a filesystem call. Register
         # the native stack dumper before publishing readiness, on local disk.

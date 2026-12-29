@@ -43,7 +43,7 @@ def plan(parts, locked_owner=None):
     return schedule
 
 
-def expand(send, token, tasks, floors):
+def expand(send, token, tasks, floors, progress=None):
     """Speculate only on closed chunks. Reject all or none of each chunk.
 
     A wait record or a V2 fragment may span calls. A speculative decoder
@@ -72,9 +72,11 @@ def expand(send, token, tasks, floors):
                 i += 1
                 events = None
             send.send((token, source, start, i, count, events))
+            if progress:
+                progress(i - start)
 
 
-def merge(engine, decoders, blocks, floors, anchors, lanes, token, schedule):
+def merge(engine, decoders, blocks, floors, anchors, lanes, token, schedule, progress=None):
     """Fold in original node, metadata and retention-part order."""
     from follow import consume
     total = assisted = replayed = 0
@@ -83,6 +85,8 @@ def merge(engine, decoders, blocks, floors, anchors, lanes, token, schedule):
         if i not in schedule:
             if meta or parts:
                 total += consume(engine, decoder, meta, parts, floors, anchors, i)
+                if progress:
+                    progress(len(parts) + len(meta))
             continue
         begin = [r for r in meta if r[0] == 1]
         end = [r for r in meta if r[0] != 1]
@@ -101,6 +105,8 @@ def merge(engine, decoders, blocks, floors, anchors, lanes, token, schedule):
                     engine.add(event)
                 total += count
                 assisted += count
+            if progress:
+                progress(hi - start)
             start = hi
         if end:
             total += consume(engine, decoder, end, (), floors, anchors, i)

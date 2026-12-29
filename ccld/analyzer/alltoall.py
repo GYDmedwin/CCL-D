@@ -215,6 +215,7 @@ class ExchangeBook:
         self.trackers = {}
         # Only an admission boundary. It must never enter service baselines.
         self.partial_boundaries = {}
+        self.admitted = {}
         self.loss = set()
         self.packed_records = self.packed_seals = self.packed_fallbacks = 0
 
@@ -236,6 +237,27 @@ class ExchangeBook:
             edge.update(global_src=mapping[edge['src']] if ok else None,
                         global_dst=mapping[edge['dst']] if ok else None)
         self.emit(row)
+
+    def _remember_admission(self, comm, x):
+        """A complete set of matching submissions proves admission, not completion.
+
+        Terminal rows may be buffered when the process dies. Reject a corrupt
+        prefix even if the successor has very strong independent witnesses.
+        Retain only the last per-rank starts, never another peer matrix.
+        """
+        o = x.probe
+        if (x.gaps or o.bad_clock or x.n < 3 or len(x.starts) != x.n
+                or x.starts.keys() != o.previous.keys()):
+            return
+        for (rank, idx), (done, _, _, _) in o.terminal.items():
+            base, offset = divmod(idx, 224)
+            if done != x.rows[rank, base*112][offset]:
+                return
+        for (rank, idx), (done, *_) in o.pending.items():
+            base, offset = divmod(idx, 224)
+            if done > x.rows[rank, base*112][offset]:
+                return
+        self.admitted[comm] = (x.seq, dict(x.starts))
 
     def _remember_partial(self, comm, x):
         """One missing final row, all survivors prove their own exact transfers.
@@ -381,22 +403,27 @@ class ExchangeBook:
         # A stream change removes the explicit link. A completed cut across
         # the entire group also orders the two submissions on a shared clock.
         linked = all(k == x.seq - 1 for k in x.probe.previous.values())
-        if not linked and max(prev['ends'].values()) > min(x.starts.values()):
-            return
         exits, hosts = self.exits[comm], self.hosts[comm]
-        demand = 0
+        if not linked and (any(hosts.get(p) != lost['host'] for p in x.starts)
+                           or max(prev['ends'].values()) > min(x.starts.values())):
+            return
+        demand = local_demand = 0
         for peer, start in x.starts.items():
             end = exits.get(peer)
-            if (not end or end.get('host') != lost['host'] or hosts.get(peer) != lost['host']
-                    or end['mono_ns'] <= max(start, lost['mono_ns'])
-                    or start < prev['starts'][peer]):
+            local = hosts.get(peer) == lost['host']
+            # Remote streams certify their own predecessor and successor.
+            # Only peers on the dead rank's host certify relative exit order.
+            if (not end or not end.get('host') or end['host'] != hosts.get(peer)
+                    or end['mono_ns'] <= start or start < prev['starts'][peer]
+                    or (local and end['mono_ns'] <= lost['mono_ns'])):
                 return
             expected = x.rows[peer, r//112*112][2*(r%112)+1]
             if expected == UNKNOWN:
                 return
             if expected:
                 demand += 1
-        if demand < 2:
+                local_demand += int(local)
+        if local_demand < 2:
             return
         return dict(kind='H1', root_kind='H1', roots=[r], compute_roots=[],
                     communication_roots=[], attribution_status='inferred',
@@ -406,7 +433,7 @@ class ExchangeBook:
                     predecessor_evidence=('same_stream' if linked else 'group_drained_on_same_host'),
                     evidence_scope='process_exit_and_exchange_admission',
                     confirmation_basis='verified_exit_and_unique_exchange_admission_gap',
-                    reason='one process exited before its peers and alone missed the next submission; device wait unverified')
+                    reason='one process exited before local peers and alone missed the next submission; device wait unverified')
 
     def _exit_verdict(self, comm, x, *, final=False):
         """Join a verified death to exactly one interrupted exchange.
@@ -433,9 +460,15 @@ class ExchangeBook:
         if len(mp) != x.n or len(set(mp.values())) != x.n:
             return
         partial = x.seq != 1 and x.seq-1 not in self._tracker(comm).predecessors
-        if partial and (not lost or self.partial_boundaries.get(comm) != (x.seq-1, r)
-                        or any(link != x.seq-1 for link in x.probe.previous.values())):
-            return
+        admission_only = partial and self.partial_boundaries.get(comm) != (x.seq-1, r)
+        if partial:
+            if not lost or any(link != x.seq-1 for link in x.probe.previous.values()):
+                return
+            if admission_only:
+                ordinal, starts = self.admitted.get(comm, (None, {}))
+                if (not final or ordinal != x.seq-1 or starts[r] > lost['mono_ns']
+                        or any(starts[p] > stamp for p, stamp in x.starts.items())):
+                    return
         if lost is None:
             if tail and tail.get((comm, r)) == x.seq-1:
                 return self._interrupted_exchange(comm, x, r, None)
@@ -459,6 +492,11 @@ class ExchangeBook:
             expected = x.rows[peer,base][2*(r-base)+1]
             if expected != UNKNOWN and done < expected:
                 witnesses.append(peer)
+        # Without verified predecessor transfers, queued successors alone
+        # prove nothing. Independent consumers must actually be executing the
+        # new receives, with increasing waits past the local producer's death.
+        if admission_only and len(witnesses) < 2:
+            return
         if witnesses:
             result = dict(kind='H1',roots=[r],compute_roots=[],communication_roots=[],
                           interrupted_by='rank_exit',provisional=False,
@@ -471,7 +509,14 @@ class ExchangeBook:
             result = self._interrupted_exchange(comm, x, r, lost, partial)
         if not result and final and not partial:
             result = self._admission_cut(comm, x, r, lost)
-        if result and partial:
+        if result and admission_only:
+            result.update(attribution_status='inferred', root_kind='H1', coverage_ok=False,
+                          predecessor_op_count=x.seq-1, predecessor_local_end_verified=False,
+                          process_exit_verified=True,
+                          predecessor_evidence='matching_submissions_and_same_stream_successors',
+                          confirmation_basis='verified_exit_and_active_successor_receives',
+                          reason='unique absent sender after matching submissions; independent receivers still waiting after exit')
+        elif result and partial:
             result.update(attribution_status='inferred', root_kind='H1', coverage_ok=False,
                           predecessor_op_count=x.seq-1, predecessor_local_end_verified=False,
                           predecessor_evidence='all_survivor_transfers_and_same_stream_successors',
@@ -540,6 +585,7 @@ class ExchangeBook:
         evidence = 'unavailable'
         if (status == 'consistent' and scope == 'incomplete' and why == 'end of available evidence'
                 and comm in self.exits and comm not in self.loss):
+            self._remember_admission(comm, x)
             self._remember_partial(comm, x)
         if status == 'consistent' and scope == 'remote_plans_observed':
             evidence = x.probe.validate_final(x)
@@ -770,6 +816,7 @@ class ExchangeBook:
             self.world.pop(c,None)
             self.trackers.pop(c,None)
             self.partial_boundaries.pop(c,None)
+            self.admitted.pop(c,None)
             self.loss.discard(c)
             self.global_world.pop(c,None)
             self.invalid.discard(c)

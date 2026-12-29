@@ -139,8 +139,9 @@ class FollowClocks(unittest.TestCase):
         sent = []
         pool = watch_workers.Workers.__new__(watch_workers.Workers)
         pool.nodes = pool.count = 2
+        pool.activity = [0., 0.]
         pool.placement = watch_workers.Placement(2)
-        pool.lanes = [SimpleNamespace(submit=lambda fn, pipe, req: sent.append(req))]*2
+        pool.lanes = [SimpleNamespace(submit=lambda fn, pipe, req, activity, idx: sent.append(req))]*2
         pool.pending, pool.paused, pool.credits = [], set(), {}
         pool.queued_bytes = pool.peak = pool.overlapped = 0
         pool.assisted = pool.assisted_cuts = pool.fallback_chunks = 0

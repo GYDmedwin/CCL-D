@@ -97,6 +97,27 @@ class Tests(unittest.TestCase):
             self.w.ingest(event(8, r, op, 4_000_000_000))
         rolling.post(self.folder / "status.json", self.w.finish())
 
+    def test_watch_accounting_excludes_superseded_heartbeat_state(self):
+        self.pair(1)
+        for beat in range(5):
+            for rank in (0, 1):
+                self.w.ingest(event(5, rank, 1, 200 + beat))
+            if beat == 2:
+                self.w.flush()
+        self.pair(2)
+        self.seal(3)
+        receipt = load(self.folder / 'status.json')
+        self.assertEqual(receipt['received_heartbeats'], 10)
+        self.assertEqual(self.start().wait(timeout=12), 0)
+        watch = load(self.state)
+        seen = watch['events_since_rebuild']
+        self.assertTrue(watch['drain_complete'] and watch['coverage_ok'])
+        self.assertEqual(seen['heartbeat'], 2)
+        self.assertEqual(seen['entered'], 4)
+        self.assertEqual(seen['complete'], 4)
+        self.assertEqual(receipt['received'] - receipt['received_heartbeats'],
+                         watch['records_this_process'] - seen['heartbeat'])
+
     def test_supervised_stop_drains_final_commit_and_seal(self):
         auto = self.run_dir / "auto.json"
         rolling.checkpoint(auto, dict(load(auto), watch=True))

@@ -38,6 +38,7 @@ class InFlight(unittest.TestCase):
         pool.count = pool.nodes = 1
         pool.placement = ww.Placement(1)
         pool.links = [(None, None)]
+        pool.activity = [0.]
         pool.lanes = [SimpleNamespace(submit=lambda *x: None)]
         pool.peak = pool.overlapped = 0
         pool.credits = {42: 105}
@@ -69,10 +70,11 @@ class InFlight(unittest.TestCase):
                 peer.close()
                 pool = ww.Workers.__new__(ww.Workers)
                 pool.links = [(host,p)]
+                pool.activity = [0.]
                 pool.lanes = [ThreadPoolExecutor(max_workers=1)]
                 try:
                     data = b'x' if partial else bytes(4 * 1024 * 1024)
-                    task = pool.lanes[0].submit(ww.exchange, host, data)
+                    task = pool.lanes[0].submit(ww.exchange, host, data, pool.activity, 0)
                     pool.pending = [([task], time.monotonic()+.3, {}, False, False)]
                     with self.assertRaises(TimeoutError):
                         pool.drain(None,None)
