@@ -234,6 +234,77 @@ class BoundaryProof(unittest.TestCase):
                 self.assertFalse(run(no_local, live))
 
 
+    def test_earlier_drain_cannot_depend_on_a_later_stall(self):
+        from ccld.analyzer.results import report_roots
+        for op in OPS:
+            history = init()+[e for seq in range(1,10) for e in exchange(op,seq,10*seq)]
+            def decisions(t, delay, positive=True, live=False, queued=False):
+                data = history+list(exchange(op,10,t,late=delay,corroborate=positive))
+                if queued:
+                    # Same late call, but its preceding exchange kept it
+                    # blocked until the exact next submission.
+                    data = [dict(e, mono_ns=(t+delay)*MS)
+                            if e.get("phase")=="plan_seen" and e["op_count"]==9
+                            and e["rank"]==2 else e for e in data]
+                out = []
+                if live:
+                    b = ExchangeBook(out.append, cfg=CFG)
+                    for row in data:
+                        b.add(row)
+                    b.close()
+                else:
+                    replay(data[::-1], out.append, cfg=CFG)
+                return [item['global_roots'] for row in out for item in [report_roots(row)]
+                        if item.get('global_roots') and item.get('op_count')==10
+                        and not item.get('provisional')]
+            for live in (False,True):
+                # Prior completion at 91, peers at 191. Arrival severity
+                # cannot retroactively shrink that 100 ms idle boundary.
+                for delay in (5,10,20,50,80,100):
+                    self.assertEqual(decisions(191, delay, live=live), [[14]])
+                self.assertFalse(decisions(191, 50, positive=False, live=live))
+                self.assertFalse(decisions(191, 1, live=live))
+                self.assertFalse(decisions(191, 50, live=live, queued=True))
+                self.assertFalse(decisions(100, 6, live=live))
+
+    def test_receiver_history_fills_only_missing_controls_after_drain(self):
+        from ccld.analyzer.results import report_roots
+        op = 'AllToAllv'
+        def trial(*, prior_parts=2, competing=False, many=False, delay=50, when=191):
+            data = init()+[e for seq in range(1,10) for e in exchange(op,seq,10*seq)]
+            for e in data:
+                for edge in e.get('peer_progress', ()):
+                    edge[2] = prior_parts
+            # Two direct witnesses. Receiver 3 has no other transfer with
+            # two parts in this wave. Receivers 4 and 5 see no extra wait.
+            for e in exchange(op,10,when,late=delay):
+                for edge in e.get('peer_progress', ()):
+                    idx = edge[0]
+                    if e['rank'] in (4,5) and idx == 5:
+                        edge[4] = 100
+                    if e['rank'] == 3 and idx%2 and idx != 5:
+                        edge[2] = 4
+                        if idx == 1 and competing:
+                            edge[2], edge[4] = 2, delay*1000
+                        if many:
+                            edge[4] = delay*1000
+                data.append(e)
+            rows = []
+            replay(data[::-1], rows.append, cfg=CFG)
+            return [item for row in rows for item in [report_roots(row)]
+                    if item.get('global_roots') and item.get('op_count')==10]
+        row, = trial()
+        self.assertEqual(row['global_roots'], [14])
+        ballot = row['receiver_ballots']['2']
+        self.assertEqual(ballot['contemporary_receivers'], [0,1])
+        self.assertEqual(ballot['receivers'], [0,1,3])
+        self.assertEqual(set(ballot['historical_receivers']), {'3'})
+        self.assertEqual(ballot['positive_peers'], 5)
+        self.assertFalse(trial(prior_parts=4))
+        self.assertFalse(trial(competing=True))
+        self.assertFalse(trial(many=True))
+        self.assertFalse(trial(delay=6, when=100))
+
     def test_repeat_requires_a_fresh_admission_and_peer_wait(self):
         for op in OPS:
             records = init()+[e for q in range(1,10) for e in exchange(op,q,10*q)]

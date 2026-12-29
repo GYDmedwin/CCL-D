@@ -1,11 +1,33 @@
 # CCL-D 在线与离线部署手册
-RCCL 2.22.3-1 · DTK 26.04 · `rccl` · 2026-12-25
+RCCL 2.22.3-1 · DTK 26.04 · `rccl` · 2026-12-29
 
 [配套 PDF](CCL-D-RCCL-Deployment.pdf) · [在线输入证据接入](NATIVE_INPUT.md) · [验证范围](VALIDATION.md)
 
 > 原有命令可继续使用。需要判断提交前晚到与设备排队时，请先按[在线输入证据接入](NATIVE_INPUT.md)构建，再按本文第 4 节配置节点。附录中使用独立构建目录，请保留对应的 `CCLD_LIB` 路径。
 
+## Watch 收尾与故障复核
+
+滚动采集和分析使用同一分支的 `ccld/` 与 `tools/ccld-deploy/`。从上一个同分支版本升级可以沿用原来的 RCCL。要启用新版快照解码，请按下文重新编译 CPU 扩展。使用库旁自动采集脚本的部署也要更新其中的 `rolling.py`。封存后请保留整个采集目录，包括每个节点的 `recent.sqlite`、`recent.txn` 和 `status.json`。锁文件可能是空文件，请一并保留。
+
+先在 `finished.json` 核对训练进程的 `training_exit_codes` 与分析进程的 `watch_returncode`。两者彼此独立。只在使用 `offline --watch` 时检查 `watch_outcome`。
+
+| 状态 | 如何判断 |
+|---|---|
+| `complete` | Watch 已排空且检查通过。还需核对训练退出情况。 |
+| `drained_with_gaps` | 已读完可用记录，仍存在数据缺口。故障进程退出时可能出现。查看 `coverage_issues` 和相关操作的证据。 |
+| `not_drained` | 无法确认所有数据库已封存并追到末尾。先保留各节点的滚动库和状态文件。 |
+| `interrupted` | 查看 `watch.log` 与 `watch-exit-*.json` 中的退出码、信号及最后一次检查点。启动器自身被终止时可能没有收据。 |
+
+- 在各节点 `status.json` 的 `stream_terminations` 中，`comm_end`、`owner_exit` 和 `unverified_eof` 按通信流统计。同一训练进程可以有多个流。`truncated_streams` 与 `lost_with_open_ops` 为交叉计数，不要重复加总。后一项仅统计尚有常规或 PP 操作未结束的流，交换计划仍需单独核查。
+- `watch-status.json` 中 `h1_updates` 按通信组和操作序号匹配 `hang` 类 H1 与随后到来的 `resolved`。保留原始输出。待匹配项最多 4096 条，超出时计入 `untracked`。未看到解除证据不能直接断定进程仍然挂起。
+- 读取遇锁时会保留同一批次的已读结果。新鲜度尚未核实时不会据此判定缺席。检查 `reader_load` 的 `lock_retries`、`reused_sources` 和 `transient_readers`，并对照 `backlog_this_process`、`cursor` 与 `committed`。封存后只要进度继续推进就可以继续等待，受 `--wait-s` 总预算约束。发生覆盖缺口仍需检查 `resyncs` 和 `unread_pressure_evictions`。
+- MoE 的 `predecessor_local_end_verified=false` 表示没有证明前序本地完成。只有进程退出、唯一缺席、前序匹配声明、同流顺序和独立接收端持续等待共同支持时，才可用这类不完整前序推定 H1。跨机时不直接比较异机单调时钟。
+- 单次晚到需要核对前序是否排空、同机入场分散程度、额外偏差增长及接收端多数佐证。前序空闲的判断仅使用已经形成的参照时间，不随目标成员后续晚到的时长增加。推定 S1 只能说明操作入场异常，不能据此确定设备故障。
+- 在测试构建中，`TESTONLY_RCCL_INJECT` 标记描述主机为匹配的集合通信工作项设置了注入。必须核对通信组、操作号、组内 Rank 和类别。独立 AllReduce 的标记不能证明原生 AllToAll 或 AllToAllv 分拆后的 Send/Recv 执行过设备注入。
+
 ## 如何读取根因与晚到记录
+
+Ring 方向诊断在三次观测中逐次核对输入等待。排队足以解释当次耗时，或就绪区间同时容许正常与异常两种解释时，该次方向不计入多数。它仍占本次观察位置，避免旧证据跨越长队列。后续操作也不能替它投票。若已有两次有效支持，仍会独立检查当前操作。此路径的输出中，`directional_support_ops` 列出实际支持通信归因的操作号，`input_excluded_ops` 列出因输入状态排除的操作号。操作号只在对应通信域内有意义。
 
 **从本分支 `98f5e8f` 升级。** 原有 `librccl.so.1` 和批量解码扩展可继续使用。复查历史作业只需更新回放端的 `ccld/` 与 `tools/ccld-deploy/`。下次训练前将这两个目录同步到分析主机和各训练节点，按原命令启动。作业运行期间请保留当前脚本。
 
@@ -334,6 +356,44 @@ python3 "$KIT/deploy.py" train "$I" -- bash train_node.sh
 第一行只执行一次。各训练机设置本机 I 和 IP 后执行第二行。Agent 都就绪后，在分析主机执行第三行。center.log 就绪后各训练机执行最后一行。此方式无二进制副本，收尾后安全移除 pull.token。
 
 > 多网卡节点可在各节点设置 CCLD_BIND_IP 或传 --bind。节点 0 必须能访问每个 Agent 的 TCP 端口。默认 --wait-s 180 用于启动及收尾协调，不限制训练总时长。
+
+### Dense 长跑与大规模 Watch
+
+从上一版更新时，在每个节点更新同一提交的 `ccld/` 和 `tools/ccld-deploy/`。沿用相同分支已编好的 CCL-D RCCL 即可。若库旁有自动采集工具副本，记得一起更新。已有训练进程不会热加载更新。
+
+在运行分析器的主机或容器内，切到仓库根目录，用实际启动 Watch 的 Python 执行以下两行。第一行只编译 CPU 解码模块，所有节点共用同一份代码和 Python 环境时只需执行一次。
+
+```bash
+python3 -B ccld/tools/build_snapshot.py
+python3 -B -c 'from ccld.tools.decode_async_wait import _scan; assert _scan is not None; print(_scan.__name__)'
+```
+
+输出 `scan_v2` 表示新模块可用。旧模块或没有编译器时仍可用 Python 解码。批量路径只复用已经验过的静态布局。首次发送范围、前序等待、操作绑定和计数逐次核对。模块的加速比取决于记录类型和分块方式。
+
+在 Dense 的各训练节点可先尝试 `export NCCL_CCLD_COMMON_PROBE=1`。它让同一进程中的通信域按共同节奏唤醒采集线程。默认关闭，取消设置即可还原。不必调整通道数、基线倍率或告警重复次数。比较训练步时时，两组使用同一模型、并行布局、输入和训练核配置。同步查看监控是否跑完全程。
+
+若已使用 `ccld.tools.ep_launch rank` 和有效的 `CCLD_EP_CPU_PLAN`，可选用 `CCLD_OBSERVER_PLACEMENT=1` 把 Rank 内的采集线程放在各自的辅助核上。滚动采集器和常驻 Watch 会检查进程被分配的 CPU，在计划外仍有足够物理核时使用这些核。日志中的 `CCLD_AUX_PLACEMENT` 列出实际使用的 CPU。没有计划、掩码仅含训练核与辅助核或余量不足时，保留原有进程亲和性。仅设置这个开关不会为普通训练命令创建绑核方案。
+
+采集器让解包与数据库提交并行。预处理队列最多缓存 48 个包，每包至多 128 帧。每帧都核对压缩省略的尾部字节，保留逐帧有效载荷。数据库仍由单个写入线程按序提交。收到记录、数据库提交和 Watch 确认消费是三个不同的进度。
+
+共享存储写入变慢时，采集器会按已经收到、尚未处理的帧数合并提交，保留原有的分块顺序和容量限制。上一次提交完成后才开始下一批的计时。节点封存后可在 `status.json` 查看 `largest_commit_records`（单次提交最多处理的记录数）、`catchup_commits`（超过 16,384 条的提交次数）和 `receive_peak_bytes`（接收队列峰值）。若队列接近 128 MiB，先确认共享存储写入和节点 CPU 是否能跟上持续输入。在训练期间请通过 Watch 查看进度，避免持有读锁做整库扫描。
+
+当窗口接近容量上限时，采集器会按未确认记录和在途操作保护证据。新建滚动库按容量选用 4 到 32 KiB 的 SQLite 页。出现排队时，在原有时间和条数上限内合并相邻提交，各分块仍保留各自的序号与时间。Watch 跟读大容量滚动库时，采集器将主动回收拆成较短的事务，缩短读写互斥时间。实际空间耗尽时仍会紧急回收。每个节点采集器按需使用最多约 128 MiB 的数据库页缓存，另外还需要接收队列、压缩块等内存。它们不计入落盘容量。原有封存库可直接回放。
+
+遇到 `Node collector stopped unexpectedly` 时，先查看对应节点的采集日志和采集进程退出码。采集异常且数据库仍可写时，写入端会额外在未封存库中标记中断，使 Watch 能在目录更新延后时识别失败。请保留原库、运行目录与启动器日志，不要自行补写封存文件。进程被强制终止或存储不可写时可能没有库内标记。
+
+结束后，可在每个节点的 `status.json` 查看 `page_bytes`、`cache_kib`、`grouped_parts` 和 `commit_max_ms`。用 `receive_peak_bytes` 查看接收队列峰值，该值不含数据库缓存和预处理队列。只看到 `pressure_evictions` 增加，表示回收过旧数据。使用 Watch 时，另查 `unread_pressure_evictions`、`source_drops`、`late_after_cut` 和 Watch 的重建记录，才能判断是否影响了证据。若采集或分析持续落后，有限磁盘无法无限留存未读记录，排查时需同时保留状态文件与 Watch 日志。
+
+- **运行中**　跟踪 `watch-status.json` 的 `cursor`、`committed`、`records_this_process` 和 `backlog_this_process.last_batches` 的趋势。读取游标前移不代表已经完成判定。Watch 依据本轮各节点的压缩数据量调整后续批数。节点遇锁时保留其他节点已读的完整批次，所有相关操作完成判定后才确认消费。每个分析进程仅在处理了新数据时续期。进度通知不会确认已读，其他健康进程也不能代替卡死的进程续期。
+- **收尾时**　核实 `drain_complete=true`、`cursor=committed`，再看 `coverage_ok`、`coverage_issues` 和各节点 `unread_pressure_evictions`。封存时有进程退出可同时具备完整的已提交数据和 `rank_liveness` 警告。健康训练从起点跟读、无重启、无重建、无截断时，可核对下式。左边求所有节点的和，右边来自最终的 `watch-status.json`。
+
+  ```text
+  Σ(received - received_heartbeats) = records_this_process - events_since_rebuild.heartbeat
+  ```
+
+  `status.json` 的 `received` 包含每次心跳。滚动库按通信流只保留最新心跳，读写总数可能不同。该式排除心跳，不排除通信快照。没有心跳时右侧心跳数取零。旧采集器未记录 `received_heartbeats` 时不能按零推算，也不能只凭总数差额断言正常。请同时核对操作序号、完成数、流的收尾和覆盖标记。
+
+- **持续积压时**　先给分析器留足独立 CPU 核。在有多个独立通信域和空闲核的前提下，可对照测试 `CCLD_WATCH_WORKERS=16`。该选项不改变通信通道数，也不拆开同一通信域的归因状态。若写入长期快于消费，增大滚动容量只能延长保留时间。此时应重新测算所需分析资源。请勿让多个 Watch 同时写入一个作业目录。
 
 ### 批量解码快照
 

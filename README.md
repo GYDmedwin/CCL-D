@@ -1,6 +1,10 @@
 # CCL-D for RCCL
 
-> **本次升级**　从本分支 `98f5e8f` 升级，只需同步 `ccld/` 和 `tools/ccld-deploy/`，无需重编 RCCL。直接用 LD_PRELOAD 自动滚动采集时，请一并更新库旁的 `ccld-offline/rolling.py`。
+**Ring 慢通信**　每一票先核对该操作自身的输入等待，再判断方向是否持续。可在[根因记录](tools/ccld-deploy/DEPLOYMENT.md#如何读取根因与晚到记录)中查看实际支持操作与被排除操作。
+
+**长时间训练使用 Watch**　已有上一版同分支 CCL-D 库可继续使用。请更新各节点的分析器与部署工具，并在分析环境重新执行 `python3 -B ccld/tools/build_snapshot.py` 启用新一版 CPU 批量解码。Dense 可对照测试 `NCCL_CCLD_COMMON_PROBE=1`。查看[大规模运行与积压排查](tools/ccld-deploy/DEPLOYMENT.md#dense-长跑与大规模-watch)了解进度、封存和覆盖检查。
+
+> **自动滚动采集**　直接用 LD_PRELOAD 启动时，请一并更新库旁的 `ccld-offline/rolling.py`。
 
 > **[连续弱 S1](tools/ccld-deploy/DEPLOYMENT.md#如何复核连续弱-s1)**　多次交换共同指向同一晚到 Rank 时，查看 `global_roots` 和 `attribution_status=inferred`。`admission_series` 列出支持这次推定的操作，不能把每一条都算作一次告警。回放返回 2 时，按[覆盖缺口排查步骤](tools/ccld-deploy/DEPLOYMENT.md#回放返回-2-时如何排查)检查 `coverage_issues` 和 `coverage_examples`。
 

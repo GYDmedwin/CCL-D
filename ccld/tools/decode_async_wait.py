@@ -15,12 +15,12 @@ if __package__:
     from .decode_ccld_binary import (CHANNEL_PARENTS, FRAGMENT_KINDS, FRAGMENT_VERSION, MAX_CHANNELS,
                                      RANK_STREAM_LOST, RECORD_BYTES, RECORD_CHANNELS, RING_WAIT, TREE_WAIT,
                                      TREE_WAIT_CHANNEL_FIELDS, WAIT_CHANNEL_FIELDS, ChannelMetrics,
-                                     Event, channel_payload, decode_event, parse_event, text)
+                                     Event, attach_entry, attach_stream, channel_payload, decode_event, parse_event, text)
 else:
     from decode_ccld_binary import (CHANNEL_PARENTS, FRAGMENT_KINDS, FRAGMENT_VERSION, MAX_CHANNELS,
                                     RANK_STREAM_LOST, RECORD_BYTES, RECORD_CHANNELS, RING_WAIT, TREE_WAIT,
                                     TREE_WAIT_CHANNEL_FIELDS, WAIT_CHANNEL_FIELDS, ChannelMetrics,
-                                    Event, channel_payload, decode_event, parse_event, text)
+                                    Event, attach_entry, attach_stream, channel_payload, decode_event, parse_event, text)
 
 
 def fragment_info(e):
@@ -50,6 +50,15 @@ _U64 = struct.Struct('<Q')
 _START_WINDOW = struct.Struct('<Q16xQ')
 
 
+_ORIGIN = struct.Struct('<3Q')
+
+
+def checked_origin(count, low, high, channels):
+    if not (0 < count < 1 << channels and 0 < low <= high < 1 << 63):
+        raise ValueError('invalid credit-free Ring origin')
+    return count, low, high
+
+
 class SnapshotTemplate:
     """One validated V1 wait/snapshot or wait/complete pair. Never cache a mutable channel view.
 
@@ -59,12 +68,25 @@ class SnapshotTemplate:
     """
     def __init__(self, wait, raw, event):
         self.wait_prefix = wait[:24]
-        self.wait_header = wait[40:Event.channels.offset]
+        self.wait_header = wait[40:48], wait[72:Event.channels.offset]
         self.prefix = raw[:24]
         self.work = raw[48:64]
         self.members = raw[72:80]
-        self.header = raw[88:Event.channels.offset]
+        self.header = raw[88:256]
         self.prototype = event.copy()
+        # Cache layout only. The same channel set can carry a different
+        # first-send witness or a new (possibly invalid) HIP binding.
+        self.origin = self.prototype.pop('_first_send', None) is not None
+        self.span_tag = None
+        self.prototype.pop('_stream_span', None)
+        self.prototype.pop('_stream_prefix', None)
+        self.prototype.pop('_source_at_record', None)
+        if (event['event'] == 'complete' and event.get('wait_probe')
+                and event['op'].lower() in ('allreduce', 'allgather', 'reducescatter')
+                and event['algorithm'].lower() == 'ring'
+                and raw[248:256] in (b'hipWv1\0\0', b'hipPv1\0\0', b'hipWv2R\0', b'hipWv2B\0')):
+            self.span_tag = raw[248:256]
+            self.comm = int(event['comm_hash'], 16)
         self.bandwidth = None
         if event['event'] == 'complete':
             n = event['world_size']
@@ -82,9 +104,9 @@ class SnapshotTemplate:
 
     def decode(self, wait, raw, op, stamp):
         offset = Event.channels.offset
-        if (wait[:24] != self.wait_prefix or wait[40:offset] != self.wait_header or
+        if (wait[:24] != self.wait_prefix or (wait[40:48], wait[72:offset]) != self.wait_header or
                 raw[:24] != self.prefix or raw[48:64] != self.work or
-                raw[72:80] != self.members or raw[88:offset] != self.header):
+                raw[72:80] != self.members or raw[88:256] != self.header):
             return None
         # Wait records can carry RDW1/RDW2 data, prefixes, and pending bits.
         # Preserve the new bytes even when all counters appear unchanged.
@@ -105,19 +127,17 @@ class SnapshotTemplate:
             return None
         start, window = _START_WINDOW.unpack_from(raw, 40)
         first = _U64.unpack_from(raw, 80)[0] if 'first_progress_observed_mono_ns' in self.prototype else None
-        return self.materialize(op, stamp, start, window, first, payload, ring, tree)
+        return self.materialize(op, stamp, start, window, first, payload, ring, tree,
+                                wait[48:72], raw[256:offset])
 
-    def materialize(self, op, stamp, start, window, first, payload, ring, tree):
+    def materialize(self, op, stamp, start, window, first, payload, ring, tree, origin, span):
         if not window:
             raise ValueError('invalid channel snapshot dimensions')
         event = self.prototype.copy()
-        # A cached layout never authorizes the next operation's input proof.
-        # An identical wire footer may have been replayed with a different key.
-        if '_stream_span' in event and (event['op_count'] != op or
-                event['start_mono_ns'] != start or event['mono_ns'] != stamp):
-            event.pop('_stream_span')
-            event.pop('_stream_prefix', None)
-            event.pop('_source_at_record', None)
+        if self.origin:
+            event['_first_send'] = checked_origin(*_ORIGIN.unpack(origin), event['n_channels'])
+        if self.span_tag is not None:
+            attach_stream(event, self.span_tag, span, op, self.comm, start, stamp)
         if 'first_progress_observed_mono_ns' in event:
             if not start <= first < stamp:
                 raise ValueError('first progress is outside the observed operation')
@@ -139,24 +159,32 @@ _SEQ_STAMP = struct.Struct('<QQ')
 
 
 try:
-    from ._snapshot_batch import scan as _scan
+    from ._snapshot_batch import scan_v2 as _scan
 except ImportError:
     _scan = None
 
 
 def batch_index(decoder, data, compact):
-    """Never speculate across a fragment, a pending pair or an ABI change."""
+    """Never speculate across a fragment, a matching pending pair or an ABI change."""
     if (_scan is not None and type(decoder) is WaitDecoder and decoder.defer_channels
-            and not decoder.pending and not decoder.fragments and type(data) is bytes
+            and (not decoder.pending or (compact and len(decoder.pending) < 4096))
+            and not decoder.fragments and type(data) is bytes
             and len(data) >= 4 * 296 and RECORD_BYTES == 2088
             and Event.channels.offset == 296 and Event.nChannels.offset == 100
             and Event.reason.offset == 232 and WAIT_CHANNEL_FIELDS.size == 56):
-        return _scan(data, compact)
+        batch = _scan(data, compact)
+        # A compact part is single-stream. A half-pair on a different
+        # stream cannot match a key here; the live mixed format cannot
+        # make that guarantee. Keep pending pairs in their original order.
+        if batch and decoder.pending and any(k[:2] == batch[:2] for k in decoder.pending):
+            return None
+        return batch
 
 
 def batch_events(decoder, items, templates=None):
     """Decode in arrival order. Nothing mutable is shared with another event."""
     layouts = []
+    pending = len(decoder.pending)
     offset = -1
     for row in items:
         if type(row) is bytes:
@@ -172,7 +200,7 @@ def batch_events(decoder, items, templates=None):
             if event is None:
                 decoder.consume(wait)
                 event = decoder.consume(raw)
-                if not event or not event.get('wait_probe') or decoder.pending:
+                if not event or not event.get('wait_probe') or len(decoder.pending) != pending:
                     raise ValueError('inconsistent batch wait record')
                 # Save the prototype before a consumer can mutate the event.
                 layout = SnapshotTemplate(wait, raw, event)
@@ -182,8 +210,8 @@ def batch_events(decoder, items, templates=None):
                     templates[key] = layout
             layouts.append(layout)
         else:
-            slot, seq, stamp, start, window, first, payload, ring = row
-            event = layouts[slot].materialize(seq, stamp, start, window, first, payload, ring, None)
+            slot, seq, stamp, start, window, first, payload, ring, origin, span = row
+            event = layouts[slot].materialize(seq, stamp, start, window, first, payload, ring, None, origin, span)
         yield offset, event
 
 
@@ -246,6 +274,7 @@ class WaitDecoder:
         self.fragments = {}
         self.defer_channels = defer_channels
         self._headers = {}
+        self._entries = {}
         self._ring = None
 
     def _record(self, e, raw):
@@ -254,8 +283,27 @@ class WaitDecoder:
         # type, rank, world, operation signature, mode, layout and reason.
         # The first sample, every fence and every native P2P record goes
         # through the general decoder, including its extra field checks.
-        if ((e.type == 4 and raw[248:256] in (b'hipWv1\0\0', b'hipPv1\0\0', b'hipWv2R\0', b'hipWv2B\0')) or
-                (e.type == 2 and raw[232:240] in (b'hipInV1\0', b'seqSPv1\0'))):
+        if e.type == 2 and not e.mode & (1 << 29) and raw[232:240] in (
+                b'\0' * 8, b'hipInV1\0', b'seqSPv1\0'):
+            # Operations alternate in a single stream. Cache their validated
+            # static descriptors, never the input/sequence proof.
+            key = raw[:24], raw[48:64], raw[72:80], raw[88:240]
+            entry = self._entries.get(key)
+            if entry is not None:
+                record = entry.copy()
+                record['mono_ns'], record['op_count'] = e.nowNs, e.seq
+                if raw[232]:
+                    attach_entry(record, e, raw)
+                return record
+            record = decode_event(e, raw)
+            entry = record.copy()
+            entry.pop('_sequence_scope', None)
+            entry.pop('_input_scope', None)
+            if len(self._entries) >= 16:
+                del self._entries[next(iter(self._entries))]
+            self._entries[key] = entry
+            return record
+        if e.type == 4 and raw[248:256] in (b'hipWv1\0\0', b'hipPv1\0\0', b'hipWv2R\0', b'hipWv2B\0'):
             return decode_event(e, raw)
         header = raw[:24], raw[48:64], raw[72:80], raw[88:Event.channels.offset]
         previous = self._headers.get(e.type)
@@ -327,10 +375,9 @@ class WaitDecoder:
                     peers[cid] = parent
             first_send = None
             if e.type == RING_WAIT and e.reason == b'srcFree1':
-                if (part is not None or e.reserved!=4 or not 0<e.count<1<<e.nChannels
-                        or not 0<e.bytes<=e.windowNs<1<<63):
+                if part is not None or e.reserved != 4:
                     raise ValueError('invalid credit-free Ring origin')
-                first_send = (e.count,e.bytes,e.windowNs)
+                first_send = checked_origin(e.count, e.bytes, e.windowNs, e.nChannels)
             self.pending[key] = (e.type, peers, payload, first_send)
             return None
         if self.defer_channels and type(raw) is bytes and e.version == 1 and e.type in (2, 3, 4):

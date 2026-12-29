@@ -39,6 +39,75 @@ def post(path, obj):
     os.replace(temp, path)
 
 
+def drain_watch(run, watcher, budget):
+    """After all writers seal, wait for committed progress within --wait-s."""
+    idle = max(1, min(60, budget * 0.65))
+    now = time.monotonic()
+    deadline, idle_end = now + budget, now + idle
+    high = None
+    while watcher.poll() is None:
+        try:
+            state = load(run / "watch-status.json")
+            cursor = state.get("cursor") if isinstance(state, dict) else None
+            if (isinstance(cursor, list) and cursor and
+                    all(type(v) is int and v >= 0 for v in cursor)):
+                committed = sum(cursor)
+                if high is not None and committed > high:
+                    idle_end = time.monotonic() + idle
+                high = max(high or 0, committed)
+        except (OSError, ValueError):
+            pass
+        remaining = min(deadline, idle_end) - time.monotonic()
+        if remaining <= 0:
+            say("Watch drain reached", "--wait-s" if deadline <= idle_end else
+                "the no-progress timeout", "at committed batches", high,
+                "Check watch-status.json or resume follow.py.")
+            stop(watcher, 25)
+            return
+        try:
+            watcher.wait(timeout=min(remaining, 5.0, idle / 3))
+            return
+        except sp.TimeoutExpired:
+            pass
+
+
+def record_watch_exit(run, watcher, stage, nodes):
+    """Supervisor receipt survives SIGKILL of the analyzer. Preserve each attempt."""
+    code = watcher.poll()
+    if code is None:
+        return
+    target = run / f"watch-exit-{watcher.pid}.json"
+    try:
+        if target.exists():
+            return
+        try:
+            last = load(run / "watch-status.json")
+        except (OSError, ValueError):
+            last = {}
+        if not isinstance(last, dict):
+            last = {}
+        post(target, dict(pid=watcher.pid, stage=stage, nodes=nodes, returncode=code,
+                          signal=-code if code < 0 else None, recorded_ns=time.time_ns(),
+                          last_checkpoint={k: last[k] for k in
+                              ("state", "coverage_ok", "drain_complete", "resyncs", "error",
+                               "reader_load", "backlog_this_process", "records_this_process")
+                              if k in last}))
+    except OSError as err:
+        say("Cannot record watcher exit:", err)
+
+
+def watch_outcome(status, returncode):
+    # Return 2 can mean a completed but incomplete capture, or an exception.
+    # A watcher killed after the last checkpoint is still a process failure.
+    if returncode not in (0, 2) or status.get("state") != "finished" or status.get("error"):
+        return "interrupted"
+    if status.get("drain_complete") is not True:
+        return "not_drained"
+    if returncode == 2 or status.get("coverage_ok") is not True:
+        return "drained_with_gaps"
+    return "complete"
+
+
 def load(path):
     return json.loads(path.read_text())
 
@@ -532,7 +601,11 @@ def main():
         say("Launching training on node", i)
         train = sp.Popen([*DEPLOY, "train", str(i), "--", *cmd])
         warned = restarted = False
+        last_exit = None
         while train.poll() is None:
+            if a.watch and i == 0 and center.poll() is not None and last_exit != center.pid:
+                record_watch_exit(run, center, "training", n)
+                last_exit = center.pid
             if a.watch and i == 0 and not restarted and center.poll() == -signal.SIGKILL:
                 # One bounded recovery attempt. Never loop on bad data or user-requested stops.
                 restarted = True
@@ -613,6 +686,8 @@ def main():
             run / f"check-{i}.json",
             {
                 "node_ok": ok,
+                **({"stream_terminations": report["stream_terminations"]}
+                   if recent and "stream_terminations" in report else {}),
                 "bin_ok": not arch or not (arch.problem or arch.is_alive()),
                 "records_saved": arch.count if arch else None,
                 "error": arch.problem if arch else None,
@@ -634,18 +709,14 @@ def main():
             }
             if a.watch:
                 # Do not wait for the watcher before sealing all node databases.
-                try:
-                    center.wait(timeout=max(1, min(60, a.wait_s * 0.65)))
-                except sp.TimeoutExpired:
-                    say("Watch drain timed out. Check watch-status.json or resume follow.py.")
-                    stop(center, 25)
+                drain_watch(run, center, a.wait_s)
                 state = run / "watch-status.json"
                 report["watch"] = load(state) if state.exists() else {}
+                report["watch_returncode"] = center.returncode
+                report["watch_outcome"] = watch_outcome(report["watch"], center.returncode)
                 clean = (
                     clean
-                    and center.returncode == 0
-                    and report["watch"].get("state") == "finished"
-                    and report["watch"].get("coverage_ok") is True
+                    and report["watch_outcome"] == "complete"
                 )
                 report["basic_checks_ok"] = clean
             post(run / "finished.json", report)
@@ -654,7 +725,11 @@ def main():
                 run / "finished.json",
             )
         else:
-            wait_for(lambda: (run / "finished.json").is_file(), "job report", check_abort=False)
+            if a.watch:
+                # Start the report budget at the same boundary as the leader.
+                wait_for(lambda: (run / "drained.json").is_file(), "writer seals", check_abort=False)
+            wait_for(lambda: (run / "finished.json").is_file(), "job report", check_abort=False,
+                     minimum=a.wait_s + 30 if a.watch else 0)
         return rc if rc >= 0 else 128 - rc
     except KeyboardInterrupt:
         if claimed and rc is None:
@@ -683,6 +758,8 @@ def main():
             stop(agent, max(20, min(60, a.wait_s * 0.5)),
                  local.with_suffix(".stack") if agent is not None else None)
             stop(center, 25)
+            if i == 0 and center is not None:
+                record_watch_exit(run, center, "startup" if train is None else "drain", n)
         else:
             stop(center, 15)
         if arch and arch.is_alive():

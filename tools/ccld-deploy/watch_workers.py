@@ -49,6 +49,21 @@ def credits(engine):
     return result
 
 
+class _Progress:
+    """Report only actual completed input work. This is never a durable ACK."""
+    def __init__(self, pipe):
+        self.pipe = pipe
+        self.last = time.monotonic()
+        self.count = 0
+
+    def __call__(self, count):
+        self.count += count
+        now = time.monotonic()
+        if count and now - self.last >= 1.0:
+            self.pipe.send(("progress", self.count))
+            self.last = now
+
+
 def _owner(pipe, cfg, nodes, floors, anchors, bindings=(), lanes=(), send=None):
     from ccld.analyzer.live import LiveAnalysis, Endpoint
     from follow import consume_ordered, reader_pressure, replay_frontiers
@@ -77,16 +92,17 @@ def _owner(pipe, cfg, nodes, floors, anchors, bindings=(), lanes=(), send=None):
                 state = engine.comms.pop(comm, None)
                 gaps[comm] = state.next_op if state else None
             start = time.monotonic_ns()
+            progress = _Progress(pipe)
             assisted = replayed = 0
             if job and job[0] == 'expand':
-                wide_decode.expand(send, token, job[1], floors)
+                wide_decode.expand(send, token, job[1], floors, progress)
                 total = 0
             elif job:
                 require(not excluded and job[0] == 'merge', 'Invalid decode assistance')
                 total, assisted, replayed = wide_decode.merge(
-                    engine, decoders, blocks, floors, anchors, lanes, token, job[1])
+                    engine, decoders, blocks, floors, anchors, lanes, token, job[1], progress)
             else:
-                total = consume_ordered(engine, decoders, blocks, floors, anchors, excluded, executor)
+                total = consume_ordered(engine, decoders, blocks, floors, anchors, excluded, executor, progress)
             evaluated = time.monotonic_ns()
             engine.evaluate(allow_partial_hang=partial)
             done = time.monotonic_ns()
@@ -123,25 +139,42 @@ def _owner(pipe, cfg, nodes, floors, anchors, bindings=(), lanes=(), send=None):
             lane.close()
 
 
-def exchange(pipe, request):
-    # One serial lane per owner. A blocked send or a truncated response
-    # must be covered by the same deadline as a silent worker.
+def exchange(pipe, request, activity, index):
+    # The transfer itself remains subject to the silence deadline. Each
+    # owner has one serial lane; another worker cannot extend its lease.
     pipe.send(request)
-    reply = pipe.recv()
+    last = 0
+    while True:
+        reply = pipe.recv()
+        if len(reply) != 2 or reply[0] != "progress":
+            break
+        require(type(reply[1]) is int and reply[1] > last, "Invalid worker progress")
+        last = reply[1]
+        activity[index] = time.monotonic()
     if reply[0]:
         raise ValueError(reply[0])
+    activity[index] = time.monotonic()
     return reply
 
 
-def collect_replies(jobs, links, deadline):
-    done, missing = wait(jobs, timeout=max(0., deadline - time.monotonic()),
-                         return_when=FIRST_EXCEPTION)
-    for job in done:
-        if job.exception() is not None:
+def collect_replies(jobs, links, deadline, activity=None, timeout=0.):
+    # With high fan-in, a single cut can take longer than the silence
+    # budget. Track each lane independently, including queued transfers.
+    pending = dict(zip(jobs, range(len(jobs))))
+    while pending:
+        def expires(i):
+            return max(deadline, activity[i] + timeout) if activity is not None else deadline
+        until = min(expires(i) for i in pending.values())
+        done, _ = wait(pending, timeout=max(0., until - time.monotonic()),
+                       return_when=FIRST_EXCEPTION)
+        for job in done:
             job.result()
-    if missing:
-        pids = [str(p.pid) for j, (_, p) in zip(jobs, links) if j in missing]
-        raise TimeoutError(f"Analysis workers {', '.join(pids)} did not finish transfer and analysis")
+            del pending[job]
+        now = time.monotonic()
+        silent = [str(links[i][1].pid) for job, i in pending.items()
+                  if now >= expires(i) and not job.done()]
+        if silent:
+            raise TimeoutError(f"Analysis workers {', '.join(silent)} did not finish transfer and analysis")
     return [job.result() for job in jobs]
 
 
@@ -246,6 +279,7 @@ class Placement:
 class Workers:
     def __init__(self, count, nodes, cfg, floors, anchors, bindings=()):
         self.links = []
+        self.activity = [0.] * count
         self.lanes = []
         self.pending = []
         self.credits = {}
@@ -344,12 +378,12 @@ class Workers:
             packet = (parts[j], excluded, partial, set(exhausted), finish, deltas)
             if j in assistance:
                 packet += (self.token, assistance[j])
-            jobs.append(self.lanes[j].submit(exchange, pipe, packet))
+            jobs.append(self.lanes[j].submit(exchange, pipe, packet, self.activity, j))
         return advance
 
     def _reply(self, request):
         jobs, deadline, lost, clocks, advance = request
-        replies = collect_replies(jobs, self.links, deadline)
+        replies = collect_replies(jobs, self.links, deadline, self.activity, self.TIMEOUT)
         if advance and any(r[6][0] or r[6][1] for r in replies):
             raise ValueError("Uncertified reader pressure in queued work")
         return replies, lost, clocks
