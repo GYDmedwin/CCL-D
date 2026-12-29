@@ -1019,22 +1019,49 @@ class RingWaitAttribution:
                         vote = phase_vote(states, boundaries, self.gap)
                     except ValueError:
                         pass
-            self.rounds.append((operation, (tuple(comp), vote)))
+            usable = True
         else:
-            self.rounds.append((operation, states))
+            # Evaluate a direction exactly once, against its own operation.
+            # A missing topology or a zero normalization invalidates the
+            # three-round comparison, exactly as in decide().
+            vote = None
+            try:
+                metric = graph_wait_scores(states)
+                usable = metric['top_gap'] is not None
+                if (usable and metric['top_gap'] >= self.gap
+                        and len(metric['forced_top_ranks']) == 1):
+                    vote = metric['forced_top_ranks'][0]
+            except ValueError:
+                usable = False
+
+        # A direction carried across a pending input cannot become service
+        # evidence just because the next operation has already drained. Keep
+        # the slot (an abstention) so stale votes cannot span a long queue.
+        # Store only scalar votes, not prior channel arrays.
+        excluded = None
+        if vote is not None:
+            event, base = states.get(vote), item.get('t_base_ms')
+            if (service_ceiling(event, base, self.slow_threshold) is not None
+                    or unresolved_service_span(event, base, self.slow_threshold)):
+                excluded, vote = vote, None
+        self.rounds.append((operation, tuple(comp), vote, usable, excluded))
         if len(self.rounds) < 3:
             if verify_s1:
                 return item
             return dict(item, kind='detected', roots=[], reason='waiting for three directional samples')
 
-        if phased:
-            votes = Counter(rank for _, (compute, rank) in self.rounds if rank is not None and compute == tuple(comp))
-            suspects = [rank for rank, support in votes.items() if support >= 2 and (not verify_s1 or rank == vote)]
-        else:
-            try:
-                suspects = decide(dict(self.rounds), self.gap, slow_confirmed=True)['candidate_ranks']
-            except ValueError:
-                suspects = []
+        # Two qualifying votes also imply that the median directional gap
+        # clears the gate. Preserve the separate current-operation veto below.
+        support = defaultdict(list)
+        if all(t[3] for t in self.rounds):
+            for seq, compute, rank, _, _ in self.rounds:
+                if rank is not None and compute == tuple(comp):
+                    support[rank].append(seq)
+        suspects = [rank for rank, ops in support.items()
+                    if len(ops) >= 2 and (not verify_s1 or rank == vote)]
+        excluded_ops = [seq for seq, _, _, _, rejected in self.rounds if rejected is not None]
+        if excluded_ops and not verify_s1:
+            item = dict(item, input_excluded_ops=excluded_ops)
         if len(suspects) != 1 or suspects[0] in comp:
             if verify_s1:
                 return item
@@ -1065,7 +1092,8 @@ class RingWaitAttribution:
         elapsed_ms = (time.perf_counter_ns() - started) / 1e6
         return dict(item, kind='S3' if mixed or phased else 'S2',
                     roots=sorted(set(comp + suspects)), communication_roots=suspects,
-                    compute_roots=comp, method='post_entry_ring_wait' if phased else 'directional_ring_wait',
+                    compute_roots=comp, directional_support_ops=support[suspects[0]],
+                    method='post_entry_ring_wait' if phased else 'directional_ring_wait',
                     location_latency_ms=(item.get('location_latency_ms') or 0) + elapsed_ms)
 
 

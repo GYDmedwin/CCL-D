@@ -1,8 +1,12 @@
 # CCL-D control plane for NCCL and RCCL
 
+> **Ring 方向归因**　每次操作先检查自身的输入等待，已经能由前驱解释的方向不能为后续操作投票。请同步更新对应 RCCL 分支的分析器和滚动采集工具。
+
 > **[连续弱 S1](ccld/ALLTOALL.md#连续弱-s1-的推定依据)**　AllToAll 和 AllToAllv 会核对独立晚到及接收方等待。完整结果中，`global_roots` 给出优先排查的全局 Rank，`admission_series` 列出支持这次推定的操作。回放返回 2 时，请在对应 RCCL 分支的部署工具中查看 `coverage_issues` 与 `coverage_examples`。从上一版升级无需重编 RCCL。
 
-> **Watch 异常收尾**　查看 `watch-status.json` 的 `drain_complete` 核实是否读完封存末批，再读 `coverage_issues`。H1 退出允许保留局部推定和全局覆盖警告。已有匹配采集库的用户请同步更新分析器和各节点采集工具。丢失节点 `status.json` 时，使用对应 RCCL 分支的标准回放检查已提交的记录。未验证进程退出时，`process_exit_verified=false` 的 H1 仅表示推定缺席。参见 [RCCL 客户部署手册](https://github.com/GYDmedwin/CCL-D/blob/34cebcc894a0846f1a500429319882e2159981e6/tools/ccld-deploy/DEPLOYMENT.md)。
+> **Dense 长跑与大规模 Watch**　按下方链接同步各节点对应版本的 RCCL 部署工具和分析器。使用同版本采集库时无需重编 RCCL。用运行分析器的 Python 执行 `python3 -B ccld/tools/build_snapshot.py` 可启用新版 CPU 快照解码。要确认所有已提交证据都完成判定，请同时核对读取、判定与提交游标，并检查各节点未读回收计数。
+
+> **Watch 异常收尾**　查看 `watch-status.json` 的 `drain_complete` 核实是否读完封存末批，再读 `coverage_issues`。H1 退出允许保留局部推定和全局覆盖警告。已有匹配采集库的用户请同步更新分析器和各节点采集工具。丢失节点 `status.json` 时，使用对应 RCCL 分支的标准回放检查已提交的记录。未验证进程退出时，`process_exit_verified=false` 的 H1 仅表示推定缺席。参见 [RCCL 客户部署手册](https://github.com/GYDmedwin/CCL-D/blob/b0c2b67344bc10919bf7e51e131c7f5ec7dee3c2/tools/ccld-deploy/DEPLOYMENT.md)。
 
 > **滚动 Watch 跨域追踪**　滚动 Watch 会分开保留入场晚到和通信服务阻塞的证据。使用原生 PP 收发记录时，按收发方向和对端序号核对。多域出现等待时，先看 `wait_chain` 的上游候选，再查各通信域的局部告警。
 
@@ -12,7 +16,7 @@
 
 > **连续慢通信诊断**　单机与多机都先检查输入就绪边界，再根据连续通信的剩余服务时间或双侧等待增量确认 S2。个别 Rank 越过耗时门槛时，连续的双侧等待证据仍参与复核。慢速倍率默认 4，可用 `--slow-multiplier` 调整。
 
-> **采集与部署**　两套 RCCL 适配共享逐对端解码、并行域标注与方向性等待分析。计划槽的自动扩缩在 RCCL 采集库中执行，滚动库锁等待恢复由配套 Watch 执行。[DTK 26.04 部署说明](https://github.com/GYDmedwin/CCL-D/blob/34cebcc894a0846f1a500429319882e2159981e6/tools/ccld-deploy/DEPLOYMENT.md) · [DTK 26.10 部署说明](https://github.com/GYDmedwin/CCL-D/blob/8d3f1fef055766213720752c6a921d7ca1fe94dc/tools/ccld-deploy/DEPLOYMENT.md)
+> **采集与部署**　两套 RCCL 适配共享逐对端解码、并行域标注与方向性等待分析。计划槽的自动扩缩在 RCCL 采集库中执行，滚动库锁等待恢复由配套 Watch 执行。[DTK 26.04 部署说明](https://github.com/GYDmedwin/CCL-D/blob/b0c2b67344bc10919bf7e51e131c7f5ec7dee3c2/tools/ccld-deploy/DEPLOYMENT.md) · [DTK 26.10 部署说明](https://github.com/GYDmedwin/CCL-D/blob/41ffae2078100e460710b35d82b5d806049e47fd/tools/ccld-deploy/DEPLOYMENT.md)
 
 
 > [RCCL AlltoAll 和 AlltoAllv 逐对端进度与故障诊断](ccld/ALLTOALL.md)默认关闭。升级采集库、节点工具和分析器后，在所有训练进程设置 `NCCL_CCLD_ALLTOALL_ENABLE=1`。
@@ -31,11 +35,11 @@ keeps TP as its group. Missing or ambiguous group data leaves the domain unknown
 An interrupted store can provide committed evidence only. Keep recovery output
 separate from complete replay results.
 
-Use the [RCCL deployment guide](https://github.com/GYDmedwin/CCL-D/blob/34cebcc894a0846f1a500429319882e2159981e6/tools/ccld-deploy/DEPLOYMENT.md)
-and [online input guide](https://github.com/GYDmedwin/CCL-D/blob/34cebcc894a0846f1a500429319882e2159981e6/tools/ccld-deploy/NATIVE_INPUT.md)
+Use the [RCCL deployment guide](https://github.com/GYDmedwin/CCL-D/blob/b0c2b67344bc10919bf7e51e131c7f5ec7dee3c2/tools/ccld-deploy/DEPLOYMENT.md)
+and [online input guide](https://github.com/GYDmedwin/CCL-D/blob/b0c2b67344bc10919bf7e51e131c7f5ec7dee3c2/tools/ccld-deploy/NATIVE_INPUT.md)
 from the pinned RCCL checkout. For DTK 26.10 use the separate
-[RCCL 2.27.7 kit](https://github.com/GYDmedwin/CCL-D/blob/8d3f1fef055766213720752c6a921d7ca1fe94dc/tools/ccld-deploy/DEPLOYMENT.md)
-with its own [native build instructions](https://github.com/GYDmedwin/CCL-D/blob/8d3f1fef055766213720752c6a921d7ca1fe94dc/tools/ccld-deploy/NATIVE_INPUT.md).
+[RCCL 2.27.7 kit](https://github.com/GYDmedwin/CCL-D/blob/41ffae2078100e460710b35d82b5d806049e47fd/tools/ccld-deploy/DEPLOYMENT.md)
+with its own [native build instructions](https://github.com/GYDmedwin/CCL-D/blob/41ffae2078100e460710b35d82b5d806049e47fd/tools/ccld-deploy/NATIVE_INPUT.md).
 The HPDC builder still pins RCCL 2.22.3-1. It leaves the optional
 `CCLD_HOST_INPUT` build switch off. To collect this evidence, follow the
 appropriate RCCL kit and run its library, node agents and analyzer together.
@@ -68,7 +72,7 @@ The matching RCCL deployment guide below covers capture and replay.
 
 This branch shares the decoder and decision logic of the
 [locked RCCL revision](backends/versions.json). For a fresh CPU replay of a
-sealed job, use the [deployment kit from that revision](https://github.com/GYDmedwin/CCL-D/blob/34cebcc894a0846f1a500429319882e2159981e6/tools/ccld-deploy/DEPLOYMENT.md#封存后并行回放)
+sealed job, use the [deployment kit from that revision](https://github.com/GYDmedwin/CCL-D/blob/b0c2b67344bc10919bf7e51e131c7f5ec7dee3c2/tools/ccld-deploy/DEPLOYMENT.md#封存后并行回放)
 in its own checkout. Set `CCLD_HOME` to that RCCL checkout and `CCLD_RUN` to
 the private job directory. The kit reads the node stores in parallel,
 preserves the order of each communicator and writes a new checkpoint.

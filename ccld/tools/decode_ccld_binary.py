@@ -238,6 +238,36 @@ def decode_exchange(e, raw, result):
 
 
 
+def attach_entry(result, e, raw):
+    """An entry's optional proof belongs to one operation only."""
+    if e.reason == b'seqSPv1' and not e.nChannels and e.seq and 0 <= e.rank < e.nranks:
+        kind = {b'AllGather': 1, b'ReduceScatter': 2}.get(e.op)
+        expected = (e.seq, e.hash, e.nowNs, e.rank, e.nranks, e.count, kind)
+        if kind and struct.unpack_from('<7Q', raw, 240) == expected:
+            result['_sequence_scope'] = 'SP'
+    if e.reason == b'hipInV1' and result['op'].lower() == 'allreduce' and not e.nChannels:
+        begin, release, cpu, api, seq, comm, start = struct.unpack_from('<7Q', raw, 240)
+        if (api in (1, 2, 3) and (seq, comm, start) == (e.seq, e.hash, e.nowNs)
+                and 0 < begin <= release <= start and cpu <= start - release):
+            result['_input_scope'] = (begin, release, cpu, api, start)
+
+
+_SPAN = struct.Struct('<5Q')
+
+
+def attach_stream(result, tag, body, seq, comm, start, stamp):
+    """Validate the operation binding on every path, including layout hits."""
+    link, q, h, p, r = _SPAN.unpack(body)
+    if (link == (seq ^ comm ^ start) and 0 < start <= h <= r <= stamp
+            and (not q or start <= q <= h) and (not p or h <= p <= r)):
+        prefix = tag[3] == ord('P')
+        if not prefix or (not q and h == start):
+            result['_stream_span'] = (q, h, p, r)
+            result['_stream_prefix'] = prefix
+            if tag[5] == ord('2'):
+                result['_source_at_record'] = 'ready' if tag[6] == ord('R') else 'pending'
+
+
 def decode_event(e, raw, allow_fragment=False):
     if (e.magic != 0x444c4343 or e.type not in KINDS or
             (e.version != 1 and not (allow_fragment and e.version == FRAGMENT_VERSION and e.type in (3, 4))) or
@@ -293,16 +323,7 @@ def decode_event(e, raw, allow_fragment=False):
             result.update(start_mono_ns=e.startNs, duration_ns=e.nowNs - e.startNs)
     elif e.type == 2:
         result.update(op=text(e.op), count=e.count, bytes=e.bytes, datatype=text(e.datatype))
-        if e.reason == b'seqSPv1' and not e.nChannels and e.seq and 0 <= e.rank < e.nranks:
-            kind = {b'AllGather': 1, b'ReduceScatter': 2}.get(e.op)
-            expected = (e.seq, e.hash, e.nowNs, e.rank, e.nranks, e.count, kind)
-            if kind and struct.unpack_from('<7Q', raw, 240) == expected:
-                result['_sequence_scope'] = 'SP'
-        if e.reason == b'hipInV1' and result['op'].lower() == 'allreduce' and not e.nChannels:
-            begin, release, cpu, api, seq, comm, start = struct.unpack_from('<7Q', raw, 240)
-            if (api in (1, 2, 3) and (seq, comm, start) == (e.seq, e.hash, e.nowNs)
-                    and 0 < begin <= release <= start and cpu <= start - release):
-                result['_input_scope'] = (begin, release, cpu, api, start)
+        attach_entry(result, e, raw)
     elif e.type in (5, 8) and text(e.reason) == 'frame_pool_v1':
         result['frame_pool'] = dict(capacity=e.reserved, peak_active=e.count,
                                     mapped_frame_bytes=e.frameBytes, mapped_wait_bytes=e.frameChannels,
@@ -324,15 +345,7 @@ def decode_event(e, raw, allow_fragment=False):
         if (e.type == 4 and e.reason == b'ring_wait_v1' and
                 e.op.lower() in (b'allreduce', b'allgather', b'reducescatter')
                 and e.algorithm.lower()==b'ring' and raw[248:256] in (b'hipWv1\0\0', b'hipPv1\0\0', b'hipWv2R\0', b'hipWv2B\0')):
-            link, q, h, p, r = struct.unpack_from('<5Q', raw, 256)
-            if (link == (e.seq ^ e.hash ^ e.startNs) and 0 < e.startNs <= h <= r <= e.nowNs
-                    and (not q or e.startNs <= q <= h) and (not p or h <= p <= r)):
-                prefix = raw[251] == ord('P')
-                if not prefix or (not q and h == e.startNs):
-                    result['_stream_span'] = (q,h,p,r)
-                    result['_stream_prefix'] = prefix
-                    if raw[253] == ord('2'):
-                        result['_source_at_record'] = 'ready' if raw[254] == ord('R') else 'pending'
+            attach_stream(result, raw[248:256], raw[256:296], e.seq, e.hash, e.startNs, e.nowNs)
         if result['op'] == 'P2PAllPeers':
             result.update(pattern='p2p_all_peers', duration_scope=text(e.reason))
         if e.type == 4:

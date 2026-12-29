@@ -264,6 +264,24 @@ class _ReceiverHistory:
         return out
 
 
+def _receiver_references(obs, src, seq, history, factor, requests):
+    """Same receiver and part count, using only earlier completed exchanges."""
+    if not history or not requests:
+        return {}
+    samples = history.controls(seq, requests)
+    references = {}
+    for r, parts in requests:
+        controls = samples[r]
+        if len(controls) < 4:
+            continue
+        upper = _history(controls)
+        wait = obs.terminal[r, 2*src+1][1]
+        if upper > 0 and wait > max(max(controls), factor*upper):
+            references[str(r)] = dict(samples=len(controls), upper_ticks=upper,
+                                      worst_ticks=max(controls), wait_ticks=wait)
+    return references
+
+
 def _historical_receivers(obs, src, spans, entry, factor, seq, history):
     """A second, independent contrast for sparse fan-out.
 
@@ -303,18 +321,8 @@ def _historical_receivers(obs, src, spans, entry, factor, seq, history):
     possible = len(requests) + len(votes)
     if possible < 2 or 2*possible <= receivers:
         return None
-    samples = history.controls(seq, requests)
-    references = {}
-    for r, parts in requests:
-        controls = samples[r]
-        if len(controls) < 4:
-            continue
-        upper = _history(controls)
-        wait = obs.terminal[r, 2*src+1][1]
-        if upper > 0 and wait > max(max(controls), factor*upper):
-            votes.append(r)
-            references[str(r)] = dict(samples=len(controls), upper_ticks=upper,
-                                      worst_ticks=max(controls), wait_ticks=wait)
+    references = _receiver_references(obs, src, seq, history, factor, requests)
+    votes.extend(int(r) for r in references)
     if len(votes) >= 2 and 2*len(votes) > receivers:
         return dict(positive_receivers=receivers, agreeing_receivers=sorted(votes),
                     basis='receiver_history_and_current_fan_in',
@@ -501,6 +509,18 @@ class ExchangeTracker:
         # drain provides an independent reference even for periodic delays.
         if t - max(end[src], max(starts[r] for r in others)) <= self.floor and not late:
             return
+        def independent_wave(first, last, release, stamp):
+            # Evidence that the *preceding* queue was idle must not depend
+            # on the eventual length of the stall. Before the last entrant
+            # arrives, we already know the minimum distinguishable gap G:
+            # it has to clear both the floor and the entire peer spread.
+            # Require the previous queue to be quiet for the whole reference
+            # wave (spread + G). Extending the same stall cannot undo this.
+            spread = last - first
+            minimum = max(gate, self.factor * spread)
+            return (first - release > self.factor * (spread + minimum)
+                    and stamp - last > minimum)
+
         def fresh(r, peers):
             cadence = [starts[j]-old[j] for j in peers]
             advance = starts[r]-old[r]-_cut(cadence)
@@ -522,8 +542,7 @@ class ExchangeTracker:
                 # the very same spread twice. The alternative certificate
                 # requires separation from the *whole* peer span, not MAD.
                 isolated = starts[r]-last
-                if (isolated > self.factor*(last-first) and
-                        first-release > self.factor*(starts[r]-first)):
+                if independent_wave(first, last, release, starts[r]):
                     drained = isolated
                 else:
                     drained = starts[r]-max(last, _cut([starts[j] for j in peers]))
@@ -584,7 +603,52 @@ class ExchangeTracker:
                                     set(overlap), active, prev['load'], current['load']))
             current['episodes'][host] = batch[-max(1, 65536//x.n):]
         eligible = len(active)
-        if residual <= gate or len(votes) < 2 or 2*len(votes) <= eligible:
+        if residual <= gate or len(votes) < 2:
+            return
+        first_peer = min(starts[r] for r in others)
+        last_peer = max(starts[r] for r in others)
+        released = max(end[r] for r in members)
+        isolated = (growth > self.floor and
+                    independent_wave(first_peer, last_peer, released, t))
+        if 2*len(votes) <= eligible:
+            # Uneven transfers can leave a receiver without two comparable
+            # controls in this wave. Only fill an absent reference, never
+            # overrule contradictory data or lower the quorum. Require a
+            # completely drained cohort and two direct witnesses first.
+            if not isolated:
+                return
+            requests = {}
+            for r in active.difference(votes):
+                size, wait, _, parts = obs.terminal[r,2*src+1]
+                # Packed and deferred views implement indexing, not dict.get.
+                try:
+                    sent = obs.terminal[src, 2*r]
+                except KeyError:
+                    continue
+                if (not wait or obs.ends[r] < t or t-end[r] <= gate
+                        or sent[0] != size):
+                    continue
+                row = [obs.terminal[r,2*j+1] for j in others if j != r]
+                background = sorted(w for length,w,_,_ in row if length)
+                matched = [w for length,w,_,k in row if length and k == parts]
+                if (len(matched) >= 2 or wait <= self.factor*max(matched, default=0)
+                        or len(background) < 4 or wait <= self.factor*background[len(background)//2]):
+                    continue
+                requests[r,parts] = size
+            if 2*(len(votes)+len(requests)) <= eligible:
+                return
+            refs = _receiver_references(obs, src, x.seq, self.receivers.get(x.op),
+                                        self.factor, requests)
+            combined = sorted(set(votes).union(map(int, refs)))
+            if 2*len(combined) > eligible:
+                # The history calibrates today's receivers, not additional
+                # repetitions, onset votes or propagation edges.
+                current.setdefault('receiver_ballots', {})[str(src)] = dict(
+                    receivers=combined, positive_peers=eligible, fresh_excess_ns=int(residual),
+                    contemporary_receivers=sorted(votes), historical_receivers=refs,
+                    isolated_after_drain=True, peer_span_ns=last_peer-first_peer,
+                    common_idle_ns=first_peer-released, isolated_ns=t-last_peer)
+                uncertain[src] = residual
             return
         stamps = [q for q in recent.get(src,()) if x.seq-q < self.width] + [x.seq]
         recent[src] = stamps[-self.repeats:]
@@ -606,11 +670,7 @@ class ExchangeTracker:
             # If everyone drained the preceding operation well before this
             # wave, peer admission and per-receiver waiting are separate
             # observations. Keep this out of propagation and baseline state.
-            first_peer = min(starts[r] for r in others)
-            last_peer = max(starts[r] for r in others)
-            released = max(end[r] for r in members)
-            if (first_peer-released > self.factor*(t-first_peer) and
-                    t-last_peer > self.factor*(last_peer-first_peer)):
+            if isolated:
                 current['receiver_ballots'][str(src)].update(
                     isolated_after_drain=True, peer_span_ns=last_peer-first_peer,
                     common_idle_ns=first_peer-released, isolated_ns=t-last_peer)

@@ -27,12 +27,13 @@ static int next_row(const byte **p, const byte *end, int compact, byte *out) {
     return word(out)==0x444c4343u && word(out+4)==1;
 }
 static int same(const Pair *x,const Pair *y,unsigned n) {
-    // Compare all static fields, not just a fingerprint. The only
-    // dynamic progress fields are seq, now, start, window, first and
-    // non-topology channel bytes. Only seq/now vary in wait headers.
-    if (memcmp(x->wait,y->wait,24) || memcmp(x->wait+40,y->wait+40,HEAD-40)
+    // Compare static fields and topology, including the witness tags.
+    // Supply fresh origin bounds and HIP proof words to Python on each
+    // hit. They must never be reused across operations.
+    if (memcmp(x->wait,y->wait,24) || memcmp(x->wait+40,y->wait+40,8)
+        || memcmp(x->wait+72,y->wait+72,HEAD-72)
         || memcmp(x->raw,y->raw,24) || memcmp(x->raw+48,y->raw+48,16)
-        || memcmp(x->raw+72,y->raw+72,8) || memcmp(x->raw+88,y->raw+88,HEAD-88)) return 0;
+        || memcmp(x->raw+72,y->raw+72,8) || memcmp(x->raw+88,y->raw+88,256-88)) return 0;
     for (unsigned i=0;i<n;i++) {
         unsigned j=HEAD+STRIDE*i;
         if (memcmp(x->raw+j,y->raw+j,8) || memcmp(x->wait+j,y->wait+j,8)
@@ -105,10 +106,11 @@ static PyObject *scan(PyObject *self,PyObject *args) {
             if (wait) Py_INCREF(wait);
             else wait=PyBytes_FromStringAndSize((char*)w+HEAD,len);
             if (!wait) {Py_DECREF(progress);goto error;}
-            row=Py_BuildValue("(IKKKKKNN)",k,
+            row=Py_BuildValue("(IKKKKKNNy#y#)",k,
                  (unsigned long long)seq,(unsigned long long)wide(r+32),
                  (unsigned long long)wide(r+40),(unsigned long long)wide(r+64),
-                 (unsigned long long)wide(r+80),progress,wait);
+                 (unsigned long long)wide(r+80),progress,wait,
+                 w+48,(Py_ssize_t)24,r+256,(Py_ssize_t)40);
             if (!put(items,row)) goto error;
             prior[k]=row;
         }
@@ -122,6 +124,6 @@ miss:
 error:
     Py_DECREF(items); PyMem_Free(layouts); return NULL;
 }
-static PyMethodDef methods[]={{"scan",scan,METH_VARARGS,"Index a batch of V1 Ring pairs."},{NULL}};
+static PyMethodDef methods[]={{"scan_v2",scan,METH_VARARGS,"Index a batch of V1 Ring pairs."},{NULL}};
 static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_snapshot_batch",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__snapshot_batch(void) { return PyModule_Create(&module); }
